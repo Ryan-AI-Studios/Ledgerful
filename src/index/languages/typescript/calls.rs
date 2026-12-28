@@ -1,5 +1,7 @@
-use crate::index::call_facts::loaded;
-use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, VALUE_EVIDENCE};
+use crate::index::call_facts::{loaded, unwrapped};
+use crate::index::call_graph::{
+    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, ResolutionStatus, VALUE_EVIDENCE,
+};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
@@ -9,6 +11,7 @@ use tree_sitter::Parser;
 use super::common::{
     extract_ts_member_qualified, function_value, hosted_function, is_function, is_wrapper,
 };
+use crate::index::module_exports::module_function;
 
 pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
     if is_minified(path, content) {
@@ -25,6 +28,11 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let mut scopes = Scopes::new(content);
     let root = tree.root_node();
     scopes.modules = modules_anywhere(root, content);
+    scopes.itself = module_function(root, content).map(|function| {
+        let name = function.child_by_field_name("name");
+        let name = name.and_then(|name| name.utf8_text(content.as_bytes()).ok());
+        (function.id(), name)
+    });
     let above = &mut Vec::new();
     collect_ts_call_edges(root, above, content, &mut scopes, &mut edges, path);
     // After all calls: a call is enough where a function also names its target.
@@ -134,7 +142,7 @@ fn collect_ts_call_edges<'t>(
     let kind = node.kind();
 
     if kind == "call_expression" {
-        let caller_name = find_ts_enclosing_function(node, above, content);
+        let caller_name = find_ts_enclosing_function(node, above, content, scopes);
         let callee_node = node.child(0);
         if let Some(callee) = callee_node {
             match callee.kind() {
@@ -144,7 +152,8 @@ fn collect_ts_call_edges<'t>(
                         .unwrap_or("")
                         .to_string();
                     if !name.is_empty() {
-                        let evidence = format!("call_expr:{name}()");
+                        let mark = itself_mark(node, above, &name, scopes);
+                        let evidence = format!("call_expr:{name}(){mark}");
                         // A call of a parameter or a local variable is kept
                         // for its name and never linked.
                         let (call_kind, resolution_status) =
@@ -198,15 +207,28 @@ fn collect_ts_call_edges<'t>(
                         .unwrap_or("")
                         .to_string();
                     if !text.is_empty() {
-                        let evidence = format!("dynamic:{text}");
+                        // `require('./a')(..)` calls the module (0814).
+                        let (call_kind, resolution_status, evidence) =
+                            match required_module(callee, content) {
+                                Some(module) => (
+                                    CallKind::Direct,
+                                    ResolutionStatus::Resolved,
+                                    format!("{LOADED_CALL}{module}"),
+                                ),
+                                None => (
+                                    CallKind::Dynamic,
+                                    ResolutionStatus::Unresolved,
+                                    format!("dynamic:{text}"),
+                                ),
+                            };
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
                             callee_name: text,
                             callee_file: None,
-                            call_kind: CallKind::Dynamic,
-                            resolution_status: ResolutionStatus::Unresolved,
-                            confidence: CallKind::Dynamic.default_confidence(),
+                            confidence: call_kind.default_confidence(),
+                            call_kind,
+                            resolution_status,
                             evidence,
                             self_type: None,
                             args: None,
@@ -217,13 +239,14 @@ fn collect_ts_call_edges<'t>(
             }
         }
     } else if kind == "new_expression" {
-        let caller_name = find_ts_enclosing_function(node, above, content);
+        let caller_name = find_ts_enclosing_function(node, above, content, scopes);
         // new_expression has a "constructor" named field for the type identifier.
         let ctor_node = node.child_by_field_name("constructor");
         if let Some(ctor) = ctor_node {
             let name = ctor.utf8_text(content.as_bytes()).unwrap_or("").to_string();
             if !name.is_empty() {
-                let evidence = format!("new_expr:new {name}()");
+                let mark = itself_mark(node, above, &name, scopes);
+                let evidence = format!("new_expr:new {name}(){mark}");
                 // `new Name()` of a local class is none of the module (0801).
                 let (call_kind, resolution_status) = if declared_local(above, &name, scopes) {
                     (CallKind::Dynamic, ResolutionStatus::Unresolved)
@@ -269,10 +292,11 @@ fn collect_ts_call_edges<'t>(
             _ => None,
         };
         if let Some((name, call_kind)) = component.filter(|(name, _)| !name.is_empty()) {
+            let mark = itself_mark(node, above, &name, scopes);
             edges.push(CallEdge {
-                caller_name: find_ts_enclosing_function(node, above, content),
+                caller_name: find_ts_enclosing_function(node, above, content, scopes),
                 caller_file: path.to_path_buf(),
-                evidence: format!("jsx:{name}"),
+                evidence: format!("jsx:{name}{mark}"),
                 callee_name: name,
                 callee_file: None,
                 resolution_status: if call_kind == CallKind::Dynamic {
@@ -296,6 +320,47 @@ fn collect_ts_call_edges<'t>(
         collect_ts_call_edges(child, above, content, scopes, edges, path);
     }
     above.pop();
+}
+
+/// The module of `require('./a')(..)` when it can be a file of the project.
+fn required_module<'c>(callee: tree_sitter::Node, content: &'c str) -> Option<&'c str> {
+    let call = unwrapped(callee);
+    let function = call.child_by_field_name("function")?;
+    if call.kind() != "call_expression" || function.utf8_text(content.as_bytes()) != Ok("require") {
+        return None;
+    }
+    loaded(call, content).filter(|module| {
+        ["./", "../", "@/", "~/", "#/"]
+            .iter()
+            .any(|start| module.starts_with(start))
+            || matches!(*module, "." | "..")
+    })
+}
+
+/// [`ITSELF_EVIDENCE`] when `name` at `node` is the own name of the module
+/// function around it (0814), else nothing.
+fn itself_mark(
+    node: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    name: &str,
+    scopes: &mut Scopes,
+) -> &'static str {
+    let Some((itself, Some(own))) = scopes.itself else {
+        return "";
+    };
+    if own != name || bound_by_value(node, above, name, scopes) {
+        return "";
+    }
+    for &around in above.iter().rev() {
+        if around.id() == itself {
+            return ITSELF_EVIDENCE;
+        }
+        // A function of the name inside it is another one.
+        if around.kind() == "statement_block" && scopes.bound(around, name).symbol {
+            break;
+        }
+    }
+    ""
 }
 
 /// The names that stand as a value, such as `toEntry` of `list.map(toEntry)`
@@ -322,15 +387,16 @@ fn collect_ts_value_edges<'t>(
         _ => None,
     };
     if let Some(name) = name {
+        let mark = itself_mark(node, above, name, scopes);
         edges.push(CallEdge {
-            caller_name: find_ts_enclosing_function(node, above, content),
+            caller_name: find_ts_enclosing_function(node, above, content, scopes),
             caller_file: path.to_path_buf(),
             callee_name: name.to_string(),
             callee_file: None,
             call_kind: CallKind::Direct,
             resolution_status: ResolutionStatus::Resolved,
             confidence: CallKind::Direct.default_confidence(),
-            evidence: format!("{VALUE_EVIDENCE}{name}"),
+            evidence: format!("{VALUE_EVIDENCE}{name}{mark}"),
             self_type: None,
             args: None,
             at: Some(node.start_byte()),
@@ -442,6 +508,8 @@ struct Scopes<'c> {
     read: HashMap<usize, HashMap<&'c str, Bound>>,
     /// See [`modules_anywhere`].
     modules: HashSet<&'c str>,
+    /// The id of the [`module_function`], with its own name.
+    itself: Option<(usize, Option<&'c str>)>,
 }
 
 impl<'c> Scopes<'c> {
@@ -450,14 +518,17 @@ impl<'c> Scopes<'c> {
             content,
             read: HashMap::new(),
             modules: HashSet::new(),
+            itself: None,
         }
     }
 
     fn bound(&mut self, scope: tree_sitter::Node, name: &str) -> Bound {
         let content = self.content;
+        // The own name of the module function is a function, no value.
+        let itself = self.itself.is_some_and(|(id, _)| id == scope.id());
         self.read
             .entry(scope.id())
-            .or_insert_with(|| read_scope(scope, content))
+            .or_insert_with(|| read_scope(scope, content, itself))
             .get(name)
             .copied()
             .unwrap_or_default()
@@ -465,7 +536,11 @@ impl<'c> Scopes<'c> {
 }
 
 /// The names that the scope `node` binds itself.
-fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str, Bound> {
+fn read_scope<'c>(
+    node: tree_sitter::Node,
+    content: &'c str,
+    itself: bool,
+) -> HashMap<&'c str, Bound> {
     let mut values = Vec::new();
     let mut symbols = Vec::new();
     let mut declared = Vec::new();
@@ -518,7 +593,7 @@ fn read_scope<'c>(node: tree_sitter::Node, content: &'c str) -> HashMap<&'c str,
         | "arrow_function"
         | "method_definition" => {
             // So does that of a function expression.
-            if matches!(node.kind(), "function_expression" | "generator_function") {
+            if !itself && matches!(node.kind(), "function_expression" | "generator_function") {
                 values.extend(field("name").and_then(|n| n.utf8_text(content.as_bytes()).ok()));
             }
             if let Some(parameter) = field("parameter") {
@@ -737,8 +812,14 @@ fn find_ts_enclosing_function(
     _node: tree_sitter::Node,
     above: &[tree_sitter::Node],
     content: &str,
+    scopes: &Scopes,
 ) -> String {
     for (at, parent) in above.iter().enumerate().rev() {
+        // The module function can be `default` in the index, so the position
+        // says which row it is (0814).
+        if scopes.itself.is_some_and(|(id, _)| id == parent.id()) {
+            return "<arrow>".to_string();
+        }
         match parent.kind() {
             // A function expression with a host goes by that, not by its own name
             // (0802): the variable, or as for an arrow function the position.
@@ -1368,5 +1449,80 @@ mod tests {
                 .collect();
             assert_eq!(callers, [expected], "{content}");
         }
+    }
+
+    /// The caller and the evidence of each call or use of `g` and `load`.
+    fn load_uses(content: &str) -> Vec<(String, String)> {
+        extract_calls(Path::new("a.js"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e.callee_name.as_str(), "g" | "load"))
+            .map(|e| (e.caller_name, e.evidence))
+            .collect()
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(caller, evidence)| (caller.to_string(), evidence.to_string()))
+            .collect()
+    }
+
+    /// 0814: in the function that the module is, its own name means itself.
+    #[test]
+    fn the_own_name_of_the_module_function_is_marked_inside_it() {
+        let content = "module.exports = function load(a) { g(); load(a - 1); new load(); \
+                       list.map(load); list.map(x => load(x)); };\n\
+                       load();";
+        assert_eq!(
+            load_uses(content),
+            pairs(&[
+                ("<arrow>", "call_expr:g()"),
+                ("<arrow>", "call_expr:load() #itself"),
+                ("<arrow>", "new_expr:new load() #itself"),
+                ("<arrow>", "call_expr:load() #itself"),
+                ("<module>", "call_expr:load()"),
+                ("<arrow>", "value:load #itself"),
+            ])
+        );
+        for (content, evidence) in [
+            // A local or a function of the name inside it is another one.
+            (
+                "module.exports = function load() { const load = make(); load(); };",
+                "call_expr:load()",
+            ),
+            (
+                "module.exports = function load() { function load() {} load(); };",
+                "call_expr:load()",
+            ),
+        ] {
+            assert_eq!(
+                load_uses(content),
+                pairs(&[("<arrow>", evidence)]),
+                "{content}"
+            );
+        }
+        // No module function: the name is a value, as before.
+        let wrapped = "module.exports = wrap(function load() { load(); });";
+        assert_eq!(load_calls(wrapped), [CallKind::Dynamic]);
+    }
+
+    /// 0814: `require('./a')(..)` calls the module.
+    #[test]
+    fn a_call_of_a_required_module_keeps_its_path() {
+        let content = "function run() { require('./a')(1); require('pkg')(2); }";
+        let calls: Vec<(CallKind, String)> = extract_calls(Path::new("a.js"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.callee_name.starts_with("require("))
+            .map(|e| (e.call_kind, e.evidence))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (CallKind::Direct, "call_expr:require:./a".to_string()),
+                (CallKind::Dynamic, "dynamic:require('pkg')".to_string()),
+            ]
+        );
     }
 }

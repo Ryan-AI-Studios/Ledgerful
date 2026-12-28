@@ -13,17 +13,26 @@
 //! - `other`: a class or a value that is no function.
 //!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
+//!
+//! A row [`GIVEN_ITSELF`] says which function `module.exports` of a script is
+//! (0814), the parts separated by a tab:
+//!
+//! - `def <name>`: the function that the file declares under this name;
+//! - `expr <own> <name>`: a function written there, with its own name and that
+//!   of `exports.name = ..` around it, each perhaps empty.
 
 use crate::index::bindings::FileBinding;
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{capture_names, target_names};
 use crate::index::languages::typescript::function_value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use tree_sitter::Node;
 
 pub(crate) const GIVEN: &str = "#out";
 pub(crate) const GIVEN_NAME: &str = "#out:";
 pub(crate) const GIVEN_STAR: &str = "#out:*";
+pub(crate) const GIVEN_ITSELF: &str = "#itself";
 /// The kind of these rows.
 const KIND: &str = "given_out";
 
@@ -57,11 +66,12 @@ fn parts(node: Node<'_>) -> Vec<Node<'_>> {
 /// The rows of a Python file, or of a script, with the tree `root`.
 pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> {
     let mut given = Given::new();
-    if python {
+    let itself = if python {
         read_python(root, content, &mut given);
+        None
     } else {
-        read_script(root, content, &mut given);
-    }
+        read_script(root, content, &mut given)
+    };
     let row = |bound_name: String, source_path: String| FileBinding {
         bound_name,
         source_path,
@@ -74,6 +84,7 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         let lines: Vec<String> = lines.into_iter().collect();
         row(format!("{GIVEN_NAME}{name}"), lines.join("\n"))
     }));
+    rows.extend(itself.map(|line| row(GIVEN_ITSELF.to_string(), line)));
     rows
 }
 
@@ -350,6 +361,17 @@ enum Origin<'c> {
     Other,
 }
 
+/// What one `module.exports = ..` makes the module itself (0814).
+#[derive(Clone, Copy)]
+enum Whole<'c> {
+    /// A function written there, with its own name and that of
+    /// `exports.name = ..` around it, each perhaps empty.
+    Written(&'c str, &'c str),
+    /// A name of the file, as the block with this number sees it.
+    Named(&'c str, usize),
+    Other,
+}
+
 /// More values of one name than these are as good as unknown.
 const MAX_WAYS: usize = 8;
 
@@ -389,6 +411,11 @@ struct Script<'c> {
     /// `module.exports` is a value that nothing tells, perhaps in a branch only,
     /// with the same number.
     unknown: Option<usize>,
+    /// What `module.exports` itself can be: the last `module.exports = ..`, and
+    /// each that is in a branch.
+    itself: Vec<Whole<'c>>,
+    /// Where the last function stands that is written there.
+    written: Option<Range<usize>>,
 }
 
 impl<'c> Script<'c> {
@@ -410,6 +437,8 @@ impl<'c> Script<'c> {
         self.sure.clear();
         self.maybe_replaced = false;
         self.unknown = None;
+        self.itself.clear();
+        self.written = None;
     }
 
     fn declare(&mut self, block: usize, name: &'c str, origin: Origin<'c>) {
@@ -465,6 +494,31 @@ impl<'c> Script<'c> {
         }
     }
 
+    /// The line of [`GIVEN_ITSELF`], when the module surely is one function.
+    fn itself_line(&self) -> Option<String> {
+        let mut found: Option<String> = None;
+        for &way in &self.itself {
+            let line = match way {
+                Whole::Written(own, name) if self.itself.len() == 1 => {
+                    format!("expr\t{own}\t{name}")
+                }
+                Whole::Named(name, block) => {
+                    let mut lines = self.lines(Origin::Local(name, block)).into_iter();
+                    match (lines.next(), lines.next()) {
+                        (Some(line), None) if line.starts_with("def\t") => line,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            if found.as_ref().is_some_and(|other| *other != line) {
+                return None;
+            }
+            found = Some(line);
+        }
+        found
+    }
+
     /// The lines of the row of a name that is `origin`.
     fn lines(&self, origin: Origin<'c>) -> BTreeSet<String> {
         let other = || BTreeSet::from(["other".to_string()]);
@@ -518,7 +572,17 @@ impl<'c> Script<'c> {
     }
 }
 
-fn read_script(root: Node, content: &str, given: &mut Given) {
+/// The function that a script gives out as itself (0814): the last one that is
+/// written as `module.exports = ..`, unless another value surely replaces it.
+pub(crate) fn module_function<'t>(root: Node<'t>, content: &str) -> Option<Node<'t>> {
+    if !content.contains("module.exports") {
+        return None;
+    }
+    let written = script_of(root, content).written?;
+    function_value(root.descendant_for_byte_range(written.start, written.end)?)
+}
+
+fn script_of<'c>(root: Node, content: &'c str) -> Script<'c> {
     let mut read = Script {
         blocks: vec![0],
         ..Script::default()
@@ -614,6 +678,12 @@ fn read_script(root: Node, content: &str, given: &mut Given) {
             _ => assignments(node, content, block, &mut read),
         }
     }
+    read
+}
+
+/// Returns the line of [`GIVEN_ITSELF`].
+fn read_script(root: Node, content: &str, given: &mut Given) -> Option<String> {
+    let mut read = script_of(root, content);
     read.assign();
 
     for &(name, origin) in read.exports.iter().chain(&read.common) {
@@ -651,6 +721,7 @@ fn read_script(root: Node, content: &str, given: &mut Given) {
             add(given, "*", module.to_string());
         }
     }
+    read.itself_line()
 }
 
 /// All that the expressions of `node` assign to names, outside functions and
@@ -800,7 +871,7 @@ fn declarations<'c>(
         let Some(name) = declarator.child_by_field_name("name") else {
             continue;
         };
-        let value = declarator.child_by_field_name("value");
+        let value = declarator.child_by_field_name("value").map(unwrapped);
         match name.kind() {
             "identifier" => {
                 let name = text(name, content);
@@ -1087,6 +1158,52 @@ fn export_ways<'t>(value: Node<'t>, content: &str) -> Vec<Way<'t>> {
     ways
 }
 
+/// Whether `module.exports = value` leaves the module what it was: also
+/// `Object.assign(module.exports, ..)` and `module.exports || {}`.
+fn keeps_module(value: Node, content: &str) -> bool {
+    let node = unwrapped(value);
+    let field = |name| node.child_by_field_name(name);
+    match node.kind() {
+        "member_expression" => text(node, content) == "module.exports",
+        "binary_expression" => {
+            field("operator").is_some_and(|operator| matches!(operator.kind(), "||" | "??"))
+                && field("left").is_some_and(|left| keeps_module(left, content))
+        }
+        "call_expression" => {
+            field("function").is_some_and(|called| text(called, content) == "Object.assign")
+                && field("arguments")
+                    .and_then(|arguments| parts(arguments).first().copied())
+                    .is_some_and(|target| keeps_module(target, content))
+        }
+        _ => false,
+    }
+}
+
+/// What `module.exports = value` makes the module itself; `targets` are those of
+/// the chain that it ends.
+fn whole_of<'c>(
+    value: Node,
+    targets: &[(&'c str, Node)],
+    content: &'c str,
+    block: usize,
+) -> Whole<'c> {
+    if let Some(function) = function_value(value) {
+        let own = function
+            .child_by_field_name("name")
+            .map_or("", |name| text(name, content));
+        let name = targets.last().and_then(|(target, _)| {
+            target
+                .strip_prefix("module.exports.")
+                .or_else(|| target.strip_prefix("exports."))
+        });
+        Whole::Written(own, name.unwrap_or_default())
+    } else if value.kind() == "identifier" {
+        Whole::Named(text(value, content), block)
+    } else {
+        Whole::Other
+    }
+}
+
 /// `module.exports = ..`, `module.exports.a = ..` and `exports.a = ..`, also in
 /// a chain.
 fn common_assignment<'c>(
@@ -1113,14 +1230,26 @@ fn common_assignment<'c>(
     {
         let inner = unwrapped(value);
         if text(inner, content) != "exports" {
+            let ways = export_ways(inner, content);
+            let same = keeps_module(inner, content);
             let ways = if branch {
-                export_ways(inner, content)
+                ways
             } else {
+                let before = (std::mem::take(&mut read.itself), read.written.take());
                 read.forget();
+                if same {
+                    (read.itself, read.written) = before;
+                }
                 // `exports = module.exports = ..` keeps them one.
                 read.replaced = !targets.iter().any(|(target, _)| *target == "exports");
                 vec![Way::Value(inner)]
             };
+            if !same {
+                read.itself.push(whole_of(inner, &targets, content, block));
+            }
+            if let Some(function) = function_value(inner) {
+                read.written = Some(function.byte_range());
+            }
             for way in ways {
                 match way {
                     Way::Kept => {}
@@ -1151,6 +1280,7 @@ fn common_assignment<'c>(
                 read.unknown = Some(read.steps);
             }
             read.replaced = false;
+            read.itself.push(Whole::Other);
         } else if read.replaced || read.maybe_replaced {
             read.forget();
             read.replaced = false;
@@ -1241,7 +1371,7 @@ mod tests {
         let tree = crate::index::syntax_tree::parse(&mut parser, content).unwrap();
         rows(python, tree.root_node(), content)
             .into_iter()
-            .filter(|row| row.bound_name != GIVEN)
+            .filter(|row| row.bound_name.starts_with(GIVEN_NAME))
             .map(|row| {
                 let lines = row.source_path.replace('\t', " ").replace('\n', "|");
                 format!("{}={lines}", &row.bound_name[GIVEN_NAME.len()..])
@@ -1687,6 +1817,75 @@ function unexported() {}
             ),
         ] {
             assert_eq!(given("a.js", content), expected, "{content}");
+        }
+    }
+
+    /// The row that says which function the module is.
+    fn itself(content: &str) -> Option<String> {
+        let mut parser = Parser::new();
+        let language = crate::index::languages::typescript::select_ts_language(None);
+        parser.set_language(&language).unwrap();
+        let tree = crate::index::syntax_tree::parse(&mut parser, content).unwrap();
+        rows(false, tree.root_node(), content)
+            .into_iter()
+            .find(|row| row.bound_name == GIVEN_ITSELF)
+            .map(|row| row.source_path.replace('\t', " "))
+    }
+
+    #[test]
+    fn a_module_that_is_one_function_says_which() {
+        for (content, expected) in [
+            ("function load() {}\nmodule.exports = load;", "def load"),
+            ("module.exports = load;\nfunction load() {}", "def load"),
+            ("const load = () => {};\nmodule.exports = load;", "def load"),
+            ("module.exports = function load() {};", "expr load "),
+            ("module.exports = (a) => a;", "expr  "),
+            ("exports = module.exports = function () {};", "expr  "),
+            ("module.exports = exports.go = function () {};", "expr  go"),
+            (
+                "module.exports = function load() {};\n\
+                 module.exports = Object.assign(module.exports, { a: 1 });",
+                "expr load ",
+            ),
+            (
+                "module.exports = function load() {};\nmodule.exports = module.exports || {};",
+                "expr load ",
+            ),
+            (
+                "exports = module.exports = function load() {};\nmodule.exports = exports;",
+                "expr load ",
+            ),
+            (
+                "const a = (module.exports = function load() {});",
+                "expr load ",
+            ),
+            (
+                "if (x) { module.exports = load; }\nfunction load() {}",
+                "def load",
+            ),
+        ] {
+            assert_eq!(itself(content).as_deref(), Some(expected), "{content}");
+        }
+        for content in [
+            "module.exports = wrap(function () {});",
+            "module.exports = load;",
+            "const load = require('./load');\nmodule.exports = load;",
+            "class Load {}\nmodule.exports = Load;",
+            "module.exports = function () {};\nmodule.exports = { a };",
+            "module.exports = function () {};\n(module.exports = { a }) && b;",
+            "module.exports = function () {};\nconst b = (module.exports = { a });",
+            "module.exports = function () {};\nmodule.exports = exports;",
+            "module.exports = function () {};\nmodule.exports = { a: 'module.exports' };",
+            "module.exports = function () {};\nmodule.exports = wrap(module.exports);",
+            "module.exports = function () {};\nmodule.exports = { ...module.exports, a };",
+            "module.exports = function () {};\nmodule.exports = Object.assign({}, module.exports);",
+            "module.exports = function () {};\nmodule.exports = module.exports.default;",
+            "function f() {}\nfunction g() {}\nmodule.exports = f;\nif (x) module.exports = g;",
+            "if (x) module.exports = function () {};\nelse module.exports = function () {};",
+            "function f() {}\nmodule.exports = f;\nif (x) module.exports = exports;",
+            "exports.a = function () {};",
+        ] {
+            assert_eq!(itself(content), None, "{content}");
         }
     }
 }

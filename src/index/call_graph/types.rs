@@ -57,6 +57,13 @@ impl ResolutionStatus {
 /// called there (0797). Such a row is stored only with a target.
 pub(crate) const VALUE_EVIDENCE: &str = "value:";
 
+/// Ends the evidence of a use of the module function by its own name, inside it
+/// (0814).
+pub(crate) const ITSELF_EVIDENCE: &str = " #itself";
+
+/// Before the module in the evidence of `require('./a')(..)` (0814).
+pub(crate) const LOADED_CALL: &str = "call_expr:require:";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallEdge {
     pub caller_name: String,

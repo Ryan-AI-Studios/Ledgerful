@@ -23,8 +23,8 @@ pub(crate) use state::{
     build_ms, claim_post_commit_rebuild, generation as call_graph_generation,
     invalidate as invalidate_call_graph, set_build_ms,
 };
-pub(crate) use types::VALUE_EVIDENCE;
 pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
+pub(crate) use types::{ITSELF_EVIDENCE, LOADED_CALL, VALUE_EVIDENCE};
 
 #[cfg(test)]
 mod tests;

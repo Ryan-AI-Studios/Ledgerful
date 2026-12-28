@@ -1,4 +1,5 @@
 use super::common::{exported_name, function_value, is_function};
+use crate::index::module_exports::module_function;
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -31,6 +32,9 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
     let around = Surroundings::of(tree.root_node());
+    let itself = module_function(tree.root_node(), content);
+    // The symbol of `itself`, its node and whether it is also `exports.name`.
+    let mut module_symbol = None;
 
     let mut symbols = Vec::new();
     // What `exports.name = ..` gives, and the functions that the file declares
@@ -92,6 +96,9 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
         let mut qualified_name = None;
         let mut arrow_host_for_mods: Option<Node<'_>> = None;
         let mut is_export_assignment = false;
+        let is_itself = symbol_node
+            .zip(itself)
+            .is_some_and(|(node, itself)| node.id() == itself.id());
         if is_arrow {
             let Some(node) = symbol_node else {
                 continue;
@@ -117,6 +124,12 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
                         arrow_host_for_mods =
                             find_ancestor_at_byte(node, &above, "public_field_definition", start);
                     }
+                }
+                // `module.exports = function ..`, named after the loop.
+                None if is_itself => {
+                    name = "default".to_string();
+                    is_public = true;
+                    kind = SymbolKind::Function;
                 }
                 None => continue, // anonymous function: emit no symbol
             }
@@ -167,7 +180,8 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
         }
 
         let outside_functions = !above.iter().any(|node| is_function(node.kind()));
-        if !is_export_assignment && kind == SymbolKind::Function && outside_functions {
+        if !is_export_assignment && !is_itself && kind == SymbolKind::Function && outside_functions
+        {
             declared.insert(name.clone());
         }
         let symbol = Symbol {
@@ -184,10 +198,36 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             entrypoint_kind: None,
             metadata,
         };
-        if is_export_assignment {
+        if let Some(node) = symbol_node.filter(|_| is_itself) {
+            module_symbol = Some((symbol, node, is_export_assignment));
+        } else if is_export_assignment {
             exported.push(symbol);
         } else {
             symbols.push(symbol);
+        }
+    }
+
+    // The function that the file is goes by its own name, or by `default` when
+    // another function of the file has that one, with its name after the path as
+    // in `export default` (0814). `exports.name = module.exports = ..` keeps `name`.
+    if let Some((mut symbol, node, is_export_assignment)) = module_symbol {
+        if is_export_assignment && !declared.contains(&symbol.name) {
+            exported.push(symbol);
+        } else {
+            let own = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text_owned(name, content))
+                .filter(|name| {
+                    !declared.contains(name) && !exported.iter().any(|other| &other.name == name)
+                });
+            symbol.name = own.unwrap_or_else(|| "default".to_string());
+            if let Some(qualified_name) = module_qualified_name(path, &symbol.name) {
+                symbol.qualified_name = Some(qualified_name);
+                if let Some(sig) = extract_typescript_signature(node, content, &symbol.name, None) {
+                    write_signature_metadata(&mut symbol.metadata, &sig);
+                }
+                symbols.push(symbol);
+            }
         }
     }
 
@@ -261,7 +301,8 @@ struct ArrowHost {
 /// 4. `exports.name = ..` or `module.exports.name = ..` outside any function →
 ///    the public function `name` (0802)
 ///
-/// The own name of a function expression is not its name here.
+/// The own name of a function expression is not its name here. `module.exports =
+/// ..` is no host here, see [`module_function`].
 ///
 /// The arrow must be the **direct** value of the host after unwrapping pure
 /// expression wrappers (`parenthesized_expression`, `as_expression`, …).
@@ -335,7 +376,7 @@ fn resolve_arrow_host(
                     // Module-derived QN from full path (dirs + stem), not bare stem:
                     // `src/foo/index.ts` and `src/bar/index.ts` must not both be
                     // `index.default` (codex R2 P2).
-                    let qn = default_export_qualified_name(path)?;
+                    let qn = module_qualified_name(path, "default")?;
                     return Some(ArrowHost {
                         name: "default".to_string(),
                         qualified_name: Some(qn),
@@ -476,8 +517,9 @@ fn find_ancestor_at_byte<'a>(
         .copied()
 }
 
-/// `src/foo/index.ts` → `src.foo.index.default` (path separators → dots, no ext).
-fn default_export_qualified_name(path: Option<&Path>) -> Option<String> {
+/// `src/foo/index.ts` and `name` → `src.foo.index.name` (path separators → dots,
+/// no ext). The name is `default` for `export default`.
+fn module_qualified_name(path: Option<&Path>, name: &str) -> Option<String> {
     let path = path?;
     let mut parts: Vec<String> = Vec::new();
     for comp in path.components() {
@@ -502,7 +544,7 @@ fn default_export_qualified_name(path: Option<&Path>) -> Option<String> {
     if parts.iter().any(|p| p.is_empty()) {
         return None;
     }
-    Some(format!("{}.default", parts.join(".")))
+    Some(format!("{}.{name}", parts.join(".")))
 }
 
 fn extract_ts_modifiers(node: Node<'_>, content: &str) -> Vec<String> {
@@ -1282,6 +1324,7 @@ mod tests {
             assert_eq!(
                 functions(content, path),
                 [
+                    "default@11 pub",
                     "far@3 pub",
                     "go@2 pub",
                     "inner@12",
@@ -1291,6 +1334,133 @@ mod tests {
                 ],
                 "{path}"
             );
+        }
+    }
+
+    /// 0814: `module.exports = ..` with a function gives the function that the
+    /// file is.
+    #[test]
+    fn a_function_that_the_module_is_has_a_row() {
+        for (content, expected) in [
+            (
+                "module.exports = function load(a) { return a; };",
+                &["load src.lib.load@1 pub"][..],
+            ),
+            (
+                "module.exports = function () {};",
+                &["default src.lib.default@1 pub"],
+            ),
+            (
+                "module.exports = (a) => a;",
+                &["default src.lib.default@1 pub"],
+            ),
+            (
+                "exports = module.exports = (function* () {});",
+                &["default src.lib.default@1 pub"],
+            ),
+            (
+                "module.exports = exports = async function run() {};",
+                &["run src.lib.run@1 pub"],
+            ),
+            (
+                "if (x) { module.exports = function () {}; }",
+                &["default src.lib.default@1 pub"],
+            ),
+            // The declared function keeps the name, also one of `exports.name`.
+            (
+                "function load() {}\nmodule.exports = function load() {};",
+                &["default src.lib.default@2 pub", "load -@1"],
+            ),
+            (
+                "module.exports = function load() {};\nexports.load = () => 1;",
+                &["default src.lib.default@1 pub", "load -@2 pub"],
+            ),
+            // The last one counts.
+            (
+                "module.exports = function a() {};\nmodule.exports = function b() {};",
+                &["b src.lib.b@2 pub"],
+            ),
+            // Another value for sure, and one that may be.
+            (
+                "module.exports = function a() {};\nmodule.exports = { b: 1 };",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\nmodule.exports = exports;",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\n(x = 1, (module.exports = { b: 1 }));",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\nconst c = module.exports = { b: 1 };",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\n\
+                 try { go(); } finally { module.exports = { b: 1 }; }",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\n\
+                 try { module.exports = { b: 1 }; } catch (e) {}",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = function a() {};\n(module.exports = { b: 1 }) && x;",
+                &[],
+            ),
+            (
+                "module.exports = function a() {};\nmodule.exports = { b: 'module.exports' };",
+                &[],
+            ),
+            (
+                "exports = module.exports = function a() {};\nmodule.exports = exports;",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = function a() {};\nx && (module.exports = { b: 1 });",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = function a() {};\n\
+                 module.exports = Object.assign(module.exports, { b: 1 });",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = function a() {};\nif (x) { module.exports = {}; }",
+                &["a src.lib.a@1 pub"],
+            ),
+            (
+                "module.exports = exports.go = function () {};",
+                &["go -@1 pub"],
+            ),
+            (
+                "function go() {}\nmodule.exports = exports.go = function () {};",
+                &["default src.lib.default@2 pub", "go -@1"],
+            ),
+            ("module.exports = wrap(function () {});", &[]),
+            ("module.exports.a.b = function () {};", &[]),
+            (
+                "function f() { module.exports = function () {}; }",
+                &["f -@1"],
+            ),
+        ] {
+            for path in ["src/lib.js", "src/lib.ts"] {
+                let mut found: Vec<String> = extract_at(content, path)
+                    .into_iter()
+                    .filter(|s| s.kind == SymbolKind::Function)
+                    .map(|s| {
+                        let public = if s.is_public { " pub" } else { "" };
+                        let qualified = s.qualified_name.unwrap_or_else(|| "-".to_string());
+                        let line = s.line_start.unwrap();
+                        format!("{} {qualified}@{line}{public}", s.name)
+                    })
+                    .collect();
+                found.sort();
+                assert_eq!(found, expected, "{path}: {content}");
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
+use crate::index::module_exports::{GIVEN_ITSELF, GIVEN_NAME};
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::python_builtins::is_python_builtin;
 use crate::index::std_methods::is_std_method;
@@ -21,7 +22,9 @@ mod imports;
 mod inline;
 mod module_calls;
 pub use imports::{FileBindings, ImportIndex, Imports};
-pub(crate) use imports::{PathTarget, resolve_loaded, resolve_tag, resolve_value};
+pub(crate) use imports::{
+    PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
+};
 pub use module_calls::ModuleRef;
 pub(crate) use module_calls::resolve_module_call;
 mod reach;
@@ -317,6 +320,38 @@ impl ResolveInput<'_> {
             .collect()
     }
 
+    /// Whether the file of `c` gives out its own function as `default`, and is
+    /// no function itself.
+    fn gives_default(&self, c: &ResolveCandidate) -> bool {
+        let rows = self
+            .imports
+            .and_then(|found| found.bindings.get(&c.file_id));
+        rows.is_some_and(|rows| {
+            rows.get(&format!("{GIVEN_NAME}default"))
+                .is_some_and(|row| row.source_path == "def\tdefault")
+                && !rows.contains_key(GIVEN_ITSELF)
+        })
+    }
+
+    /// Whether `c` is a module function (0814), which no name with a dot means.
+    /// `lib.default()` means the function of `export default`: the file gives it
+    /// out as `default` and has no other function `default`, which would be that
+    /// of `exports.default = ..`.
+    fn is_only_the_module(&self, c: &ResolveCandidate) -> bool {
+        let other = || {
+            let all = self.candidates_by_bare_name.get("default");
+            all.is_some_and(|all| {
+                // Not a method `default` of some class.
+                all.iter().any(|other| {
+                    other.file_id == c.file_id
+                        && other.symbol_id != c.symbol_id
+                        && other.symbol_kind == "Function"
+                })
+            })
+        };
+        is_default_export(c) && !(c.symbol_name == "default" && self.gives_default(c) && !other())
+    }
+
     /// A test, bench or example program is not part of the other code.
     fn reaches(&self, c: &ResolveCandidate) -> bool {
         !self.test_program(c.file_id) || self.test_program(self.caller_file_id)
@@ -439,6 +474,14 @@ impl ResolveInput<'_> {
     }
 }
 
+/// The function of `export default ..` or of `module.exports = ..` (0814): no
+/// call by its name from elsewhere means it. Only for a candidate of a script
+/// that `callable` kept: no other function there has a `.` in its qualified name,
+/// as a method is a `Method` and `one::help` is left out.
+fn is_default_export(c: &ResolveCandidate) -> bool {
+    c.symbol_kind == "Function" && c.qualified_name.contains('.')
+}
+
 fn resolved(c: &ResolveCandidate) -> ResolveResult {
     ResolveResult {
         callee_symbol_id: Some(c.symbol_id),
@@ -531,8 +574,15 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
         .unwrap_or(&[]);
     let mut matches = input.callable(candidates);
     matches.retain(|c| {
-        c.qualified_name.contains('.') && (c.file_id == input.caller_file_id || input.reaches(c))
+        c.qualified_name.contains('.')
+            && (!is_default_export(c) || (name == "default" && input.gives_default(c)))
+            && (c.file_id == input.caller_file_id || input.reaches(c))
     });
+    // `x.default()` can be a method or that of a module. Nothing says which
+    // module, but it keeps the call from going to the only method.
+    if matches.iter().all(|c| is_default_export(c)) {
+        matches.clear();
+    }
     Some(pick_by_name(input, name, matches))
 }
 
@@ -654,6 +704,10 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         let mut qn_matches = input.callable(qn_raw);
         if !multi_segment {
             input.retain_plain_targets(&normalized, &mut qn_matches);
+        }
+        // `lib.load()` is not the function that `lib.js` is (0814).
+        if input.family(input.caller_file_id) == Some(Family::Script) {
+            qn_matches.retain(|c| !input.is_only_the_module(c));
         }
         match qn_matches.len() {
             1 if !multi_segment => return imports::settled(input, qn_matches[0]),
@@ -1346,7 +1400,8 @@ mod tests {
                     .enumerate()
                     .map(|(id, (file_id, qn))| {
                         let bare = qn.rsplit('.').next().unwrap();
-                        cand(id as i64, *file_id, bare, qn, "Function")
+                        let kind = if *qn == bare { "Function" } else { "Method" };
+                        cand(id as i64, *file_id, bare, qn, kind)
                     })
                     .collect(),
             );

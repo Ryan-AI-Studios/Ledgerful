@@ -792,7 +792,7 @@ fn an_incremental_index_gives_the_rows_of_a_full_one__slow() {
     ]);
     assert!(calls(&root).contains(&"k01:start -> tool.js".to_string()));
     // The target script becomes a module, a caller appears, an import goes and
-    // the required file has another function.
+    // the required file is another function (0814).
     write(
         &root,
         "tool.js",
@@ -818,7 +818,7 @@ fn an_incremental_index_gives_the_rows_of_a_full_one__slow() {
         [
             "j01:globalOne -> UNRESOLVED",
             "j02:globalTwo -> UNRESOLVED",
-            "k01:start -> UNRESOLVED",
+            "k01:walk -> tool.js",
             "run:load -> UNRESOLVED",
             "run:save -> lib.py",
         ]
