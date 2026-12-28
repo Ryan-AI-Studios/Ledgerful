@@ -2475,7 +2475,6 @@ ledgerful scan --impact --json --paths src/foo.rs
   (not `Public symbol modified:`). A Rust file whose only such symbols are
   `pub(crate)` or the like reads
   `Internal API present (prospective): {path} ({n} internal symbol(s))`.
-  Per-symbol 30×N does not apply.
   These reasons are low (0819). HIGH is still possible, for example from a
   protected path.
   `schemaVersion` unchanged.
