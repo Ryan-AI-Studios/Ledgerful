@@ -75,6 +75,8 @@ const FILES: [(&str, &str); 26] = [
          export function privately() { run(); }\n\
          export function required() { r(); }\n\
          export function made() { new a(); }\n\
+         export function inside() { const { go: i } = require('./lib/common'); i(); }\n\
+         export function member() { const m = require('./lib/other').load; m(); }\n\
          export function tagged() { return <V />; }\n\
          export function dotted() { return <ns.Row />; }\n\
          export function valued(list) { return list.map(b); }\n\
@@ -108,13 +110,15 @@ const FILES: [(&str, &str); 26] = [
     ),
 ];
 
-const LINKS: [&str; 16] = [
+const LINKS: [&str; 18] = [
     "app.jsx:anonymous -> lib/anon.js:lib.anon.default:1",
     "app.jsx:arrow -> lib/arrow.js:lib.arrow.default:1",
     "app.jsx:declared -> lib/named.js:f:1",
     "app.jsx:dotted -> lib/row.jsx:Row:1",
+    "app.jsx:inside -> lib/common.js:load:1",
     "app.jsx:listed -> lib/as.js:g:1",
     "app.jsx:made -> lib/fn.js:load:1",
+    "app.jsx:member -> lib/other.js:load:1",
     "app.jsx:passed -> lib/fn.js:load:1",
     "app.jsx:plain -> lib/fn.js:load:1",
     "app.jsx:privately -> lib/private.js:start:2",

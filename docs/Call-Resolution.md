@@ -339,12 +339,13 @@ class field or of `export default` is not linked.
 In TypeScript and JavaScript these calls name the class or function `X` of the method:
 
 - `X.name()` where an import gives `X`: `import { X } from ..`, `import { X as Y } from ..`,
-  `import X from ..`, `const X = require(..)` and `const { X } = require(..)`. The import is
+  `import X from ..`, `const X = require(..)`, `const { X } = require(..)` and
+  `const X = require(..).X`. The import is
   followed as for [a call through a module](#a-call-through-a-module-0803), also through
   files that pass `X` on, and the call goes to the method `name` that the file of `X` writes
   for it. A parameter or another variable `X` around the call is not the import.
 - `new X(..).name()` with an imported `X`, also of a `require` inside the function, or one
-  that the file declares.
+  that the file declares. A parameter or another variable `X` around the call is neither.
 - `X.name()` in a file with an `X.name` goes to that one, also when another file has the
   same pair. There a parameter or local variable `X` is not told apart from `X`.
 
@@ -357,7 +358,9 @@ Without such a name the only method of the project with the name is meant:
 when `name` is one that arrays, strings, maps, promises or other built-ins have too, such as
 `push`, `get`, `join` or `then` (the list is in `src/index/std_methods.rs`):
 `parts.map(..).join()` is no call of a method `join` of the project. This leaves out true
-calls of such a method on a value, as in `makeList().push(x)`. `require('./file').name()`
+calls of such a method on a value, as in `makeList().push(x)`. `X.push()` still counts when a
+module gives `X` in a form that is not followed: `const X = require('./x') || {}`, or a file
+that passes it on without its name, `module.exports = { ...models }`. `require('./file').name()`
 still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of
@@ -749,7 +752,8 @@ out as `default`. This holds for a call, `new run()`, a tag `<Run />` and a hand
 
 - `import run from ..` and `import { default as run } from ..`;
 - `import { load as run } from ..`, also without `as`;
-- `const { load: run } = require(..)`, also without the new name.
+- `const { load: run } = require(..)`, also without the new name, and
+  `const run = require(..).load`, inside a function too.
 
 The function is found by what the other file writes, as for
 [a call through a module](#a-call-through-a-module-0803):

@@ -154,11 +154,11 @@ impl CallContext {
             let around = around_call(&callers, call_edge.at, inline, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
-            let receiver = receivers.of(call_edge);
-            let bound = caller_bindings.contains_key(&call_edge.callee_name);
-            let given = receivers.of_plain(call_edge, bound);
+            let (receiver, hidden) = receivers.of(call_edge);
+            let given = receivers.of_plain(call_edge);
             let mut reach = Reach::of(&self.rust_facts, call_edge, &around);
             reach.receiver = &receiver;
+            reach.hidden = hidden;
             reach.given = &given;
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))

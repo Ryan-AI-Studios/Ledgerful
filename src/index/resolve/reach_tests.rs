@@ -74,6 +74,7 @@ impl Project {
             unseen: None,
             receiver: &[],
             given: &[],
+            hidden: Hidden::default(),
         };
         reach.allows(&candidate, caller_id)
     }
@@ -255,6 +256,7 @@ fn a_row_without_facts_stays() {
         unseen: None,
         receiver: &[],
         given: &[],
+        hidden: Hidden::default(),
     };
     assert!(reach.allows(&candidate, 2));
 }

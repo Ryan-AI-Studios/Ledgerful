@@ -386,10 +386,18 @@ fn called_method<'c>(node: Node, content: &'c str) -> Option<&'c str> {
 /// Whether the index has the function `node`, or the one that it holds, so that
 /// the calls inside have a caller.
 fn is_named_function(node: Node, content: &str) -> bool {
-    matches!(
-        node.kind(),
-        "function_declaration" | "generator_function_declaration" | "method_definition"
-    ) || hosted_function(node, content).is_some()
+    match node.kind() {
+        "function_declaration" | "generator_function_declaration" => true,
+        // `[key]() {}` and `'a-b'() {}` have no name in the index. A method of an
+        // object can have none: its calls are kept too.
+        "method_definition" => {
+            node.parent().is_some_and(|of| of.kind() == "class_body")
+                && node
+                    .child_by_field_name("name")
+                    .is_some_and(|name| name.kind() == "property_identifier")
+        }
+        _ => hosted_function(node, content).is_some(),
+    }
 }
 
 fn read_script<'c>(node: Node, ambient: bool, content: &'c str, read: &mut Read<'c>) {

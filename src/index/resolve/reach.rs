@@ -79,6 +79,21 @@ pub struct Reach<'a> {
     pub receiver: &'a [ModuleRef],
     /// The imports that a plain name of a script can be where it stands (0817).
     pub given: &'a [ModuleRef],
+    /// What the name of the receiver surely is not (0818).
+    pub hidden: Hidden,
+}
+
+/// What the name `X` of `X.name()` or `new X().name()` in a script surely is
+/// not where the call stands, by the scopes of the file, and whether some module
+/// gives it (0818).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hidden {
+    /// Not the `X` that the file imports: a parameter or a local has the name.
+    pub import: bool,
+    /// Not a class `X` of the file: a parameter, a local or an import has it.
+    pub class: bool,
+    /// A module gives it, in a form that is not followed, as `require('./x') || {}`.
+    pub loaded: bool,
 }
 
 impl<'a> Reach<'a> {
@@ -91,6 +106,7 @@ impl<'a> Reach<'a> {
             unseen: None,
             receiver: &[],
             given: &[],
+            hidden: Hidden::default(),
         }
     }
 
