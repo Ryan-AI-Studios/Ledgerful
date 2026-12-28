@@ -116,6 +116,12 @@ fn is_lock_file(path: &str) -> bool {
     name.ends_with(".lock")
         || matches!(
             name,
-            "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "go.sum" | "bun.lockb"
+            "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "go.sum"
+                | "bun.lockb"
+                | "packages.lock.json"
+                | "gradle.lockfile"
         )
 }

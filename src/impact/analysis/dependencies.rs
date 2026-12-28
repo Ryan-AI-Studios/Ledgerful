@@ -176,17 +176,8 @@ impl ImpactProvider for DependencyImpactProvider {
                                 format!("Data model {what}: {} ({})", model.name, model.kind);
                             let reason = if model.added {
                                 RiskReason::low(text)
-                            } else if model.removed
-                                && let Some(user) =
-                                    outside_user(packet, &touched, change, &model.name)
-                            {
-                                RiskReason::high(text).with_plain(format!(
-                                    "{} was removed, {} still {} it",
-                                    model.name,
-                                    user.caller_symbol_name,
-                                    use_verb(packet, user)
-                                ))
                             } else {
+                                // Nothing links a model to its users.
                                 RiskReason::medium(text)
                             };
                             reasons.push(reason.with_role(role(change)).for_path_weight(weight));

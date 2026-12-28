@@ -66,7 +66,7 @@ impl EnrichmentProvider for ServiceProvider {
             }
 
             // Consumers that a change of a contract may break.
-            let mut broken = Vec::new();
+            let mut broken = std::collections::BTreeSet::new();
             for change in &mut packet.changes {
                 let path_to_check = change.old_path.as_ref().unwrap_or(&change.path);
                 let path_str = path_to_check.to_string_lossy().replace('\\', "/");
@@ -111,7 +111,7 @@ impl EnrichmentProvider for ServiceProvider {
                                 broken_consumers.len()
                             );
                             change.analysis_warnings.push(warning.clone());
-                            broken.push(warning);
+                            broken.insert(warning);
                         }
                     }
                 }
