@@ -28,6 +28,10 @@ pub(crate) struct ImportSite {
     pub import: Import,
     /// The place may fail on purpose: a `try`, or `with suppress(..)`.
     pub guarded: bool,
+    /// The names that a script takes by name from the module (0821): `x` of
+    /// `import { x as y }`, `export { x } from` and `const { x } = require(..)`,
+    /// and `default` of `import x`. A Python import has its name in [`Import`].
+    pub names: Vec<String>,
 }
 
 /// The imports of `content`. Empty for another language and for a file that
@@ -81,10 +85,11 @@ fn string_value<'c>(node: Node, content: &'c str) -> Option<&'c str> {
 
 /// Read one node of a script. Says whether what is below it may fail on purpose.
 fn script_node(node: Node, content: &str, guarded: bool, sites: &mut Vec<ImportSite>) -> bool {
-    let mut add = |module: &str, guarded: bool| {
+    let mut add = |module: &str, guarded: bool, names: Vec<String>| {
         sites.push(ImportSite {
             import: Import::Script(module.to_string()),
             guarded,
+            names,
         });
     };
     match node.kind() {
@@ -99,7 +104,7 @@ fn script_node(node: Node, content: &str, guarded: bool, sites: &mut Vec<ImportS
         "import_statement" | "export_statement" | "import_require_clause" => {
             let source = node.child_by_field_name("source");
             if let Some(module) = source.and_then(|source| string_value(source, content)) {
-                add(module, guarded);
+                add(module, guarded, named(node, content));
             }
         }
         "call_expression" => {
@@ -114,13 +119,81 @@ fn script_node(node: Node, content: &str, guarded: bool, sites: &mut Vec<ImportS
                     .named_children(&mut cursor)
                     .find(|child| child.kind() != "comment");
                 if let Some(module) = first.and_then(|first| string_value(first, content)) {
-                    add(module, guarded);
+                    add(module, guarded, taken(node, content));
                 }
             }
         }
         _ => {}
     }
     guarded
+}
+
+/// The names that an `import` or an `export .. from` takes.
+fn named(statement: Node, content: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut add = |specifier: Node| {
+        if let Some(name) = specifier.child_by_field_name("name") {
+            let name = string_value(name, content).unwrap_or_else(|| text(name, content));
+            names.push(name.to_string());
+        }
+    };
+    let mut defaults = false;
+    let mut cursor = statement.walk();
+    for clause in statement.named_children(&mut cursor) {
+        let mut inner = clause.walk();
+        for part in clause.named_children(&mut inner) {
+            match (clause.kind(), part.kind()) {
+                ("export_clause", "export_specifier") => add(part),
+                ("import_clause", "identifier") => defaults = true,
+                ("import_clause", "named_imports") => {
+                    let mut specifiers = part.walk();
+                    part.named_children(&mut specifiers)
+                        .filter(|specifier| specifier.kind() == "import_specifier")
+                        .for_each(&mut add);
+                }
+                _ => {}
+            }
+        }
+    }
+    if defaults {
+        names.push("default".to_string());
+    }
+    names
+}
+
+/// The names that `const { a, b: c } = require(..)` takes. One with a default
+/// value can be missing.
+fn taken(call: Node, content: &str) -> Vec<String> {
+    let requires = call
+        .child_by_field_name("function")
+        .is_some_and(|function| text(function, content) == "require");
+    let pattern = call
+        .parent()
+        .filter(|parent| {
+            requires
+                && parent.kind() == "variable_declarator"
+                && parent.child_by_field_name("value") == Some(call)
+        })
+        .and_then(|parent| parent.child_by_field_name("name"))
+        .filter(|name| name.kind() == "object_pattern");
+    let Some(pattern) = pattern else {
+        return Vec::new();
+    };
+    let mut cursor = pattern.walk();
+    pattern
+        .named_children(&mut cursor)
+        .filter_map(|property| match property.kind() {
+            "shorthand_property_identifier_pattern" => Some(text(property, content)),
+            "pair_pattern" => {
+                let value = property.child_by_field_name("value")?;
+                let key = property.child_by_field_name("key")?;
+                (value.kind() != "assignment_pattern" && key.kind() != "computed_property_name")
+                    .then(|| string_value(key, content).unwrap_or_else(|| text(key, content)))
+            }
+            _ => None,
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Read one node of Python. Says whether what is below it may fail on purpose.
@@ -133,7 +206,13 @@ fn python_node(node: Node, content: &str, guarded: bool, sites: &mut Vec<ImportS
         };
         Some(without_spaces(text(dotted, content)))
     };
-    let mut add = |import: Import| sites.push(ImportSite { import, guarded });
+    let mut add = |import: Import| {
+        sites.push(ImportSite {
+            import,
+            guarded,
+            names: Vec::new(),
+        });
+    };
     match node.kind() {
         "try_statement" => return true,
         "with_statement" => return guarded || suppresses(node, content),
@@ -190,6 +269,7 @@ fn rust_modules(root: Node, content: &str, sites: &mut Vec<ImportSite>) {
                     sites.push(ImportSite {
                         import,
                         guarded: false,
+                        names: Vec::new(),
                     });
                 }
                 attributes.clear();
@@ -228,6 +308,7 @@ mod tests {
         ImportSite {
             import: Import::Script(module.to_string()),
             guarded,
+            names: Vec::new(),
         }
     }
 
@@ -238,6 +319,8 @@ mod tests {
             const g = () => import('./g');\ntry { require('./h'); } catch (e) {}\n\
             import('./i').catch(() => null);\n// import './no';\nconst s = \"require('./no')\";\n";
         let mut found = import_sites("x.ts", text);
+        // The names have a test of their own.
+        found.iter_mut().for_each(|site| site.names.clear());
         found.sort_by_key(|site| format!("{:?}", site.import));
         let mut expected: Vec<ImportSite> = ["./a", "./b", "./c", "./d", "./e", "./f", "./g"]
             .iter()
@@ -251,7 +334,11 @@ mod tests {
     fn python_modules_and_names_with_their_guards() {
         let text = "import a, b.c as d\nfrom .. import e\ntry:\n    import f\nexcept ImportError:\n    pass\n";
         let found = import_sites("x.py", text);
-        let has = |import: Import, guarded: bool| found.contains(&ImportSite { import, guarded });
+        let has = |import: Import, guarded: bool| {
+            found
+                .iter()
+                .any(|site| site.import == import && site.guarded == guarded)
+        };
         assert!(has(Import::Python("a".into()), false), "{found:?}");
         assert!(has(Import::Python("b.c".into()), false), "{found:?}");
         assert!(has(Import::Python("..".into()), false), "{found:?}");
@@ -261,6 +348,36 @@ mod tests {
         };
         assert!(has(name, false), "{found:?}");
         assert!(has(Import::Python("f".into()), true), "{found:?}");
+    }
+
+    #[test]
+    fn a_script_takes_names_in_many_ways() {
+        let text = "import d, { a, b as c } from './a';\nimport type { T } from './b';\n\
+            export { x as y, default } from './c';\nconst { e, f: g, h = 1, ...i } = require('./d');\n\
+            import * as ns from './e';\nexport * from './f';\n";
+        let mut found: Vec<(Import, Vec<String>)> = import_sites("x.ts", text)
+            .into_iter()
+            .map(|mut site| {
+                site.names.sort();
+                (site.import, site.names)
+            })
+            .collect();
+        found.sort_by_key(|site| format!("{:?}", site.0));
+        let expected: Vec<(Import, Vec<String>)> = [
+            ("./a", &["a", "b", "default"][..]),
+            ("./b", &["T"]),
+            ("./c", &["default", "x"]),
+            ("./d", &["e", "f"]),
+            ("./e", &[]),
+            ("./f", &[]),
+        ]
+        .iter()
+        .map(|(module, names)| {
+            let names = names.iter().map(|name| name.to_string()).collect();
+            (Import::Script(module.to_string()), names)
+        })
+        .collect();
+        assert_eq!(found, expected);
     }
 
     #[test]

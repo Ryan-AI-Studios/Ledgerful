@@ -1,4 +1,5 @@
-//! Which files still import a file that the change deletes or moves (0820).
+//! Which files still import a file that the change deletes or moves (0820), or
+//! a name that a changed file no longer offers (0821).
 //!
 //! Every path and text is read from the side that the change is compared to:
 //! the work tree, or the head commit of a range. A reason needs both that the
@@ -6,9 +7,12 @@
 //! file now, so doubt says nothing.
 
 use crate::git::blob::read_blob_at;
-use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
-use crate::impact::packet::{ChangedFile, GoneImport, ImpactPacket};
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
+use crate::impact::packet::{
+    ChangedFile, GoneImport, GoneName, ImpactPacket, PreviousContent, primary_changes,
+};
 use crate::index::import_sites::{Import, ImportSite, import_sites};
+use crate::index::module_exports::offered::{offers_names, possible_names, sure_names};
 use crate::index::resolve::{
     Family, ImportIndex, file_family, join_path, python_bases, script_paths,
 };
@@ -18,7 +22,11 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
-/// Gone files that are looked at in one run.
+/// Path of a changed file → the names that it offered and no longer does.
+type Lost = BTreeMap<String, BTreeSet<String>>;
+
+/// Gone files that are looked at in one run, and changed files that are read for
+/// their names.
 const MAX_GONE: usize = 200;
 /// Files that name a gone file and are parsed in one run.
 const MAX_CANDIDATES: usize = 2000;
@@ -33,17 +41,23 @@ impl EnrichmentProvider for GoneImportProvider {
     }
 
     fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
-        let found = find(context, packet)?;
+        // Fills the previous text of the changed files once, for every provider.
+        if packet.analysis_mode != "prospective" && packet.changes.iter().any(keeps_names) {
+            previous_version::load(&context.project_root, packet);
+        }
+        let (found, names) = find(context, packet)?;
         // What to read: the importers belong to the files that must be touched.
         if let Some(blast) = packet.blast_radius.as_mut() {
-            for gone in &found {
-                blast.must_touch_files.push(gone.importer.clone());
-                blast.priority_files.insert(gone.importer.clone());
+            let importers = found.iter().map(|gone| &gone.importer);
+            for importer in importers.chain(names.iter().map(|gone| &gone.importer)) {
+                blast.must_touch_files.push(importer.clone());
+                blast.priority_files.insert(importer.clone());
             }
             blast.must_touch_files.sort_unstable();
             blast.must_touch_files.dedup();
         }
         packet.change_basis.gone_imports = found;
+        packet.change_basis.gone_names = names;
         Ok(())
     }
 }
@@ -90,6 +104,58 @@ fn slashed(path: &Path) -> String {
 fn family_of(path: &str) -> Option<Family> {
     file_family(path)
         .filter(|family| matches!(family, Family::Script | Family::Python | Family::Rust))
+}
+
+/// A file that stays and whose names can be read.
+fn keeps_names(change: &ChangedFile) -> bool {
+    matches!(change.status.as_str(), "Modified" | "Renamed") && offers_names(&slashed(&change.path))
+}
+
+/// The names that each changed file offered before and cannot offer now.
+fn lost_names(context: &EnrichmentContext, packet: &ImpactPacket, side: &Side) -> Lost {
+    let mut lost = Lost::new();
+    let Some(files) = packet.change_basis.files.as_ref() else {
+        return lost;
+    };
+    let mut changes = primary_changes(&packet.changes);
+    changes.retain(|change| keeps_names(change));
+    if changes.len() > MAX_GONE {
+        context.add_warning(format!(
+            "Imports of gone names: only {MAX_GONE} of {} changed files were read.",
+            changes.len()
+        ));
+        changes.truncate(MAX_GONE);
+    }
+    for change in changes {
+        let Some(PreviousContent::Text(before)) =
+            files.get(&change.path).map(|basis| &basis.previous)
+        else {
+            continue;
+        };
+        let path = slashed(&change.path);
+        let old_path = change
+            .old_path
+            .as_deref()
+            .map_or_else(|| path.clone(), slashed);
+        if before.len() as u64 > MAX_FILE_BYTES || family_of(&path) != family_of(&old_path) {
+            continue;
+        }
+        let Some(now) = side.read(&path).filter(|now| now != before) else {
+            continue;
+        };
+        let Some(mut names) = sure_names(&old_path, before).filter(|names| !names.is_empty())
+        else {
+            continue;
+        };
+        let Some(possible) = possible_names(&path, &now) else {
+            continue;
+        };
+        names.retain(|name| !possible.contains(name));
+        if !names.is_empty() {
+            lost.insert(path, names);
+        }
+    }
+    lost
 }
 
 /// The paths that the change takes away.
@@ -163,8 +229,8 @@ fn pathspecs(family: Family) -> &'static [&'static str] {
     }
 }
 
-/// The files of the side whose text can name a gone file.
-fn candidates(side: &Side, gone: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+/// The files of the side whose text can name one of the files in `gone`.
+fn candidates(side: &Side, gone: &BTreeSet<String>, package: bool) -> Result<BTreeSet<String>> {
     let mut wanted: BTreeMap<u8, (Family, BTreeSet<String>)> = BTreeMap::new();
     for path in gone {
         let Some(family) = family_of(path) else {
@@ -179,6 +245,9 @@ fn candidates(side: &Side, gone: &BTreeSet<String>) -> Result<BTreeSet<String>> 
             .entry(key)
             .or_insert_with(|| (family, BTreeSet::new()));
         needles_of(path, &mut entry.1);
+        if package && family == Family::Python {
+            entry.1.insert("from .".to_string());
+        }
     }
     let mut found = BTreeSet::new();
     for (family, needles) in wanted.values() {
@@ -206,14 +275,16 @@ fn candidates(side: &Side, gone: &BTreeSet<String>) -> Result<BTreeSet<String>> 
     Ok(found)
 }
 
-fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneImport>> {
+type Found = (Vec<GoneImport>, Vec<GoneName>);
+
+fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Found> {
     // Prospective paths have no edit to compare.
     if packet.analysis_mode == "prospective" {
-        return Ok(Vec::new());
+        return Ok(Found::default());
     }
     let mut gone = taken_away(&packet.changes);
-    if gone.is_empty() {
-        return Ok(Vec::new());
+    if gone.is_empty() && !packet.changes.iter().any(keeps_names) {
+        return Ok(Found::default());
     }
 
     let root = context.project_root.as_path();
@@ -223,9 +294,18 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
     let of_range = head.is_some() || matches!(packet.analysis_mode.as_str(), "base_ref" | "range");
     // A range run without its base cannot tell what was there before.
     if of_range && base.is_none() {
-        return Ok(Vec::new());
+        return Ok(Found::default());
     }
     let commit = of_range.then(|| (&repo, head.unwrap_or("HEAD")));
+    let mut side = Side {
+        root,
+        commit,
+        files: BTreeSet::new(),
+    };
+    let lost = lost_names(context, packet, &side);
+    if gone.is_empty() && lost.is_empty() {
+        return Ok(Found::default());
+    }
     let listed = match commit {
         Some((_, commit)) => git_paths(
             root,
@@ -242,23 +322,15 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
             ],
         )?,
     };
-    let files = listed
+    side.files = listed
         .into_iter()
         .filter(|path| !path.split('/').any(|part| part == "node_modules"))
         .filter(|path| commit.is_some() || root.join(path).is_file())
         .collect();
-    let side = Side {
-        root,
-        commit,
-        files,
-    };
 
     // A file that is still there is not gone, and one that never was there is
     // not taken away.
     gone.retain(|path| !side.exists(path) && read_blob_at(&repo, base, Path::new(path)).is_some());
-    if gone.is_empty() {
-        return Ok(Vec::new());
-    }
     if gone.len() > MAX_GONE {
         context.add_warning(format!(
             "Imports of gone files: only {MAX_GONE} of {} gone files were looked for.",
@@ -268,20 +340,22 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
     }
 
     // A file that Git ignores now is made by a build, so its importers are right.
-    let mut args = vec![
-        "-c",
-        "core.quotePath=false",
-        "check-ignore",
-        "--no-index",
-        "--",
-    ];
-    args.extend(gone.iter().map(String::as_str));
-    // `-z` needs its paths on stdin, so this list has one path on each line.
-    for built in git_paths(root, &args)?.iter().flat_map(|list| list.lines()) {
-        gone.remove(built);
+    if !gone.is_empty() {
+        let mut args = vec![
+            "-c",
+            "core.quotePath=false",
+            "check-ignore",
+            "--no-index",
+            "--",
+        ];
+        args.extend(gone.iter().map(String::as_str));
+        // `-z` needs its paths on stdin, so this list has one path on each line.
+        for built in git_paths(root, &args)?.iter().flat_map(|list| list.lines()) {
+            gone.remove(built);
+        }
     }
-    if gone.is_empty() {
-        return Ok(Vec::new());
+    if gone.is_empty() && lost.is_empty() {
+        return Ok(Found::default());
     }
 
     let changed: HashSet<String> = packet
@@ -290,13 +364,18 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
         .flat_map(|change| std::iter::once(change.path.as_path()).chain(change.old_path.as_deref()))
         .map(slashed)
         .collect();
-    let mut importers: Vec<(bool, String)> = candidates(&side, &gone)?
+    let named: BTreeSet<String> = gone.iter().chain(lost.keys()).cloned().collect();
+    // `from . import x` does not name the folder of its package.
+    let package = lost
+        .keys()
+        .any(|path| path == "__init__.py" || path.ends_with("/__init__.py"));
+    let mut importers: Vec<(bool, String)> = candidates(&side, &named, package)?
         .into_iter()
         .filter(|path| side.files.contains(path))
         .map(|path| (changed.contains(&path), path))
         .collect();
     if importers.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Found::default());
     }
     // Files outside the change first.
     importers.sort();
@@ -310,6 +389,7 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
 
     let check = Check::new(&side, &gone);
     let mut found = BTreeMap::new();
+    let mut found_names = BTreeMap::new();
     let mut unread = 0;
     for (in_change, importer) in &importers {
         if context
@@ -326,11 +406,18 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
             unread += 1;
             continue;
         };
-        for ImportSite { import, guarded } in import_sites(importer, &text) {
-            if let Some(written) = check.broken(importer, &import) {
-                // One certain place outweighs a guarded one.
+        for site in import_sites(importer, &text) {
+            let guarded = site.guarded;
+            // One certain place outweighs a guarded one.
+            if let Some(written) = check.broken(importer, &site.import) {
                 found
                     .entry((importer.clone(), written))
+                    .and_modify(|entry: &mut (bool, bool)| entry.0 &= guarded)
+                    .or_insert((guarded, *in_change));
+            }
+            for (written, name) in check.nameless(importer, &site, &lost) {
+                found_names
+                    .entry((importer.clone(), written, name))
                     .and_modify(|entry: &mut (bool, bool)| entry.0 &= guarded)
                     .or_insert((guarded, *in_change));
             }
@@ -359,7 +446,21 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneIm
             &b.written,
         ))
     });
-    Ok(found)
+    let mut names: Vec<GoneName> = found_names
+        .into_iter()
+        .map(
+            |((importer, written, name), (optional, in_change))| GoneName {
+                importer,
+                name,
+                written,
+                optional,
+                in_change,
+            },
+        )
+        .collect();
+    // Stable: the order of the keys stays within each group.
+    names.sort_by_key(|gone| (gone.optional, gone.in_change));
+    Ok((found, names))
 }
 
 /// The imports of the side, read with the gone files and without them.
@@ -447,12 +548,115 @@ impl<'a> Check<'a> {
         }
     }
 
+    /// The names that `site` takes from a changed file that no longer has them,
+    /// each with the module as written.
+    fn nameless(&self, importer: &str, site: &ImportSite, lost: &Lost) -> Vec<(String, String)> {
+        if lost.is_empty() {
+            return Vec::new();
+        }
+        match &site.import {
+            Import::Script(module) if !site.names.is_empty() => {
+                let names = self
+                    .only_script(importer, module)
+                    .and_then(|path| lost.get(&path));
+                let Some(names) = names else {
+                    return Vec::new();
+                };
+                site.names
+                    .iter()
+                    .filter(|name| names.contains(*name))
+                    .map(|name| (module.clone(), name.clone()))
+                    .collect()
+            }
+            Import::PythonName { module, name } => {
+                let broken = self.only_python(importer, module).is_some_and(|path| {
+                    lost.get(path).is_some_and(|names| names.contains(name))
+                        && !self.submodule(path, name)
+                });
+                if broken {
+                    vec![(module.clone(), name.clone())]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The one file that a relative script import can mean.
+    fn only_script(&self, importer: &str, module: &str) -> Option<String> {
+        let mut paths = script_paths(importer, module);
+        paths.retain(|path| self.side.exists(path));
+        paths.sort();
+        paths.dedup();
+        if paths.len() != 1 || self.script_answers_elsewhere(importer, module) {
+            return None;
+        }
+        paths.pop()
+    }
+
+    /// The one file that the Python module `module` can mean.
+    fn only_python(&self, importer: &str, module: &str) -> Option<&str> {
+        let id = *self.ids.get(importer)?;
+        let relative = module.starts_with('.');
+        let files = self.now.python_files(id, module);
+        let first = if relative {
+            *files.first()?
+        } else {
+            self.now.python_module(id, module)?
+        };
+        if files.len() > 1 || files.first().is_some_and(|file| *file != first) {
+            return None;
+        }
+        // Another one in a source folder.
+        if !relative && !files.is_empty() && !self.now.python_roots(module).is_empty() {
+            return None;
+        }
+        self.ids
+            .iter()
+            .find(|(_, id)| **id == first)
+            .map(|(path, _)| path.as_str())
+    }
+
+    /// Whether `name` can be a module of the package `path`, which an import of
+    /// the name loads by itself.
+    fn submodule(&self, path: &str, name: &str) -> bool {
+        let Some(package) = path.strip_suffix("__init__.py") else {
+            return false;
+        };
+        if !package.is_empty() && !package.ends_with('/') {
+            return false;
+        }
+        let base = format!("{package}{name}");
+        let below = format!("{base}/");
+        [".py", ".pyi", ".pyx", ".so", ".pyd", ".pyc"]
+            .iter()
+            .any(|end| self.side.exists(&format!("{base}{end}")))
+            || self
+                .side
+                .files
+                .range(below.clone()..)
+                .next()
+                .is_some_and(|file| file.starts_with(&below))
+            // A compiled module has more in its name: `x.cpython-312.so`.
+            || self
+                .side
+                .files
+                .range(format!("{base}.")..)
+                .next()
+                .is_some_and(|file| file.starts_with(&format!("{base}.")))
+    }
+
     /// Whether any file of the side can answer to a relative script import.
     fn script_leads_on(&self, importer: &str, module: &str) -> bool {
-        let paths = script_paths(importer, module);
-        if paths.iter().any(|path| self.side.exists(path)) {
-            return true;
-        }
+        script_paths(importer, module)
+            .iter()
+            .any(|path| self.side.exists(path))
+            || self.script_answers_elsewhere(importer, module)
+    }
+
+    /// Whether a file beside the usual ones can answer to it.
+    fn script_answers_elsewhere(&self, importer: &str, module: &str) -> bool {
         let Some(base) = join_path(
             importer.rsplit_once('/').map_or("", |(folder, _)| folder),
             module,

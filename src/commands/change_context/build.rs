@@ -5,7 +5,7 @@ use super::storage::{open_storage_for_change_context, storage_unavailable_reason
 use crate::config::model::Config;
 use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
-use crate::impact::analysis::gone_imports::GONE_IMPORT_KIND;
+use crate::impact::analysis::gone_imports::{GONE_IMPORT_KIND, GONE_NAME_KIND};
 use crate::impact::budget::is_overall_stop;
 use crate::impact::enrichment::blast::SeedLookup;
 use crate::impact::enrichment::change_hints::LinkCount;
@@ -541,8 +541,9 @@ fn risk_one_liner(impact: &ImpactPacket, risk: &str) -> String {
                 "Code outside known symbols changed" | "Private code changed"
             );
             (
-                // A file that no longer loads goes first (0820).
+                // A file that no longer loads goes first (0820, 0821).
                 kind != GONE_IMPORT_KIND,
+                kind != GONE_NAME_KIND,
                 plain.is_none(),
                 is_circumstance(kind),
                 vague,
@@ -680,15 +681,18 @@ pub(crate) fn build_read_set(
     (candidates, capped, total)
 }
 
-/// The files that import a file that is gone, each once, the first ones first.
+/// The files that import a file or a name that is gone, each once, the first
+/// ones first.
 fn gone_importers(impact: &ImpactPacket) -> Vec<String> {
     let mut seen = BTreeSet::new();
-    impact
-        .change_basis
+    let basis = &impact.change_basis;
+    basis
         .gone_imports
         .iter()
-        .filter(|gone| seen.insert(gone.importer.as_str()))
-        .map(|gone| gone.importer.clone())
+        .map(|gone| &gone.importer)
+        .chain(basis.gone_names.iter().map(|gone| &gone.importer))
+        .filter(|importer| seen.insert(importer.as_str()))
+        .cloned()
         .collect()
 }
 
@@ -823,6 +827,7 @@ pub(crate) fn kind_rank(kind: &str) -> u8 {
             "Signature changed" | "Protected path hit" | "WARNING" | "Could not be read"
         )
         || kind == GONE_IMPORT_KIND
+        || kind == GONE_NAME_KIND
     {
         1
     } else if offered.iter().any(|start| kind.starts_with(start)) {

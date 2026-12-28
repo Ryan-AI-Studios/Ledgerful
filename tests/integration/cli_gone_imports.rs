@@ -1,4 +1,5 @@
 //! 0820: a file that still imports a deleted or moved file makes the change high.
+//! 0821: so does one that still imports a name that a changed file no longer has.
 
 use crate::common::{git_add_and_commit, git_cmd, run_cli_isolated, setup_git_repo};
 use serde_json::Value;
@@ -7,6 +8,7 @@ use std::path::Path;
 use tempfile::{TempDir, tempdir};
 
 const KIND: &str = "Imports a file that is gone: ";
+const NAME_KIND: &str = "Imports a name that is gone: ";
 
 fn write(root: &Path, path: &str, content: &str) {
     let path = root.join(path);
@@ -51,12 +53,16 @@ fn context(root: &Path, extra: &[&str]) -> Value {
 }
 
 fn gone_reasons(report: &Value) -> Vec<String> {
+    reasons_of(report, KIND)
+}
+
+fn reasons_of(report: &Value, kind: &str) -> Vec<String> {
     report["riskReasons"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .filter_map(|reason| reason.strip_prefix(KIND))
+        .filter_map(|reason| reason.strip_prefix(kind))
         .map(str::to_string)
         .collect()
 }
@@ -74,6 +80,10 @@ const PY_A: &str = "def load(x):\n    return x\n";
 const PY_B: &str = "from a import load\n\ndef run():\n    return load(1)\n";
 
 fn run(cases: &[Case]) {
+    run_kind(cases, KIND);
+}
+
+fn run_kind(cases: &[Case], kind: &str) {
     for case in cases {
         let tmp = repo(case.base);
         let root = tmp.path();
@@ -85,7 +95,7 @@ fn run(cases: &[Case]) {
             let report = context(root, &[]);
             let name = case.name;
             assert_eq!(
-                gone_reasons(&report),
+                reasons_of(&report, kind),
                 case.expected,
                 "{name} staged={staged}: {report:#}"
             );
@@ -280,15 +290,6 @@ fn an_import_that_still_leads_somewhere_says_nothing__slow() {
             edits: &[("a.js", None), ("lib/a.js", Some(JS_A))],
             expected: &[],
         },
-        Case {
-            name: "a name is gone and the file stays",
-            base: &[
-                ("a.js", "export const LIMIT = 1;\nexport const B = 2;\n"),
-                ("b.js", "import { LIMIT } from './a';\n"),
-            ],
-            edits: &[("a.js", Some("export const B = 2;\n"))],
-            expected: &[],
-        },
     ]);
 }
 
@@ -349,4 +350,197 @@ fn a_range_is_read_at_its_head__slow() {
     write(root, "b.js", "export const b = 1;\n");
     let report = context(root, &["--base-ref", "HEAD~1"]);
     assert_eq!(gone_reasons(&report), ["b.js imports ./a"], "{report:#}");
+}
+
+const NAMES_A: &str = "export const LIMIT = 1;\nexport const B = 2;\n";
+const NAMES_B: &str = "import { LIMIT } from './a';\nexport const b = LIMIT;\n";
+
+#[test]
+#[allow(non_snake_case)]
+fn a_name_that_is_gone_is_high__slow() {
+    run_kind(
+        &[
+            Case {
+                name: "js constant removed",
+                base: &[("a.js", NAMES_A), ("b.js", NAMES_B)],
+                edits: &[("a.js", Some("export const B = 2;\n"))],
+                expected: &["b.js imports LIMIT from ./a"],
+            },
+            Case {
+                name: "no longer exported",
+                base: &[("a.js", NAMES_A), ("b.js", NAMES_B)],
+                edits: &[("a.js", Some("const LIMIT = 1;\nexport const B = LIMIT;\n"))],
+                expected: &["b.js imports LIMIT from ./a"],
+            },
+            Case {
+                name: "default, type and re-export",
+                base: &[
+                    (
+                        "a.ts",
+                        "export default class A {}\nexport interface T {}\nexport const x = 1;\n",
+                    ),
+                    (
+                        "b.ts",
+                        "import A from './a';\nimport type { T } from './a';\n",
+                    ),
+                    ("index.ts", "export { x as y } from './a';\n"),
+                ],
+                edits: &[("a.ts", Some("export const z = 1;\n"))],
+                expected: &[
+                    "b.ts imports T from ./a",
+                    "b.ts imports default from ./a",
+                    "index.ts imports x from ./a",
+                ],
+            },
+            Case {
+                name: "require of CommonJS",
+                base: &[
+                    ("a.js", "exports.load = 1;\nexports.save = 2;\n"),
+                    ("b.js", "const { load, save: keep } = require('./a');\n"),
+                ],
+                edits: &[("a.js", Some("exports.load = 1;\n"))],
+                expected: &["b.js imports save from ./a"],
+            },
+            Case {
+                name: "py function renamed",
+                base: &[("a.py", PY_A), ("b.py", PY_B)],
+                edits: &[("a.py", Some("def read(x):\n    return x\n"))],
+                expected: &["b.py imports load from a"],
+            },
+            Case {
+                name: "py relative import from the package",
+                base: &[
+                    ("pkg/__init__.py", "LIMIT = 1\n"),
+                    ("pkg/b.py", "from . import LIMIT\n"),
+                ],
+                edits: &[("pkg/__init__.py", Some("OTHER = 1\n"))],
+                expected: &["pkg/b.py imports LIMIT from ."],
+            },
+            Case {
+                name: "importer in the change",
+                base: &[("a.js", NAMES_A), ("b.js", NAMES_B)],
+                edits: &[
+                    ("a.js", Some("export const B = 2;\n")),
+                    ("b.js", Some("import { LIMIT } from './a';\n")),
+                ],
+                expected: &["b.js imports LIMIT from ./a"],
+            },
+        ],
+        NAME_KIND,
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_name_that_may_still_be_there_says_nothing__slow() {
+    run_kind(
+        &[
+            Case {
+                name: "importer updated",
+                base: &[("a.js", NAMES_A), ("b.js", NAMES_B)],
+                edits: &[
+                    ("a.js", Some("export const B = 2;\n")),
+                    ("b.js", Some("import { B } from './a';\n")),
+                ],
+                expected: &[],
+            },
+            Case {
+                name: "export star",
+                base: &[("a.js", NAMES_A), ("b.js", NAMES_B), ("c.js", NAMES_A)],
+                edits: &[("a.js", Some("export * from './c';\n"))],
+                expected: &[],
+            },
+            Case {
+                name: "syntax error",
+                base: &[("a.js", NAMES_A), ("b.js", NAMES_B)],
+                edits: &[("a.js", Some("export const B = (;\n"))],
+                expected: &[],
+            },
+            Case {
+                name: "another file answers too",
+                base: &[("a.js", NAMES_A), ("a.ts", NAMES_A), ("b.js", NAMES_B)],
+                edits: &[("a.js", Some("export const B = 2;\n"))],
+                expected: &[],
+            },
+            Case {
+                name: "nobody takes the name",
+                base: &[("a.js", NAMES_A), ("b.js", "import { B } from './a';\n")],
+                edits: &[("a.js", Some("export const B = 2;\n"))],
+                expected: &[],
+            },
+            Case {
+                name: "a submodule has the name",
+                base: &[
+                    ("pkg/__init__.py", "from .other import a\n"),
+                    ("pkg/other.py", "a = 1\n"),
+                    ("pkg/a.py", ""),
+                    ("b.py", "from pkg import a\n"),
+                ],
+                edits: &[("pkg/__init__.py", Some(""))],
+                expected: &[],
+            },
+            Case {
+                name: "defined under a condition",
+                base: &[("a.py", PY_A), ("b.py", PY_B)],
+                edits: &[(
+                    "a.py",
+                    Some("try:\n    from fast import load\nexcept ImportError:\n    load = None\n"),
+                )],
+                expected: &[],
+            },
+        ],
+        NAME_KIND,
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_gone_name_leads_the_first_line__slow() {
+    let tmp = repo(&[("a.js", NAMES_A), ("b.js", NAMES_B)]);
+    let root = tmp.path();
+    edit(root, &[("a.js", Some("export const B = 2;\n"))]);
+    let report = context(root, &[]);
+    assert_eq!(report["riskLevel"], "high", "{report:#}");
+    let line = report["agentSummary"]["riskOneLiner"].as_str().unwrap();
+    assert!(
+        line.starts_with("high: b.js still imports LIMIT from ./a, which no longer has it"),
+        "{line}"
+    );
+    assert!(
+        report["readSet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "b.js"),
+        "{report:#}"
+    );
+
+    git_add_and_commit(root, "drop LIMIT");
+    let report = context(root, &["--base-ref", "HEAD~1"]);
+    assert_eq!(
+        reasons_of(&report, NAME_KIND),
+        ["b.js imports LIMIT from ./a"],
+        "{report:#}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_guarded_import_of_a_gone_name_is_medium__slow() {
+    let tmp = repo(&[
+        ("a.py", PY_A),
+        (
+            "b.py",
+            "try:\n    from a import load\nexcept ImportError:\n    load = None\n",
+        ),
+    ]);
+    edit(tmp.path(), &[("a.py", Some("X = 1\n"))]);
+    git_cmd(tmp.path(), &["add", "-A"]);
+    let report = context(tmp.path(), &[]);
+    assert_eq!(
+        reasons_of(&report, NAME_KIND),
+        ["b.py imports load from a"],
+        "{report:#}"
+    );
+    assert_eq!(report["riskLevel"], "medium", "{report:#}");
 }

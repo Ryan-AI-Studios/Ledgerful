@@ -23,6 +23,8 @@
 //! - `expr <own> <name>`: a function written there, with its own name and that
 //!   of `exports.name = ..` around it, each perhaps empty.
 
+pub(crate) mod offered;
+
 use crate::index::bindings::FileBinding;
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{capture_names, target_names};
