@@ -2262,8 +2262,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   `#[cfg(test)]` items of its file differ. `blastRadius` still lists the callers of
   every symbol of a changed file.
 - A public symbol that the previous version had and the current one lacks is
-  `Public symbol removed: {name}`, medium as a modified one, and high when a
-  caller outside the change that is no test still uses it (0819). A
+  `Public symbol removed: {name}`, medium as a modified one, and high when it is
+  a function or method that a function outside the change that is no test still
+  calls (0819). A
   symbol that stops being public is `modified`. Removal is claimed only when both
   versions were read without syntax errors, or the file was deleted; otherwise
   the reason says
@@ -2405,8 +2406,8 @@ file (Rust, TypeScript `.ts`, `.tsx`, `.mts` and `.cts`, Python and Go).
   its struct, enum, class, interface or type declaration is not proven
   unchanged. `Data model removed: {name} ({kind})` means it is gone.
 - Moved but equal code is no change. Equal routes count by number. **0819:** a new route or
-  model is low. A changed or removed one is medium. A removed model is high when
-  a caller outside the change that is no test still uses it.
+  model is low. A changed or removed one is medium: the index does not hold who
+  uses it.
 - Every route and model of the indexed file is still a reason, as before, when
   the previous version is unknown, either version has syntax errors, the
   language has no comparison, or the run is prospective.
@@ -2474,7 +2475,6 @@ ledgerful scan --impact --json --paths src/foo.rs
   (not `Public symbol modified:`). A Rust file whose only such symbols are
   `pub(crate)` or the like reads
   `Internal API present (prospective): {path} ({n} internal symbol(s))`.
-  Per-symbol 30×N does not apply.
   These reasons are low (0819). HIGH is still possible, for example from a
   protected path.
   `schemaVersion` unchanged.
