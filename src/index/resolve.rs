@@ -11,7 +11,7 @@ use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
-use crate::index::module_exports::GIVEN_NAME;
+use crate::index::module_exports::{GIVEN_ITSELF, GIVEN_NAME};
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::python_builtins::is_python_builtin;
 use crate::index::std_methods::is_std_method;
@@ -320,16 +320,24 @@ impl ResolveInput<'_> {
             .collect()
     }
 
-    /// Whether `c` is a module function (0814) that no name with a dot means:
-    /// `lib.default()` does when the file gives out a `default`.
+    /// Whether `c` is a module function (0814), which no name with a dot means.
+    /// `lib.default()` means the function of `export default`: the file gives it
+    /// out as `default`, has no other function `default`, which would be that of
+    /// `exports.default = ..`, and `module.exports` is no function.
     fn is_only_the_module(&self, c: &ResolveCandidate) -> bool {
-        let gives_default = || {
-            let rows = self
-                .imports
-                .and_then(|found| found.bindings.get(&c.file_id));
-            rows.is_some_and(|rows| rows.contains_key(&format!("{GIVEN_NAME}default")))
+        let given = || {
+            let rows = self.imports?.bindings.get(&c.file_id)?;
+            let row = rows.get(&format!("{GIVEN_NAME}default"))?;
+            Some(row.source_path == "def\tdefault" && !rows.contains_key(GIVEN_ITSELF))
         };
-        is_default_export(c) && !(c.symbol_name == "default" && gives_default())
+        let other = || {
+            let all = self.candidates_by_bare_name.get("default");
+            all.is_some_and(|all| {
+                all.iter()
+                    .any(|other| other.file_id == c.file_id && other.symbol_id != c.symbol_id)
+            })
+        };
+        is_default_export(c) && !(c.symbol_name == "default" && given() == Some(true) && !other())
     }
 
     /// A test, bench or example program is not part of the other code.

@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 18] = [
+const FILES: [(&str, &str); 21] = [
     // Its own name is seen inside it only.
     (
         "lib/load.js",
@@ -95,14 +95,33 @@ const FILES: [(&str, &str); 18] = [
          module.exports = Object.assign(module.exports, { a: 1 });\n",
     ),
     ("given.js", "export default function () {}\n"),
+    // Its `default` is no function, or another one.
+    (
+        "value.js",
+        "module.exports = function () {};\nmodule.exports.default = 42;\n",
+    ),
+    (
+        "maybe.js",
+        "if (process) { module.exports = function () {}; }\nexports.default = 42;\n",
+    ),
+    (
+        "branched.js",
+        "if (process) { module.exports = function () {}; }\nexports.default = function () {};\n",
+    ),
     (
         "user.js",
         "const kept = require('./lib/kept');\nconst given = require('./given');\n\
-         function keeps() { kept(); }\nfunction asks() { given.default(); }\n",
+         function keeps() { kept(); }\nfunction asks() { given.default(); }\n\
+         const value = require('./value');\nconst maybe = require('./maybe');\n\
+         function wrong() { value.default(); require('./value').default(); }\n\
+         function unsure() { maybe.default(); require('./maybe').default(); }\n\
+         const branched = require('./branched');\n\
+         function branches() { require('./branched').default(); }\n\
+         function by_name() { branched.default(); }\n",
     ),
 ];
 
-const LINKS: [&str; 17] = [
+const LINKS: [&str; 18] = [
     "app.js:built -> lib/list.js:List:2",
     "app.js:direct -> lib/load.js:lib.load.load:1",
     "app.js:folder -> lib/dir/index.js:lib.dir.index.default:1",
@@ -119,6 +138,7 @@ const LINKS: [&str; 17] = [
     "page.jsx:Page -> lib/anon.js:lib.anon.default:1",
     "page.jsx:Page -> lib/load.js:lib.load.load:1",
     "user.js:asks -> given.js:given.default:1",
+    "user.js:branches -> branched.js:default:2",
     "user.js:keeps -> lib/kept.js:lib.kept.kept:1",
 ];
 

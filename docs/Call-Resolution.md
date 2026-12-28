@@ -297,15 +297,16 @@ Not read: `Foo.prototype.bar = ..`, `this.bar = ..`, `obj.bar = ..`, `exports['n
 
 ### A module that is one function (0814)
 
-`module.exports = ..` with a function value, also in a chain such as
-`exports = module.exports = ..`, outside any function, gives a public function of the file.
+`module.exports = ..` with a function value, as a statement or as the value of a variable
+outside any function, also in a chain such as `exports = module.exports = ..`, gives a public
+function of the file. One inside another expression, as in an argument, is not read.
 It goes by its own name, `function load() {}` there, or else by `default`. It is `default`
 too when the file declares a function `load` outside any function or gives one out as
 `exports.load = ..`. With its own name its qualified name is the path and that name, such as
 `lib.load.load` in `lib/load.js`; as `default` it is that of `export default`. Of several such
 assignments the last one counts, also of two branches. A later
 `module.exports = { .. }` that is in no branch leaves none, while `module.exports` itself,
-`Object.assign(module.exports, { .. })` and `module.exports || { .. }` keep it. A wrapped call,
+`Object.assign(module.exports, { .. })` and `module.exports || { .. }` (or `??`) keep it. A wrapped call,
 `module.exports = wrap(function () {})`, gives none. The own
 name means this function inside the expression only, where calls of it are recursion. A
 call by name from elsewhere never means it.
