@@ -15,7 +15,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::builder::{CallerLookupRow, resolve_edge};
-use super::types::{CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, VALUE_EVIDENCE};
+use super::types::{
+    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, VALUE_EVIDENCE,
+};
 
 pub(crate) const INSERT_FILE_USE: &str = "INSERT OR IGNORE INTO file_uses \
      (file_id, callee_symbol_id, is_call, line, evidence) VALUES (?1, ?2, ?3, ?4, ?5)";
@@ -133,6 +135,7 @@ fn resolve_use(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
         || call.evidence.starts_with(VALUE_EVIDENCE)
         || call.evidence.starts_with(LOADED_CALL)
         || call.evidence.ends_with(ITSELF_EVIDENCE)
+        || call.evidence.ends_with(OWN_EVIDENCE)
     {
         return resolve_edge(call, input);
     }

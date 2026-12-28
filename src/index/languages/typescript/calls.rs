@@ -1,6 +1,7 @@
 use crate::index::call_facts::{loaded, unwrapped};
 use crate::index::call_graph::{
-    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, ResolutionStatus, VALUE_EVIDENCE,
+    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, ResolutionStatus,
+    VALUE_EVIDENCE,
 };
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
@@ -9,7 +10,8 @@ use std::path::Path;
 use tree_sitter::Parser;
 
 use super::common::{
-    extract_ts_member_qualified, function_value, hosted_function, is_function, is_wrapper,
+    ScriptMethods, extract_ts_member_qualified, function_value, hosted_function, is_function,
+    is_wrapper, script_methods,
 };
 use crate::index::module_exports::module_function;
 
@@ -28,6 +30,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let mut scopes = Scopes::new(content);
     let root = tree.root_node();
     scopes.modules = modules_anywhere(root, content);
+    scopes.written = script_methods(root, content);
     scopes.itself = module_function(root, content).map(|function| {
         let name = function.child_by_field_name("name");
         let name = name.and_then(|name| name.utf8_text(content.as_bytes()).ok());
@@ -152,7 +155,7 @@ fn collect_ts_call_edges<'t>(
                         .unwrap_or("")
                         .to_string();
                     if !name.is_empty() {
-                        let mark = itself_mark(node, above, &name, scopes);
+                        let (mark, callee) = itself_mark(node, above, &name, scopes);
                         let evidence = format!("call_expr:{name}(){mark}");
                         // A call of a parameter or a local variable is kept
                         // for its name and never linked.
@@ -165,7 +168,7 @@ fn collect_ts_call_edges<'t>(
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
-                            callee_name: name,
+                            callee_name: callee,
                             callee_file: None,
                             resolution_status,
                             confidence: call_kind.default_confidence(),
@@ -245,7 +248,7 @@ fn collect_ts_call_edges<'t>(
         if let Some(ctor) = ctor_node {
             let name = ctor.utf8_text(content.as_bytes()).unwrap_or("").to_string();
             if !name.is_empty() {
-                let mark = itself_mark(node, above, &name, scopes);
+                let (mark, callee) = itself_mark(node, above, &name, scopes);
                 let evidence = format!("new_expr:new {name}(){mark}");
                 // `new Name()` of a local class is none of the module (0801).
                 let (call_kind, resolution_status) = if declared_local(above, &name, scopes) {
@@ -256,7 +259,7 @@ fn collect_ts_call_edges<'t>(
                 edges.push(CallEdge {
                     caller_name,
                     caller_file: path.to_path_buf(),
-                    callee_name: name,
+                    callee_name: callee,
                     callee_file: None,
                     resolution_status,
                     confidence: call_kind.default_confidence(),
@@ -292,12 +295,12 @@ fn collect_ts_call_edges<'t>(
             _ => None,
         };
         if let Some((name, call_kind)) = component.filter(|(name, _)| !name.is_empty()) {
-            let mark = itself_mark(node, above, &name, scopes);
+            let (mark, callee) = itself_mark(node, above, &name, scopes);
             edges.push(CallEdge {
                 caller_name: find_ts_enclosing_function(node, above, content, scopes),
                 caller_file: path.to_path_buf(),
                 evidence: format!("jsx:{name}{mark}"),
-                callee_name: name,
+                callee_name: callee,
                 callee_file: None,
                 resolution_status: if call_kind == CallKind::Dynamic {
                     ResolutionStatus::Unresolved
@@ -337,30 +340,40 @@ fn required_module<'c>(callee: tree_sitter::Node, content: &'c str) -> Option<&'
     })
 }
 
-/// [`ITSELF_EVIDENCE`] when `name` at `node` is the own name of the module
-/// function around it (0814), else nothing.
+/// The mark of a call of the own name of a function around it, and the callee:
+/// [`ITSELF_EVIDENCE`] for the module function (0814), [`OWN_EVIDENCE`] with the
+/// name of its row for another one (0815). Else no mark, and `name`.
 fn itself_mark(
     node: tree_sitter::Node,
     above: &[tree_sitter::Node],
     name: &str,
     scopes: &mut Scopes,
-) -> &'static str {
-    let Some((itself, Some(own))) = scopes.itself else {
-        return "";
-    };
-    if own != name || bound_by_value(node, above, name, scopes) {
-        return "";
+) -> (&'static str, String) {
+    let none = ("", name.to_string());
+    let module = matches!(scopes.itself, Some((_, Some(own))) if own == name);
+    let named = scopes.written.own.contains(name);
+    if !(module || named) || bound_by_value(node, above, name, scopes) {
+        return none;
     }
     for &around in above.iter().rev() {
-        if around.id() == itself {
-            return ITSELF_EVIDENCE;
+        if scopes
+            .itself
+            .is_some_and(|(id, own)| id == around.id() && own == Some(name))
+        {
+            return (ITSELF_EVIDENCE, name.to_string());
+        }
+        if let Some((own, row)) = scopes.written.own_names.get(&around.id())
+            && *own == name
+            && scopes.itself.is_none_or(|(id, _)| id != around.id())
+        {
+            return (OWN_EVIDENCE, row.clone());
         }
         // A function of the name inside it is another one.
         if around.kind() == "statement_block" && scopes.bound(around, name).symbol {
             break;
         }
     }
-    ""
+    none
 }
 
 /// The names that stand as a value, such as `toEntry` of `list.map(toEntry)`
@@ -387,11 +400,11 @@ fn collect_ts_value_edges<'t>(
         _ => None,
     };
     if let Some(name) = name {
-        let mark = itself_mark(node, above, name, scopes);
+        let (mark, callee) = itself_mark(node, above, name, scopes);
         edges.push(CallEdge {
             caller_name: find_ts_enclosing_function(node, above, content, scopes),
             caller_file: path.to_path_buf(),
-            callee_name: name.to_string(),
+            callee_name: callee,
             callee_file: None,
             call_kind: CallKind::Direct,
             resolution_status: ResolutionStatus::Resolved,
@@ -510,6 +523,8 @@ struct Scopes<'c> {
     modules: HashSet<&'c str>,
     /// The id of the [`module_function`], with its own name.
     itself: Option<(usize, Option<&'c str>)>,
+    /// See [`script_methods`].
+    written: ScriptMethods<'c>,
 }
 
 impl<'c> Scopes<'c> {
@@ -519,13 +534,16 @@ impl<'c> Scopes<'c> {
             read: HashMap::new(),
             modules: HashSet::new(),
             itself: None,
+            written: ScriptMethods::default(),
         }
     }
 
     fn bound(&mut self, scope: tree_sitter::Node, name: &str) -> Bound {
         let content = self.content;
-        // The own name of the module function is a function, no value.
-        let itself = self.itself.is_some_and(|(id, _)| id == scope.id());
+        // The own name of the module function, or of one with a row (0815), is
+        // a function, no value.
+        let itself = self.itself.is_some_and(|(id, _)| id == scope.id())
+            || self.written.own_names.contains_key(&scope.id());
         self.read
             .entry(scope.id())
             .or_insert_with(|| read_scope(scope, content, itself))
@@ -820,6 +838,10 @@ fn find_ts_enclosing_function(
         if scopes.itself.is_some_and(|(id, _)| id == parent.id()) {
             return "<arrow>".to_string();
         }
+        // A method that the file writes on one of its own names (0815).
+        if let Some(method) = scopes.written.methods.get(&parent.id()) {
+            return format!("{}.{}", method.owner, method.name);
+        }
         match parent.kind() {
             // A function expression with a host goes by that, not by its own name
             // (0802): the variable, or as for an arrow function the position.
@@ -881,6 +903,30 @@ mod tests {
     use super::*;
     use crate::index::call_graph::CallKind;
     use std::path::Path;
+
+    #[test]
+    fn a_call_in_a_method_of_a_name_belongs_to_it() {
+        let content = "function L() {}\n\
+                       L.prototype.each = function each() { each(); help(); };\n\
+                       L.prototype = { drop() { help(); } };\n\
+                       exports.go = function walk() { walk(); };\n\
+                       function help() {}\n\
+                       const h = function again() { again(); };\n";
+        let found: Vec<(String, String, String)> = extract_calls(Path::new("a.js"), content, &[])
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.caller_name, e.callee_name, e.evidence))
+            .collect();
+        let expected = [
+            ("L.each", "L.each", "call_expr:each() #own"),
+            ("L.each", "help", "call_expr:help()"),
+            ("L.drop", "help", "call_expr:help()"),
+            ("<arrow>", "go", "call_expr:walk() #own"),
+            ("h", "h", "call_expr:again() #own"),
+        ]
+        .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
+        assert_eq!(found, expected);
+    }
 
     /// The kinds of the calls of `load` in `content`, in order.
     fn load_calls(content: &str) -> Vec<CallKind> {
@@ -1041,8 +1087,14 @@ mod tests {
                 FREE,
             ),
             // The own name of an expression holds inside it.
-            ("const f = function load() { load(); g(load); };", LOCAL),
-            ("const f = function* load() { load(); g(load); };", LOCAL),
+            (
+                "function run() { const f = function load() { load(); g(load); }; }",
+                LOCAL,
+            ),
+            (
+                "function run() { const f = function* load() { load(); g(load); }; }",
+                LOCAL,
+            ),
             ("const C = class load { m() { load(); g(load); } };", LOCAL),
             (
                 "function run() { const f = function load() {}; load(); g(load); }",

@@ -279,8 +279,9 @@ In TypeScript and JavaScript these are functions of the index: `function name() 
 function expression that is the value of a variable, of a class field or of `export
 default`. The name is that of the variable or field, never the own name of the expression,
 which is seen only inside it. A call of that own name inside it is one of a value and is
-not linked, except in the function of a module (0814, below). A callback, a destructuring
-and a value in an object give no function.
+not linked, except in the function of a module (0814, below) and where 0815 (below) says
+so. A callback, a destructuring and a value in an object give no function, except the
+object that 0815 reads.
 
 `exports.name = ..` and `module.exports.name = ..` with such a value, outside any
 function, give the public function `name` of the file. When the file declares a
@@ -290,10 +291,54 @@ file a plain `name()` is not this function, as JavaScript has no such name there
 import or `require` of `name` counts, as in `exports.load = () => load()` around an
 imported `load`. `var name = exports.name = ..` does give the name.
 
-Not read: `Foo.prototype.bar = ..`, `this.bar = ..`, `obj.bar = ..`, `exports['name'] = ..`,
-`module.exports = class {}` and object literals. `exports.name()` is not linked.
+Not read: `this.bar = ..`, `obj.bar = ..` of a plain object, `exports['name'] = ..`,
+`module.exports = class {}` and object literals other than that of 0815.
+`exports.name()` is not linked.
 `a.name()` of `const a = require(..)` is, see
 [A call through a module](#a-call-through-a-module-0803).
+
+### A method written on a prototype (0815)
+
+In TypeScript and JavaScript these statements, outside any function, give the method
+`X.name`:
+
+- `X.prototype.name = <function>`;
+- `p.name = <function>` after `const p = X.prototype` (also `let` or `var`), when `p` is
+  declared once outside any function and the file assigns nothing to a variable `p`;
+- `X.prototype = { .. }`, for each key that is a plain name and has a method or a function
+  value;
+- `X.name = <function>`, a static method.
+
+`<function>` is an arrow function, a function expression or a generator function
+expression. The file must declare `X` outside any function as a function, a class, or a
+variable whose value is one. Every declaration of `X` outside functions has to be of that
+kind, and no assignment outside functions may give `X` another value. `module`, `exports`
+and `window` are never such an `X`. The method is public when `X` is declared with
+`export`, as a class is; `module.exports = X` does not make it public.
+
+Where a class or an interface named `X` in the file has a method `name`, or a field `name`
+with a function, that one keeps its row and the assignment gives none. Calls and uses in
+the body belong to the method. `this.name()` in it is not linked, as in a class. Not read:
+`Object.assign(X.prototype, ..)`, `X.prototype.a = X.prototype.b`,
+`Object.defineProperty` and names in brackets.
+
+Calls from elsewhere follow the rules for methods of a class, with one limit. When `name`
+is one that arrays, strings, maps, promises or other built-ins have too, such as `push`,
+`get`, `forEach` or `toString` (the list is in `src/index/std_methods.rs`), an
+`expression.name()` such as `[].push()` does not go to this method, and `X.name()` reaches
+it only in its own file or in a file that takes `X` from that file by `require`. After an
+`import` of `X`, `X.name()` is not linked, for a class neither. `require('./file').name()` still goes to a method of that file. `X.name()` in a file with an `X.name` goes to that
+one, also when another file has the same pair. In its own file
+a parameter or local variable with the name of `X` is not told apart from `X`.
+
+The own name of a function expression means that function inside it when the expression
+is, outside any function, the value of a variable, of `exports.name` (unless the file
+declares a function `name`) or of a method named above:
+`X.prototype.each = function each() { each(); }` links its recursion. The own name of a
+class field or of `export default` is not linked.
+
+`ledgerful index --incremental` reads the script files of an older index once more. Run
+`ledgerful index --analyze-graph` to rebuild the call graph.
 
 ### A module that is one function (0814)
 
@@ -462,7 +507,8 @@ In scripts also (0788):
 - `require('./module').name()` and `(await import('./module')).name()` go to the function
   of that module.
 - Any other `expression.name()`, as in `page.locator(..).count()`, goes to a method of a
-  class only: not to a plain function, nor to one held in an object.
+  class, or to one of [0815](#a-method-written-on-a-prototype-0815) within its limit, only:
+  not to a plain function, nor to one held in a plain object.
 - Without an `import`, code outside tests is not linked to a function of a test file.
 
 **A value of the name (rule 1).** When the name of a plain Rust, TypeScript or

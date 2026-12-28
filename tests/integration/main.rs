@@ -80,6 +80,7 @@ mod cli_named_callers;
 mod cli_no_guessed_calls;
 mod cli_plain_call_imports;
 mod cli_pre_push_committed;
+mod cli_prototype_methods;
 mod cli_release;
 mod cli_removed_callers;
 mod cli_reset;

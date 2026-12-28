@@ -8,7 +8,9 @@
 //! semantics. See `docs/Call-Resolution.md`.
 
 use crate::index::bindings::BindingInfo;
-use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
+use crate::index::call_facts::{
+    ASSIGNED, BROUGHT_IN, BUILTIN_NAMED, FILE_READ, OPEN_NAMES, SCRIPT_MODULE,
+};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
 use crate::index::module_exports::{GIVEN_ITSELF, GIVEN_NAME};
@@ -333,6 +335,33 @@ impl ResolveInput<'_> {
         })
     }
 
+    /// Whether `c` is a method written on a name (0815) that arrays, strings,
+    /// maps or promises have too, so that a call of it says little.
+    fn has_builtin_name(&self, c: &ResolveCandidate) -> bool {
+        let rows = self
+            .imports
+            .and_then(|found| found.bindings.get(&c.file_id));
+        rows.is_some_and(|rows| rows.contains_key(&format!("{BUILTIN_NAMED}{}", c.qualified_name)))
+    }
+
+    /// Whether the receiver of `Owner.name` is surely the owner of `c`: the call
+    /// is in its file, or an import of the calling file leads there.
+    fn knows_owner(&self, c: &ResolveCandidate) -> bool {
+        if c.file_id == self.caller_file_id {
+            return true;
+        }
+        let (Some(imports), Some((owner, _))) = (self.imports, c.qualified_name.split_once('.'))
+        else {
+            return false;
+        };
+        self.caller_bindings.get(owner).is_some_and(|binding| {
+            let source = binding.source_path.as_str();
+            let module = source.split_once('#').map_or(source, |(module, _)| module);
+            let files = imports.index.script_files(self.caller_file_id, module);
+            files.first() == Some(&c.file_id)
+        })
+    }
+
     /// Whether `c` is a module function (0814), which no name with a dot means.
     /// `lib.default()` means the function of `export default`: the file gives it
     /// out as `default` and has no other function `default`, which would be that
@@ -577,6 +606,8 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
         c.qualified_name.contains('.')
             && (!is_default_export(c) || (name == "default" && input.gives_default(c)))
             && (c.file_id == input.caller_file_id || input.reaches(c))
+            // `[].push()` is no method of the project (0815).
+            && !input.has_builtin_name(c)
     });
     // `x.default()` can be a method or that of a module. Nothing says which
     // module, but it keeps the call from going to the only method.
@@ -584,6 +615,28 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
         matches.clear();
     }
     Some(pick_by_name(input, name, matches))
+}
+
+/// The own name of a function value, used inside it (0815): the callee is the
+/// name of its row, `Owner.name` or that of its variable or `exports.name`.
+pub(crate) fn resolve_own_name(input: &ResolveInput<'_>) -> ResolveResult {
+    let name = input.callee_name;
+    let dotted = name.contains('.');
+    let named = if dotted {
+        input.candidates_by_qualified.get(name)
+    } else {
+        input.candidates_by_bare_name.get(name)
+    };
+    let mut here = named.into_iter().flatten().filter(|c| {
+        c.file_id == input.caller_file_id
+            && is_callable_kind(&c.symbol_kind)
+            && !input.minified(c.file_id)
+            && (dotted || !c.qualified_name.contains(['.', ':']))
+    });
+    match (here.next(), here.next()) {
+        (Some(one), None) => resolved(one),
+        _ => unresolved(name),
+    }
 }
 
 /// A function with the name of what is around it before its own: of an inline
@@ -708,6 +761,13 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         // `lib.load()` is not the function that `lib.js` is (0814).
         if input.family(input.caller_file_id) == Some(Family::Script) {
             qn_matches.retain(|c| !input.is_only_the_module(c));
+            // Nor is `list.push()` of any `list` the `push` of a `list` (0815).
+            qn_matches.retain(|c| !input.has_builtin_name(c) || input.knows_owner(c));
+            // The `X.name` of the calling file is the one its `X.name()` means.
+            let own = |c: &&ResolveCandidate| c.file_id == input.caller_file_id;
+            if multi_segment && qn_matches.iter().any(own) {
+                qn_matches.retain(own);
+            }
         }
         match qn_matches.len() {
             1 if !multi_segment => return imports::settled(input, qn_matches[0]),

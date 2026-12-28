@@ -1,4 +1,4 @@
-use super::common::{exported_name, function_value, is_function};
+use super::common::{exported_name, function_value, is_function, script_methods};
 use crate::index::module_exports::module_function;
 use crate::index::query_cache;
 use crate::index::signature::{
@@ -33,6 +33,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
     let around = Surroundings::of(tree.root_node());
     let itself = module_function(tree.root_node(), content);
+    let written = script_methods(tree.root_node(), content);
     // The symbol of `itself`, its node and whether it is also `exports.name`.
     let mut module_symbol = None;
 
@@ -99,7 +100,16 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
         let is_itself = symbol_node
             .zip(itself)
             .is_some_and(|(node, itself)| node.id() == itself.id());
-        if is_arrow {
+        // A method that the file writes on one of its own names (0815).
+        let method = symbol_node
+            .filter(|_| !is_itself)
+            .and_then(|node| written.methods.get(&node.id()));
+        if let Some(method) = method {
+            name = method.name.to_string();
+            qualified_name = Some(format!("{}.{}", method.owner, method.name));
+            is_public = method.public;
+            kind = SymbolKind::Method;
+        } else if is_arrow {
             let Some(node) = symbol_node else {
                 continue;
             };
@@ -140,7 +150,7 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
         }
 
         // Methods (incl. interface/abstract): qualify as Owner.method.
-        if kind == SymbolKind::Method && !is_arrow {
+        if kind == SymbolKind::Method && !is_arrow && method.is_none() {
             let Some(node) = symbol_node else {
                 continue;
             };
