@@ -277,6 +277,7 @@ impl Scopes<'_> {
                     import: local && !bound.loaded,
                     // `Kit.prototype.name = ..` can add to an imported class.
                     class: !bound.own && (local || (bound.loaded && self.own.contains(name))),
+                    loaded: bound.loaded,
                 };
             }
             open = self.scopes[i].parent;

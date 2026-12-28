@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 11] = [
+const FILES: [(&str, &str); 12] = [
     (
         "lib/kit.js",
         "export class Kit {\n\
@@ -84,6 +84,11 @@ const FILES: [(&str, &str); 11] = [
          function direct() { Tin.from(); new Tin().add(1); }\n\
          function inner() { const T = require('./lib/tin')['Tin']; T.from(); }\n",
     ),
+    (
+        "maybe.js",
+        "const Tin = (load() && require('./lib/tin').Tin) || {};\n\
+         function maybe() { Tin.from(); }\n",
+    ),
     // What a parameter or a local hides is not the class of the file.
     (
         "hides.js",
@@ -94,7 +99,7 @@ const FILES: [(&str, &str); 11] = [
     ),
 ];
 
-const LINKS: [&str; 18] = [
+const LINKS: [&str; 19] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
@@ -111,6 +116,7 @@ const LINKS: [&str; 18] = [
     "lazy.js:direct -> lib/tin.js:Tin.add:1",
     "lazy.js:direct -> lib/tin.js:Tin.from:1",
     "lazy.js:inner -> lib/tin.js:Tin.from:1",
+    "maybe.js:maybe -> lib/tin.js:Tin.from:1",
     "own.js:own -> own.js:Own.get:1",
     "shadow.js:real -> lib/kit.js:Kit.build:2",
 ];

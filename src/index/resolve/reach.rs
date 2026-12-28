@@ -82,13 +82,16 @@ pub struct Reach<'a> {
 }
 
 /// What the name `X` of `X.name()` or `new X().name()` in a script surely is
-/// not where the call stands, by the scopes of the file (0818).
+/// not where the call stands, by the scopes of the file, and whether some module
+/// gives it (0818).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Hidden {
     /// Not the `X` that the file imports: a parameter or a local has the name.
     pub import: bool,
     /// Not a class `X` of the file: a parameter, a local or an import has it.
     pub class: bool,
+    /// A module gives it, in a form that is not followed, as `require('./x') || {}`.
+    pub loaded: bool,
 }
 
 impl<'a> Reach<'a> {

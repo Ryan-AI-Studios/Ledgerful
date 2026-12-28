@@ -347,12 +347,15 @@ impl ResolveInput<'_> {
         else {
             return false;
         };
-        self.caller_bindings.get(owner).is_some_and(|binding| {
-            let source = binding.source_path.as_str();
-            let module = source.split_once('#').map_or(source, |(module, _)| module);
-            let files = imports.index.script_files(self.caller_file_id, module);
-            files.first() == Some(&c.file_id)
-        })
+        let Some(binding) = self.caller_bindings.get(owner) else {
+            // `const X = require('./x') || {}`: the rule by name stays.
+            return self.reach.is_some_and(|reach| reach.hidden.loaded);
+        };
+
+        let source = binding.source_path.as_str();
+        let module = source.split_once('#').map_or(source, |(module, _)| module);
+        let files = imports.index.script_files(self.caller_file_id, module);
+        files.first() == Some(&c.file_id)
     }
 
     /// Whether `c` is a module function (0814), which no name with a dot means.
