@@ -106,7 +106,7 @@ fn collect_py_call_edges<'t>(
                             .then(|| super_mark(callee, above, content, scopes))
                             .flatten();
                         if let Some(mark) =
-                            built.or_else(|| self_mark(node, above, content, scopes))
+                            built.or_else(|| self_mark(node, callee, above, content, scopes))
                         {
                             evidence.push_str(&mark);
                         }
@@ -188,16 +188,29 @@ fn collect_py_value_edges<'t>(
             .filter(|path| is_path_of(path, &scopes.modules)),
         _ => None,
     };
-    if let Some(name) = name {
+    // `self.name` that is handed on uses the method (0823). Without a mark it
+    // says nothing, and neither does `super()` without a sure method.
+    let own = (node.kind() == "attribute" && is_value_position(node, above))
+        .then(|| self_mark(node, node, above, content, scopes))
+        .flatten()
+        .filter(|mark| mark != ABOVE_EVIDENCE);
+    let used = match own {
+        Some(mark) => node.utf8_text(content.as_bytes()).ok().map(|text| {
+            let callee = super::common::extract_py_attribute_qualified(node, content);
+            (callee, format!("{VALUE_EVIDENCE}{text}{mark}"))
+        }),
+        None => name.map(|name| (name.to_string(), format!("{VALUE_EVIDENCE}{name}"))),
+    };
+    if let Some((callee_name, evidence)) = used {
         edges.push(CallEdge {
             caller_name: find_py_enclosing_function(node, above, content),
             caller_file: path.to_path_buf(),
-            callee_name: name.to_string(),
+            callee_name,
             callee_file: None,
             call_kind: CallKind::Direct,
             resolution_status: ResolutionStatus::Resolved,
             confidence: CallKind::Direct.default_confidence(),
-            evidence: format!("{VALUE_EVIDENCE}{name}"),
+            evidence,
             self_type: None,
             args: None,
             at: Some(node.start_byte()),
@@ -562,22 +575,24 @@ fn super_mark(
     })
 }
 
-/// The mark of `self.name()`, `cls.name()` or `super().name()` (0823). Every
-/// call on `super()` gets one: it is never linked by its name alone.
+/// The mark of `self.name`, `cls.name` or `super().name` (0823), the attribute
+/// `member`. Every one on `super()` gets one: it is never linked by its name
+/// alone. `at` is the call of it, or `member` itself, and `above` holds the nodes
+/// above `at`.
 fn self_mark(
-    call: tree_sitter::Node,
+    at: tree_sitter::Node,
+    member: tree_sitter::Node,
     above: &[tree_sitter::Node],
     content: &str,
     scopes: &mut Scopes,
 ) -> Option<String> {
     let text = |node: tree_sitter::Node| node.utf8_text(content.as_bytes()).unwrap_or_default();
-    let callee = call.child_by_field_name("function")?;
-    let object = callee.child_by_field_name("object")?;
-    let name = text(callee.child_by_field_name("attribute")?);
+    let object = member.child_by_field_name("object")?;
+    let name = text(member.child_by_field_name("attribute")?);
     match object.kind() {
         // Without a method there is nothing to look for.
         "identifier" if scopes.selves.has_methods() => {
-            let class = class_of_object(call, above, text(object), scopes)?;
+            let class = class_of_object(at, above, text(object), scopes)?;
             scopes.selves.mark(class, name, false)
         }
         "call" if object.child_by_field_name("function").map(text) == Some("super") => {
@@ -585,9 +600,9 @@ fn self_mark(
             let mut cursor = arguments.walk();
             let given: Vec<_> = arguments.named_children(&mut cursor).collect();
             let class = match given.as_slice() {
-                [] => class_of_method(call, above, scopes),
+                [] => class_of_method(at, above, scopes),
                 // `super(Kit, self)` of the class around the code.
-                [kit, own] => class_of_object(call, above, text(*own), scopes)
+                [kit, own] => class_of_object(at, above, text(*own), scopes)
                     .filter(|&class| scopes.selves.name(class) == Some(text(*kit))),
                 _ => None,
             };

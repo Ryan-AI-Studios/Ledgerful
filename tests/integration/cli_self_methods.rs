@@ -36,6 +36,9 @@ const APP: &str = "from unittest import TestCase\n\
      \x20   def own(self):\n\
      \x20       pass\n\
      \n\
+     \x20   def start(self):\n\
+     \x20       outside.Thread(target=self.own)\n\
+     \n\
      \x20   def setup(self):\n\
      \x20       super().setup()\n\
      \n\
@@ -65,11 +68,12 @@ const APP: &str = "from unittest import TestCase\n\
 
 /// Nothing for `Odd.setup` and `Check.check`: their bases are not of the
 /// project, and no method is taken by its name.
-const LINKS: [&str; 5] = [
+const LINKS: [&str; 6] = [
     "app.py:Kid.boot -> base.py:Base.make",
     "app.py:Kid.go -> app.py:Kid.own",
     "app.py:Kid.go -> base.py:Base.hello",
     "app.py:Kid.setup -> base.py:Base.setup",
+    "app.py:Kid.start -> app.py:Kid.own",
     "app.py:Low.up -> app.py:Top.up",
 ];
 

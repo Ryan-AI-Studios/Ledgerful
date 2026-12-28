@@ -779,6 +779,77 @@ mod tests {
         ]);
     }
 
+    /// The mark of every `x` that is handed on without a call.
+    fn handed(content: &str) -> Vec<String> {
+        extract_calls(Path::new("a.py"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter_map(|call| {
+                let used = call.evidence.strip_prefix("value:")?;
+                let (text, mark) = used.split_once(" #")?;
+                text.ends_with(".x").then(|| mark.to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_method_handed_over() {
+        let method = |f: &str| format!("class A:\n def x(self): pass\n def f(self, h):\n  {f}\n");
+        for f in [
+            "Thread(target=self.x)",
+            "on(self.x)",
+            "h = self.x",
+            "h += self.x",
+            "return self.x",
+            "yield self.x",
+            "await self.x",
+            "return [self.x]",
+            "return (self.x, 1)",
+            "return {self.x}",
+            "return {'k': self.x}",
+            "h(self.x or h)",
+            "h(self.x if h else h)",
+            "return self.x == h",
+            "return lambda: self.x",
+            "if (g := self.x): pass",
+        ] {
+            assert_eq!(handed(&method(f)), ["this:A.x"], "{f}");
+        }
+        for f in [
+            "self.x()",
+            "self.x.y = 1",
+            "return self.x.y",
+            "return self.x[0]",
+            "self.x[0] = h",
+            "del self.x",
+            "del self.x, h",
+            "if self.x: pass",
+            "return not self.x",
+            "for i in self.x: pass",
+            "return h.x",
+            "self = h; on(self.x)",
+        ] {
+            assert_eq!(handed(&method(f)), Vec::<String>::new(), "{f}");
+        }
+        // A name that holds a value, a property and no method around.
+        for content in [
+            "class A:\n def x(self): pass\n def f(self):\n  self.x = 1\n  on(self.x)\n",
+            "class A:\n @property\n def x(self): pass\n def f(self): on(self.x)\n",
+            "class A:\n def x(self): pass\n @on(self.x)\n def f(self, a=self.x): pass\n",
+            "class A:\n def f(self): on(self.x)\n",
+            "class A:\n def x(self): pass\n @staticmethod\n def f(self): on(self.x)\n",
+            "def f(self): on(self.x)\n",
+        ] {
+            assert_eq!(handed(content), Vec::<String>::new(), "{content}");
+        }
+        let above = "class B:\n def x(self): pass\nclass A(B):\n def x(self): on(super().x)\n";
+        assert_eq!(handed(above), ["this:B.x"]);
+        let unknown = "class A(lib.B):\n def x(self): on(super().x)\n";
+        assert_eq!(handed(unknown), Vec::<String>::new());
+        let imported = "from m import B\nclass A(B):\n def f(self): on(self.x)\n";
+        assert_eq!(handed(imported), ["super:B"]);
+    }
+
     /// Many calls in one long class stay quick to read.
     #[test]
     fn many_calls() {

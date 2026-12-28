@@ -432,6 +432,16 @@ inside the method. `super().__init__(..)` follows the rules of
 [constructors](#constructors-0822). A call on `super()` is never linked by its name alone, so
 it no longer goes to the method that makes it.
 
+A method that is read and not called, inside a method, is a
+[use of it](#a-function-handed-over-by-name-0797), as in `Thread(target=self.run)`,
+`cls.name` or `super().name`. The places are those of a plain name handed over in Python: an
+argument or keyword argument, what is assigned or returned, an item of a list, tuple, set or
+dictionary, an operand of `and`, `or`, a comparison or another operator, a branch of
+`a if c else b`, the body of a lambda or comprehension, and after `yield`, `await` or `:=`.
+The rules below are those of a call. `self.name.other`, `self.name[..]`, the target of an
+assignment or of `del`, a condition alone (`if self.name:`), `not self.name` and what a `for`
+walks are no use.
+
 When the class has no such method, the classes above are asked as for
 [`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, and of a
 base that `from .. import` gives only its own method. `Base[T]` is `Base`. A base of the file
@@ -469,12 +479,12 @@ Not linked:
 - a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
   `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
   test class therefore has no target;
-- `super(Other, self)` with another class than the one around the code;
-- a method handed over without a call, `on("x", self.name)`.
+- `super(Other, self)` with another class than the one around the code.
 
 Not seen: `setattr`, `self.__dict__`, an assignment to the object from outside the class, and a
 metaclass that only an imported base has. In an imported base only the entry `Base.name` of its
-file is read, so a property there is linked, and so is a name that its file also assigns.
+file is read, so a property there is linked, also when it is only read, and so is a name that
+its file also assigns.
 
 `index` and `index --incremental` build the call graph anew, also when only the file of a base
 class changed. `watch` does not read the callers again, as for `this.name()`.
@@ -582,7 +592,8 @@ field or property value (also `{ handler }`), an item of an array or tuple, what
 assigned, defaulted or returned, the last expression of a block or arrow function,
 `&f`, `f as T`, a side of an operator, a branch of `? :`, `if` or `match`, a JSX
 attribute `{f}`, and a decorator `@f`. Names in types, patterns, imports, exports, keys, labels, member names
-after a dot, and macros that are not read (above) are not. A path to a function of a
+after a dot, and macros that are not read (above) are not. `this.name` of a script (0816) and
+`self.name` of Python (0823) are, when they mean a method of the class. A path to a function of a
 module, `lib.f`, is one (0803, below). A parameter or local
 variable of the name wins, as for a call.
 
