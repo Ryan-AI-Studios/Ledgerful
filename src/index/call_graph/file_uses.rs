@@ -7,8 +7,8 @@
 
 use crate::index::languages;
 use crate::index::resolve::{
-    Family, ResolveInput, ResolveResult, file_family, is_callable_kind, resolve_loaded,
-    resolve_value, unlinked_call,
+    Family, ResolveInput, ResolveResult, file_family, is_callable_kind, resolve_constructed,
+    resolve_loaded, resolve_module_call, resolve_value, unlinked_call,
 };
 use std::cell::OnceCell;
 use std::collections::HashSet;
