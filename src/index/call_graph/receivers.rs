@@ -273,8 +273,10 @@ impl Scopes<'_> {
         while let Some(i) = open.filter(|_| !self.python) {
             if let Some(bound) = self.scopes[i].names.get(name) {
                 let local = i != 0;
+                let outer = self.scopes[0].names.contains_key(name);
                 return Hidden {
-                    import: local && !bound.loaded,
+                    // The import that the file is known by is the outer one.
+                    import: local && (outer || !bound.loaded),
                     // `Kit.prototype.name = ..` can add to an imported class.
                     class: !bound.own && (local || (bound.loaded && self.own.contains(name))),
                     loaded: bound.loaded,
@@ -1188,7 +1190,6 @@ mod tests {
 
     #[test]
     fn a_local_name_hides_an_import_and_a_class_of_the_file() {
-        let class = "class Kit {}\n";
         for (content, import, class_of_file) in [
             // A name of the whole file hides nothing.
             (
@@ -1245,6 +1246,17 @@ mod tests {
                 true,
                 true,
             ),
+            // The import of the whole file is another one than that of the function.
+            (
+                "const { Kit } = require('m');\nfunction f() { let Kit; Kit = g(); @Kit.a(); }\n",
+                true,
+                true,
+            ),
+            (
+                "const { Kit } = require('m');\nfunction f() { const Kit = require('p'); @Kit.a(); }\n",
+                true,
+                true,
+            ),
             ("function f() { class Kit {} @Kit.a(); }\n", true, false),
             (
                 "function f() { const Kit = wrap(class {}); @Kit.a(); }\n",
@@ -1257,17 +1269,11 @@ mod tests {
                 false,
             ),
         ] {
-            let content = if content.contains("class ") {
-                content.to_string()
-            } else {
-                format!("{content}{class}")
-            };
             let at = content.find('@').expect("a place");
             let content = content.replacen('@', "", 1);
             let scopes = read("a.js", &content).expect("scopes");
             let hidden = scopes.hidden("Kit", at);
             assert_eq!(hidden.import, import, "import: {content}");
-            // With `class Kit {}` added, the file has that name in its own scope.
             assert_eq!(hidden.class, class_of_file, "class: {content}");
         }
     }

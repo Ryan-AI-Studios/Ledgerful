@@ -11,7 +11,7 @@ use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
 use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
 use crate::index::languages::typescript::has_minified_name;
-use crate::index::module_exports::{GIVEN_ITSELF, GIVEN_NAME};
+use crate::index::module_exports::{GIVEN, GIVEN_ITSELF, GIVEN_NAME, GIVEN_STAR};
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
 use crate::index::python_builtins::is_python_builtin;
 use crate::index::std_methods::{is_script_builtin_method, is_std_method};
@@ -351,11 +351,25 @@ impl ResolveInput<'_> {
             // `const X = require('./x') || {}`: the rule by name stays.
             return self.reach.is_some_and(|reach| reach.hidden.loaded);
         };
-
         let source = binding.source_path.as_str();
-        let module = source.split_once('#').map_or(source, |(module, _)| module);
+        let (module, member) = match source.split_once('#') {
+            Some((module, member)) => (module, Some(member)),
+            None => (source, None),
+        };
         let files = imports.index.script_files(self.caller_file_id, module);
-        files.first() == Some(&c.file_id)
+        let Some(file) = files.first() else {
+            return false;
+        };
+        // `module.exports = { ...models }` does not say what it gives as `Owner`:
+        // the rule by name stays.
+        let unsaid = || {
+            imports.bindings.get(file).is_some_and(|rows| {
+                member.is_some_and(|member| !rows.contains_key(&format!("{GIVEN_NAME}{member}")))
+                    && rows.contains_key(GIVEN)
+                    && !rows.contains_key(GIVEN_STAR)
+            })
+        };
+        *file == c.file_id || unsaid()
     }
 
     /// Whether `c` is a module function (0814), which no name with a dot means.

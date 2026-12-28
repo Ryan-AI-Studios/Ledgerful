@@ -357,7 +357,9 @@ Without such a name the only method of the project with the name is meant:
 when `name` is one that arrays, strings, maps, promises or other built-ins have too, such as
 `push`, `get`, `join` or `then` (the list is in `src/index/std_methods.rs`):
 `parts.map(..).join()` is no call of a method `join` of the project. This leaves out true
-calls of such a method on a value, as in `makeList().push(x)`. `require('./file').name()`
+calls of such a method on a value, as in `makeList().push(x)`. `X.push()` still counts when a
+module gives `X` in a form that is not followed: `const X = require('./x') || {}`, or a file
+that passes it on without its name, `module.exports = { ...models }`. `require('./file').name()`
 still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of

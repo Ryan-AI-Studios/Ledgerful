@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 12] = [
+const FILES: [(&str, &str); 15] = [
     (
         "lib/kit.js",
         "export class Kit {\n\
@@ -89,6 +89,23 @@ const FILES: [(&str, &str); 12] = [
         "const Tin = (load() && require('./lib/tin').Tin) || {};\n\
          function maybe() { Tin.from(); }\n",
     ),
+    // A file that hands on a class without its name.
+    (
+        "lib/all.js",
+        "const tin = require('./tin');\nmodule.exports = { ...tin };\n",
+    ),
+    (
+        "spread.js",
+        "const { Tin } = require('./lib/all');\nfunction spread() { Tin.from(); }\n",
+    ),
+    // The local of the name is another one than the import of the file.
+    (
+        "outer.js",
+        "const { Tin } = require('./lib/tin');\n\
+         function assigned() { let Tin; Tin = new Map(); Tin.from(); }\n\
+         function foreign() { const Tin = require('pkg'); Tin.from(); }\n\
+         function outer() { Tin.from(); }\n",
+    ),
     // What a parameter or a local hides is not the class of the file.
     (
         "hides.js",
@@ -99,7 +116,7 @@ const FILES: [(&str, &str); 12] = [
     ),
 ];
 
-const LINKS: [&str; 19] = [
+const LINKS: [&str; 21] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
@@ -117,8 +134,10 @@ const LINKS: [&str; 19] = [
     "lazy.js:direct -> lib/tin.js:Tin.from:1",
     "lazy.js:inner -> lib/tin.js:Tin.from:1",
     "maybe.js:maybe -> lib/tin.js:Tin.from:1",
+    "outer.js:outer -> lib/tin.js:Tin.from:1",
     "own.js:own -> own.js:Own.get:1",
     "shadow.js:real -> lib/kit.js:Kit.build:2",
+    "spread.js:spread -> lib/tin.js:Tin.from:1",
 ];
 
 fn ledgerful(root: &Path, args: &[&str]) {
