@@ -177,7 +177,8 @@ mod tests {
                 .analyze(&packet, &Rules::default(), &Config::default())
                 .expect("analyze");
             assert_eq!(impact.texts().len(), expected, "{:?}", impact.texts());
-            assert_eq!(impact.level(), Some(crate::impact::packet::RiskLevel::Low));
+            let level = (expected > 0).then_some(crate::impact::packet::RiskLevel::Low);
+            assert_eq!(impact.level(), level);
         }
     }
 
