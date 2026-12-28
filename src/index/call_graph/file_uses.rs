@@ -7,8 +7,8 @@
 
 use crate::index::languages;
 use crate::index::resolve::{
-    Family, ResolveInput, ResolveResult, file_family, is_callable_kind, resolve_loaded,
-    resolve_value, unlinked_call,
+    Family, ResolveInput, ResolveResult, file_family, is_callable_kind, resolve_constructed,
+    resolve_loaded, resolve_module_call, resolve_value, unlinked_call,
 };
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -16,7 +16,8 @@ use std::path::Path;
 
 use super::builder::{CallerLookupRow, resolve_edge};
 use super::types::{
-    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, VALUE_EVIDENCE,
+    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, VALUE_EVIDENCE, constructed,
+    stored_evidence,
 };
 
 pub(crate) const INSERT_FILE_USE: &str = "INSERT OR IGNORE INTO file_uses \
@@ -93,7 +94,7 @@ impl<'c> FileUseCollector<'c> {
             callee_symbol_id,
             is_call: !call.evidence.starts_with(VALUE_EVIDENCE),
             line: line_of(self.content, call.at),
-            evidence: call.evidence.clone(),
+            evidence: stored_evidence(&call.evidence).to_string(),
         });
     }
 
@@ -139,9 +140,15 @@ fn resolve_use(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     {
         return resolve_edge(call, input);
     }
-    // `x().name()`: only `require('./x').name()` says which `name` it is.
+    // `x().name()`: only `require('./x').name()` and `new X().name()` say which
+    // `name` it is.
     if call.call_kind == CallKind::MethodCall && call.evidence.starts_with("method_call:") {
-        return resolve_loaded(&input, &call.evidence).unwrap_or_else(|| unlinked_call(name));
+        return resolve_loaded(&input, &call.evidence)
+            .or_else(|| {
+                let owner = constructed(&call.evidence)?;
+                resolve_module_call(&input).or_else(|| resolve_constructed(&input, owner))
+            })
+            .unwrap_or_else(|| unlinked_call(name));
     }
     resolve_value(input)
 }

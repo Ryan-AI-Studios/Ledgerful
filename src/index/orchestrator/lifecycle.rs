@@ -309,7 +309,8 @@ pub(crate) fn incremental_index_with(
     // inside others, which shared a row. 0799: and which names they are given.
     // 0802: and the functions that are generators or expressions. 0803: and
     // what each gives as a module. 0814: and the function that a module is.
-    // 0815: and the methods that a script writes on its own names.
+    // 0815: and the methods that a script writes on its own names. 0818: and
+    // which classes it gives out.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1159,10 +1160,11 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// JSX (0785), with a row for each function of one name (0796) and with what
 /// they say about their plain calls (0799), with its generators, function
 /// expressions and `exports.name` as functions (0802), with what they give
-/// to a file that imports them as a module (0803), and with the function that
-/// `module.exports = ..` gives out (0814).
+/// to a file that imports them as a module (0803), with the function that
+/// `module.exports = ..` gives out (0814), with the methods that they write on a
+/// prototype (0815), and with the classes that they give out (0818).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "7";
+const SCRIPT_FACTS: &str = "8";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

@@ -10,7 +10,8 @@
 //! - `mod <module>`: a module;
 //! - `attr <holder> <name>`: Python's `f = m.f`;
 //! - `same <name>`: another name of this file;
-//! - `other`: a class or a value that is no function.
+//! - `class <name>`: a class that a script declares (0818);
+//! - `other`: a class of Python or a value that is no function.
 //!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
@@ -18,6 +19,7 @@
 //! (0814), the parts separated by a tab:
 //!
 //! - `def <name>`: the function that the file declares under this name;
+//! - `class <name>`: a class instead (0818);
 //! - `expr <own> <name>`: a function written there, with its own name and that
 //!   of `exports.name = ..` around it, each perhaps empty.
 
@@ -350,6 +352,8 @@ fn attribute_of<'c>(value: Node, content: &'c str) -> Option<(&'c str, &'c str)>
 enum Origin<'c> {
     /// A function that the file declares under this name.
     Function(&'c str),
+    /// A class that the file declares under this name (0818).
+    Class(&'c str),
     /// The value of `exports.name = function ..`.
     Exported(&'c str),
     /// Another name of the file, as the block with this number sees it.
@@ -494,7 +498,8 @@ impl<'c> Script<'c> {
         }
     }
 
-    /// The line of [`GIVEN_ITSELF`], when the module surely is one function.
+    /// The line of [`GIVEN_ITSELF`], when the module surely is one function or
+    /// class.
     fn itself_line(&self) -> Option<String> {
         let mut found: Option<String> = None;
         for &way in &self.itself {
@@ -505,7 +510,11 @@ impl<'c> Script<'c> {
                 Whole::Named(name, block) => {
                     let mut lines = self.lines(Origin::Local(name, block)).into_iter();
                     match (lines.next(), lines.next()) {
-                        (Some(line), None) if line.starts_with("def\t") => line,
+                        (Some(line), None)
+                            if line.starts_with("def\t") || line.starts_with("class\t") =>
+                        {
+                            line
+                        }
                         _ => return None,
                     }
                 }
@@ -557,6 +566,7 @@ impl<'c> Script<'c> {
                     continue;
                 }
                 Origin::Function(name) => format!("def\t{name}"),
+                Origin::Class(name) => format!("class\t{name}"),
                 // A declared function of the name keeps its row (0802).
                 Origin::Exported(name) if !self.functions.contains(name) => format!("def\t{name}"),
                 Origin::From(module, member) => format!("from\t{module}\t{member}"),
@@ -657,7 +667,13 @@ fn script_of<'c>(root: Node, content: &'c str) -> Script<'c> {
                     read.declare(block, name, Origin::Function(name));
                 }
             }
-            "class_declaration" | "abstract_class_declaration" | "enum_declaration" => {
+            "class_declaration" | "abstract_class_declaration" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let name = text(name, content);
+                    read.declare(block, name, Origin::Class(name));
+                }
+            }
+            "enum_declaration" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     read.declare(block, text(name, content), Origin::Other);
                 }
@@ -1012,8 +1028,16 @@ fn export<'c>(node: Node, content: &'c str, read: &mut Script<'c>) {
                     }
                 }
             }
+            "class_declaration" | "abstract_class_declaration" => {
+                if let Some(name) = declaration.child_by_field_name("name") {
+                    let name = text(name, content);
+                    read.declare(0, name, Origin::Class(name));
+                    let exported = if default { "default" } else { name };
+                    read.exports.push((exported, Origin::Local(name, 0)));
+                }
+            }
             // A type or an overload is no value of its own.
-            "class_declaration" | "abstract_class_declaration" | "enum_declaration" => {
+            "enum_declaration" => {
                 if let Some(name) = declaration.child_by_field_name("name") {
                     let name = text(name, content);
                     let exported = if default { "default" } else { name };
@@ -1859,6 +1883,7 @@ function unexported() {}
                 "const a = (module.exports = function load() {});",
                 "expr load ",
             ),
+            ("class Load {}\nmodule.exports = Load;", "class Load"),
             (
                 "if (x) { module.exports = load; }\nfunction load() {}",
                 "def load",
@@ -1870,7 +1895,8 @@ function unexported() {}
             "module.exports = wrap(function () {});",
             "module.exports = load;",
             "const load = require('./load');\nmodule.exports = load;",
-            "class Load {}\nmodule.exports = Load;",
+            "module.exports = class Load {};",
+            "class Load {}\nfunction g() {}\nmodule.exports = Load;\nif (x) module.exports = g;",
             "module.exports = function () {};\nmodule.exports = { a };",
             "module.exports = function () {};\n(module.exports = { a }) && b;",
             "module.exports = function () {};\nconst b = (module.exports = { a });",

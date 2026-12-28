@@ -29,6 +29,7 @@ mod cli_call_reach;
 mod cli_change_context;
 mod cli_change_evidence;
 mod cli_ci;
+mod cli_class_methods;
 mod cli_config;
 mod cli_config_models;
 mod cli_config_set;

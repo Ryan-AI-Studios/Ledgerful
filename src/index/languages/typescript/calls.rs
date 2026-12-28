@@ -1,6 +1,6 @@
 use crate::index::call_facts::{loaded, unwrapped};
 use crate::index::call_graph::{
-    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, ResolutionStatus,
+    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, NEW_EVIDENCE, OWN_EVIDENCE, ResolutionStatus,
     VALUE_EVIDENCE,
 };
 use crate::index::symbols::Symbol;
@@ -187,7 +187,13 @@ fn collect_ts_call_edges<'t>(
                     if !callee_name.is_empty() {
                         let full_text =
                             node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
-                        let evidence = format!("method_call:{full_text}");
+                        let mut evidence = format!("method_call:{full_text}");
+                        if let Some(class) = new_receiver(callee, content)
+                            && !callee_name.contains('.')
+                        {
+                            evidence.push_str(NEW_EVIDENCE);
+                            evidence.push_str(class);
+                        }
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
@@ -338,6 +344,19 @@ fn required_module<'c>(callee: tree_sitter::Node, content: &'c str) -> Option<&'
             .any(|start| module.starts_with(start))
             || matches!(*module, "." | "..")
     })
+}
+
+/// `List` of the callee `new List(..).push` (0818).
+fn new_receiver<'c>(callee: tree_sitter::Node, content: &'c str) -> Option<&'c str> {
+    let object = unwrapped(callee.child_by_field_name("object")?);
+    if object.kind() != "new_expression" {
+        return None;
+    }
+    let class = object.child_by_field_name("constructor")?;
+    if class.kind() != "identifier" {
+        return None;
+    }
+    class.utf8_text(content.as_bytes()).ok()
 }
 
 /// The mark of a call of the own name of a function around it, and the callee:

@@ -7,8 +7,8 @@
 //! any other.
 
 use super::imports::{Imports, functions};
-use super::{Family, ResolveCandidate, ResolveInput, ResolveResult, resolved};
-use crate::index::module_exports::{GIVEN, GIVEN_NAME, GIVEN_STAR};
+use super::{Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, resolved};
+use crate::index::module_exports::{GIVEN, GIVEN_ITSELF, GIVEN_NAME, GIVEN_STAR};
 use std::collections::HashSet;
 
 /// How many files are followed behind one name.
@@ -48,6 +48,9 @@ struct Search<'s, 'a> {
     python: bool,
     /// The names of files that were asked, so that a cycle ends.
     asked: HashSet<(i64, String)>,
+    /// Whether [`Self::method_of`] has found the class, with the method or not,
+    /// or was led out of the project (0818).
+    settled: bool,
 }
 
 /// The module `member` below the Python module `module`.
@@ -87,7 +90,9 @@ impl<'a> Search<'_, 'a> {
         {
             return self.one_module(package, member, rows, depth);
         }
-        self.file_of(from, &submodule(&of.module, member))
+        self.python
+            .then(|| self.file_of(from, &submodule(&of.module, member)))
+            .flatten()
     }
 
     /// The one module that all `rows` of the name `name` of `file_id` are.
@@ -187,6 +192,92 @@ impl<'a> Search<'_, 'a> {
         answer
     }
 
+    /// The method `method` of the class or function that `of`, as written in the
+    /// script `from`, is (0818).
+    fn method_of(&mut self, from: i64, of: &ModuleRef, method: &str) -> Answer<'a> {
+        let Some(file) = self.file_of(from, &of.module) else {
+            self.settled = true;
+            return Answer::Nothing;
+        };
+        match of.member.as_deref() {
+            Some(member) => self.method_given(file, member, method, 0),
+            None => self.method_of_itself(file, method),
+        }
+    }
+
+    /// The same for what `file_id` gives out as `name`.
+    fn method_given(&mut self, file_id: i64, name: &str, method: &str, depth: usize) -> Answer<'a> {
+        if depth > MAX_DEPTH || !self.asked.insert((file_id, name.to_string())) {
+            return Answer::Nothing;
+        }
+        let mut answer = Answer::Nothing;
+        let Some(rows) = self.row(file_id, &format!("{GIVEN_NAME}{name}")) else {
+            if name == "default" {
+                return self.method_of_itself(file_id, method);
+            }
+            for module in self
+                .row(file_id, GIVEN_STAR)
+                .into_iter()
+                .flat_map(str::lines)
+            {
+                match self.file_of(file_id, module) {
+                    Some(file) => {
+                        answer = answer.and(self.method_given(file, name, method, depth + 1));
+                    }
+                    None => self.settled = true,
+                }
+            }
+            return answer;
+        };
+        for row in rows.lines() {
+            let parts: Vec<&str> = row.split('\t').collect();
+            let next = match parts.as_slice() {
+                ["def" | "class", owner] => self.method_in(file_id, owner, method),
+                ["from", module, member] => match self.file_of(file_id, module) {
+                    Some(file) => self.method_given(file, member, method, depth + 1),
+                    None => self.outside(),
+                },
+                ["mod", module] => match self.file_of(file_id, module) {
+                    Some(file) => self.method_of_itself(file, method),
+                    None => self.outside(),
+                },
+                _ => Answer::Doubt,
+            };
+            answer = answer.and(next);
+        }
+        answer
+    }
+
+    fn outside(&mut self) -> Answer<'a> {
+        self.settled = true;
+        Answer::Doubt
+    }
+
+    /// The same for the class or function that the module `file_id` is.
+    fn method_of_itself(&mut self, file_id: i64, method: &str) -> Answer<'a> {
+        let line = self.row(file_id, GIVEN_ITSELF).unwrap_or_default();
+        match line.split('\t').collect::<Vec<_>>().as_slice() {
+            ["def" | "class", owner] => self.method_in(file_id, owner, method),
+            _ => Answer::Nothing,
+        }
+    }
+
+    /// The method `owner.method` of the file `file_id`.
+    fn method_in(&mut self, file_id: i64, owner: &str, method: &str) -> Answer<'a> {
+        self.settled = true;
+        let input: &ResolveInput<'a> = self.input;
+        let named = input
+            .candidates_by_qualified
+            .get(&format!("{owner}.{method}"));
+        let mut found = named.map(|all| input.callable(all)).unwrap_or_default();
+        found.retain(|c| c.file_id == file_id);
+        match found.as_slice() {
+            [] => Answer::Nothing,
+            [one] => Answer::One(one),
+            _ => Answer::Doubt,
+        }
+    }
+
     /// The function `name` that the file `file_id` declares.
     fn declared(&self, file_id: i64, name: &str) -> Answer<'a> {
         let mut own = functions(self.input, name);
@@ -200,13 +291,18 @@ impl<'a> Search<'_, 'a> {
 }
 
 /// The target of `receiver.name` when the receiver is a module of the project
-/// that has the function `name`. `None` for every other call.
+/// that has the function `name`, or in a script a class or function that it
+/// imports with the method `name`; also of `new Receiver().name` there (0818).
+/// `None` for every other call.
 pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveResult> {
     let receiver = input.reach?.receiver;
     if receiver.is_empty() {
         return None;
     }
-    let (_, function) = input.callee_name.rsplit_once('.')?;
+    let (path, function) = match input.callee_name.rsplit_once('.') {
+        Some((_, function)) => (true, function),
+        None => (false, input.callee_name),
+    };
     let python = match input.family(input.caller_file_id)? {
         Family::Python => true,
         Family::Script => false,
@@ -217,17 +313,65 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         imports: input.imports?,
         python,
         asked: HashSet::new(),
+        settled: false,
     };
     let mut answer = Answer::Nothing;
     // Several places, as with `try: import fast as m`: one function at most.
     for of in receiver {
-        if let Some(file) = search.module(input.caller_file_id, of, 0) {
+        if path && let Some(file) = search.module(input.caller_file_id, of, 0) {
             search.asked.clear();
             answer = answer.and(search.name(file, function, 0));
+        }
+    }
+    if !python && matches!(answer, Answer::Nothing) {
+        for of in receiver {
+            search.asked.clear();
+            answer = answer.and(search.method_of(input.caller_file_id, of, function));
         }
     }
     match answer {
         Answer::One(target) => Some(resolved(target)),
         _ => None,
+    }
+}
+
+/// Whether the files of the project do not say which class or function the
+/// receiver of a script's `X.name()` is, as behind `module.exports = { ...models }`
+/// or `module.exports = require('./list')` (0818).
+pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
+    let (Some(reach), Some(imports)) = (input.reach, input.imports) else {
+        return false;
+    };
+    let method = input.callee_name.rsplit('.').next().unwrap_or_default();
+    let mut search = Search {
+        input,
+        imports,
+        python: false,
+        asked: HashSet::new(),
+        settled: false,
+    };
+    for of in reach.receiver {
+        search.asked.clear();
+        search.method_of(input.caller_file_id, of, method);
+    }
+    !search.settled
+}
+
+/// `new Owner(..).name()` in a script, where the file declares `Owner` (0818):
+/// its method. `None` when the file has none, as for one that a base class has,
+/// and when a parameter, a local or an import has the name `Owner` there.
+pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Option<ResolveResult> {
+    if input.reach.is_some_and(|reach| reach.hidden.class) {
+        return None;
+    }
+    let named = input
+        .candidates_by_qualified
+        .get(&format!("{owner}.{}", input.callee_name))?;
+    let mut found = input.callable(named);
+    found.retain(|c| c.file_id == input.caller_file_id);
+    match found.as_slice() {
+        [] => None,
+        [one] => Some(resolved(one)),
+        _ => Some(ambiguous(input.callee_name)),
     }
 }

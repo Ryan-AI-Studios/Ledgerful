@@ -1,4 +1,5 @@
 use super::*;
+use crate::index::call_facts::LOOSE_CALLS;
 use crate::index::resolve::{Family, file_family};
 
 impl<'a> ConfidenceScorer<'a> {
@@ -134,6 +135,73 @@ impl<'a> ConfidenceScorer<'a> {
         let mut targets = self.load_trait_impl_targets()?;
         targets.extend(self.load_foreign_targets()?);
         targets.extend(self.load_plain_call_targets()?);
+        targets.extend(self.load_script_method_targets()?);
+        Ok(targets)
+    }
+
+    /// Methods of scripts with the name of an unlinked `x.name()` in a script:
+    /// nothing says what `x` is, so it can be this one (0818).
+    fn load_script_method_targets(&self) -> Result<HashSet<i64>> {
+        let conn = self.storage.get_connection();
+        let is_script = |path: &str| file_family(path) == Some(Family::Script);
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT e.unresolved_callee, pf.file_path FROM structural_edges e \
+                 JOIN project_files pf ON e.caller_file_id = pf.id \
+                 WHERE e.unresolved_callee IS NOT NULL AND e.call_kind = 'METHOD_CALL' \
+                   AND e.resolution_status IN ('AMBIGUOUS', 'UNRESOLVED', 'CAPPED')",
+            )
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .into_diagnostic()?;
+        let mut names = HashSet::new();
+        for row in rows {
+            let (callee, path) = row.into_diagnostic()?;
+            if is_script(&path)
+                && let Some(name) = callee.rsplit('.').next()
+            {
+                names.insert(name.to_string());
+            }
+        }
+        // Outside a function there is no edge, whether it is linked or not.
+        let mut stmt = conn
+            .prepare("SELECT source_path FROM file_bindings WHERE bound_name = ?1")
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([LOOSE_CALLS], |row| row.get::<_, String>(0))
+            .into_diagnostic()?;
+        for row in rows {
+            names.extend(row.into_diagnostic()?.lines().map(str::to_string));
+        }
+        let mut targets = HashSet::new();
+        if names.is_empty() {
+            return Ok(targets);
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT ps.id, ps.symbol_name, pf.file_path FROM project_symbols ps \
+                 JOIN project_files pf ON ps.file_id = pf.id \
+                 WHERE ps.symbol_kind = 'Method'",
+            )
+            .into_diagnostic()?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .into_diagnostic()?;
+        for row in rows {
+            let (id, name, path) = row.into_diagnostic()?;
+            if names.contains(&name) && is_script(&path) {
+                targets.insert(id);
+            }
+        }
         Ok(targets)
     }
 

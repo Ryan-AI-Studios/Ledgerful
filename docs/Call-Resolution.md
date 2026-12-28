@@ -322,14 +322,7 @@ the body belong to the method. `this.name()` in it is not linked, as in a class.
 `Object.assign(X.prototype, ..)`, `X.prototype.a = X.prototype.b`,
 `Object.defineProperty` and names in brackets.
 
-Calls from elsewhere follow the rules for methods of a class, with one limit. When `name`
-is one that arrays, strings, maps, promises or other built-ins have too, such as `push`,
-`get`, `forEach` or `toString` (the list is in `src/index/std_methods.rs`), an
-`expression.name()` such as `[].push()` does not go to this method, and `X.name()` reaches
-it only in its own file or in a file that takes `X` from that file by `require`. After an
-`import` of `X`, `X.name()` is not linked, for a class neither. `require('./file').name()` still goes to a method of that file. `X.name()` in a file with an `X.name` goes to that
-one, also when another file has the same pair. In its own file
-a parameter or local variable with the name of `X` is not told apart from `X`.
+Calls from elsewhere follow the [rules for methods of a class](#a-method-of-a-class-0818).
 
 The own name of a function expression means that function inside it when the expression
 is, outside any function, the value of a variable, of `exports.name` (unless the file
@@ -339,6 +332,39 @@ class field or of `export default` is not linked.
 
 `ledgerful index --incremental` reads the script files of an older index once more. Run
 `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A method of a class (0818)
+
+In TypeScript and JavaScript these calls name the class or function `X` of the method:
+
+- `X.name()` where an import gives `X`: `import { X } from ..`, `import { X as Y } from ..`,
+  `import X from ..`, `const X = require(..)`, `const { X } = require(..)` and
+  `const X = require(..).X`. The import is
+  followed as for [a call through a module](#a-call-through-a-module-0803), also through
+  files that pass `X` on, and the call goes to the method `name` that the file of `X` writes
+  for it. A parameter or another variable `X` around the call is not the import.
+- `new X(..).name()` with an imported `X`, also of a `require` inside the function, or one
+  that the file declares. A parameter or another variable `X` around the call is neither.
+- `X.name()` in a file with an `X.name` goes to that one, also when another file has the
+  same pair. There a parameter or local variable `X` is not told apart from `X`.
+
+A method that only a base class of `X` has is not found this way. An `import` that leads to a
+file without the method, or to a package, leaves `X.name()` unlinked; after a `require` the
+next rule holds.
+
+Without such a name the only method of the project with the name is meant:
+`expression.name()` goes to the only method `name`, `X.name()` to the only `X.name`. Not
+when `name` is one that arrays, strings, maps, promises or other built-ins have too, such as
+`push`, `get`, `join` or `then` (the list is in `src/index/std_methods.rs`):
+`parts.map(..).join()` is no call of a method `join` of the project. This leaves out true
+calls of such a method on a value, as in `makeList().push(x)`. `X.push()` still counts when a
+module gives `X` in a form that is not followed: `const X = require('./x') || {}`, or a file
+that passes it on in such a form, `module.exports = { ...models }` or
+`module.exports = require('./x')`. `require('./file').name()`
+still goes to a method of that file.
+
+`dead-code` does not score a method of a script as unreachable when some call `x.name()` of
+its name has no known target, or stands outside the functions that have a name.
 
 ### A module that is one function (0814)
 
@@ -507,7 +533,7 @@ In scripts also (0788):
 - `require('./module').name()` and `(await import('./module')).name()` go to the function
   of that module.
 - Any other `expression.name()`, as in `page.locator(..).count()`, goes to a method of a
-  class, or to one of [0815](#a-method-written-on-a-prototype-0815) within its limit, only:
+  class or of a prototype only, within the [limit for names of built-ins](#a-method-of-a-class-0818):
   not to a plain function, nor to one held in a plain object.
 - Without an `import`, code outside tests is not linked to a function of a test file.
 

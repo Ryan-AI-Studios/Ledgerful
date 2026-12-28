@@ -8,9 +8,9 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_itself, resolve_loaded, resolve_module_call,
-    resolve_own_name, resolve_required, resolve_script_method, resolve_tag, resolve_value,
-    rust_method_call, unlinked_call,
+    resolve_candidate_from_row, resolve_constructed, resolve_itself, resolve_loaded,
+    resolve_module_call, resolve_own_name, resolve_required, resolve_script_method, resolve_tag,
+    resolve_value, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -32,7 +32,7 @@ use super::sight::Sight;
 use super::state;
 use super::types::{
     CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
-    ResolutionStatus, VALUE_EVIDENCE,
+    ResolutionStatus, VALUE_EVIDENCE, constructed, stored_evidence,
 };
 
 /// The columns of a `project_symbols` row that the edges of its file need.
@@ -154,9 +154,10 @@ impl CallContext {
             let around = around_call(&callers, call_edge.at, inline, &nesting, || {
                 written.get_or_init(|| written_symbols(path, content))
             });
-            let receiver = receivers.of(call_edge);
+            let (receiver, hidden) = receivers.of(call_edge);
             let mut reach = Reach::of(&self.rust_facts, call_edge, &around);
             reach.receiver = &receiver;
+            reach.hidden = hidden;
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))
             }) {
@@ -208,7 +209,7 @@ impl CallContext {
                 call_kind: call_edge.call_kind.as_str().to_string(),
                 resolution_status: resolved.status.as_str().to_string(),
                 confidence,
-                evidence: call_edge.evidence.clone(),
+                evidence: stored_evidence(&call_edge.evidence).to_string(),
                 // Used for sorting/cap prioritization:
                 public_priority: caller_is_public || callee_is_public,
             });
@@ -492,6 +493,7 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
             // A module of the project says where the call goes (0803).
             resolve_module_call(&input)
                 .or_else(|| resolve_loaded(&input, &call.evidence))
+                .or_else(|| resolve_constructed(&input, constructed(&call.evidence)?))
                 .or_else(|| resolve_script_method(&input))
                 .unwrap_or_else(|| resolve_callee(input))
         }

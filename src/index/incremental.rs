@@ -3,7 +3,7 @@ use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_graph::{
     CallEdge, CallerIndex, CallerLookupRow, FileUseCollector, INSERT_FILE_USE, Receivers, Sight,
-    around_call, keeps_row, lookup_caller_id, needs_module, resolve_edge,
+    around_call, keeps_row, lookup_caller_id, needs_module, resolve_edge, stored_evidence,
 };
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
@@ -497,9 +497,10 @@ impl IncrementalSyncEngine {
                 let caller_module = symbol_maps.module_path_by_file.get(&file_id);
                 let inline = needs_module(call, caller_bindings);
                 let around = around_call(&callers, call.at, inline, &nesting, all_written);
-                let receiver = receivers.of(call);
+                let (receiver, hidden) = receivers.of(call);
                 let mut reach = Reach::of(&symbol_maps.rust_facts, call, &around);
                 reach.receiver = &receiver;
+                reach.hidden = hidden;
                 if sight.hides(&call.callee_name, call.at, all_written) {
                     reach.unseen = Some(&call.callee_name);
                 }
@@ -548,7 +549,7 @@ impl IncrementalSyncEngine {
                         call.call_kind.as_str(),
                         resolution_status,
                         call.confidence,
-                        call.evidence.clone(),
+                        stored_evidence(&call.evidence),
                     ],
                 )
                 .into_diagnostic()?;

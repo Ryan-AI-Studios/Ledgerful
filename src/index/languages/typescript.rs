@@ -8,7 +8,7 @@ mod symbols;
 
 pub use calls::extract_calls;
 pub(crate) use calls::{has_minified_name, is_minified};
-pub(crate) use common::{exported_name, function_value, hosted_function, script_methods};
+pub(crate) use common::{exported_name, function_value, hosted_function};
 pub use models::extract_data_models;
 pub use observability::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
