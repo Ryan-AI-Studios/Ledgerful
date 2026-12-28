@@ -25,7 +25,8 @@ pub(crate) use state::{
 };
 pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
 pub(crate) use types::{
-    ITSELF_EVIDENCE, LOADED_CALL, NEW_EVIDENCE, OWN_EVIDENCE, VALUE_EVIDENCE, stored_evidence,
+    ITSELF_EVIDENCE, LOADED_CALL, NEW_EVIDENCE, OWN_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE,
+    ThisMark, VALUE_EVIDENCE, stored_evidence, this_mark,
 };
 
 #[cfg(test)]

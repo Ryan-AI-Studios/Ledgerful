@@ -335,6 +335,31 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
     }
 }
 
+/// `this.name` or `super.name` in a script whose class extends an imported one
+/// (0816): the method of that class. Never a function of a module.
+pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<ResolveResult> {
+    let receiver = input.reach?.receiver;
+    if input.family(input.caller_file_id)? != Family::Script {
+        return None;
+    }
+    let mut search = Search {
+        input,
+        imports: input.imports?,
+        python: false,
+        asked: HashSet::new(),
+        settled: false,
+    };
+    let mut answer = Answer::Nothing;
+    for of in receiver {
+        search.asked.clear();
+        answer = answer.and(search.method_of(input.caller_file_id, of, method));
+    }
+    match answer {
+        Answer::One(target) => Some(resolved(target)),
+        _ => None,
+    }
+}
+
 /// Whether the files of the project do not say which class or function the
 /// receiver of a script's `X.name()` is, as behind `module.exports = { ...models }`
 /// or `module.exports = require('./list')` (0818).

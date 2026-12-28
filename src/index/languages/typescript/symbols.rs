@@ -157,7 +157,8 @@ pub fn extract_symbols(content: &str, path: Option<&Path>) -> Result<Option<Vec<
             if let Some(owner_name) = enclosing_class_name(node, &above, content) {
                 qualified_name = Some(format!("{owner_name}.{name}"));
                 // Method visibility: exported class/interface ⇒ treat methods as public.
-                if class_is_exported(node, &above) {
+                // A private name `#name` is never public.
+                if class_is_exported(node, &above) && !name.starts_with('#') {
                     is_public = true;
                 }
             }
@@ -362,13 +363,17 @@ fn resolve_arrow_host(
                     continue;
                 }
                 let name_node = parent.child_by_field_name("name")?;
-                if name_node.kind() != "property_identifier" {
+                if !matches!(
+                    name_node.kind(),
+                    "property_identifier" | "private_property_identifier"
+                ) {
                     return None;
                 }
                 let field_name = node_text_owned(name_node, content)?;
                 let owner = enclosing_class_name(parent, &above[..at], content);
                 let qualified_name = owner.map(|o| format!("{o}.{field_name}"));
-                let is_public = class_is_exported(parent, &above[..at]);
+                let is_public =
+                    !field_name.starts_with('#') && class_is_exported(parent, &above[..at]);
                 return Some(ArrowHost {
                     name: field_name,
                     qualified_name,

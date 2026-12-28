@@ -5,6 +5,7 @@ mod models;
 mod observability;
 mod routes;
 mod symbols;
+mod this_calls;
 
 pub use calls::extract_calls;
 pub(crate) use calls::{has_minified_name, is_minified};

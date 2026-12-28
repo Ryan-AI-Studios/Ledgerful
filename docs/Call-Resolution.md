@@ -318,7 +318,8 @@ and `window` are never such an `X`. The method is public when `X` is declared wi
 
 Where a class or an interface named `X` in the file has a method `name`, or a field `name`
 with a function, that one keeps its row and the assignment gives none. Calls and uses in
-the body belong to the method. `this.name()` in it is not linked, as in a class. Not read:
+the body belong to the method. `this.name()` in it follows
+[`this.name()` and `super.name()`](#thisname-and-supername-0816). Not read:
 `Object.assign(X.prototype, ..)`, `X.prototype.a = X.prototype.b`,
 `Object.defineProperty` and names in brackets.
 
@@ -348,9 +349,9 @@ In TypeScript and JavaScript these calls name the class or function `X` of the m
 - `X.name()` in a file with an `X.name` goes to that one, also when another file has the
   same pair. There a parameter or local variable `X` is not told apart from `X`.
 
-A method that only a base class of `X` has is not found this way. An `import` that leads to a
-file without the method, or to a package, leaves `X.name()` unlinked; after a `require` the
-next rule holds.
+A method that only a base class of `X` has is not found this way; inside a class see
+[`this.name()`](#thisname-and-supername-0816). An `import` that leads to a file without the
+method, or to a package, leaves `X.name()` unlinked; after a `require` the next rule holds.
 
 Without such a name the only method of the project with the name is meant:
 `expression.name()` goes to the only method `name`, `X.name()` to the only `X.name`. Not
@@ -365,6 +366,56 @@ still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of
 its name has no known target, or stands outside the functions that have a name.
+
+### `this.name()` and `super.name()` (0816)
+
+In TypeScript and JavaScript `this.name(..)` and `this.#name(..)` go to the method `name` of
+the class around the code: in a method, a constructor, a getter or setter, a field value or a
+static block, also inside an arrow function there. A `function` inside has its own `this`, and
+so have a method of an object literal and a field whose value is a `function` expression: they
+are not linked. In a static method, a static field value and a static block `this` is the
+class, so only a static method is meant; elsewhere only one that is not static. A field that
+holds a function is a method here. A getter, a setter, overloads, and a static and another
+method of one name share one entry in the index, and the link goes to that.
+
+When the class has no such method, the class that it `extends` is asked, and so on for at most
+five classes. `super.name()` starts there. This works for a plain name after `extends` that
+
+- the file declares as a class, or
+- an import or a `require` gives, followed as [a method of a class](#a-method-of-a-class-0818).
+  The method has to be in the class that is imported: a class further up, in a third file or in
+  the same one as the imported class, is not followed. Here a static method is not told apart
+  from another one.
+
+`extends React.Component`, a call such as `extends mix(A)` and a parameter or variable after
+`extends` are not followed. A field of the name without a function, also one that a
+constructor parameter such as `private save: F` makes, ends the search. The method that the
+code names is the target, even when a subclass can override it. Assignments such as
+`this.name = ..` are not read, so a method of a base class can be linked although the object
+has its own function of the name.
+
+A [method written on a prototype](#a-method-written-on-a-prototype-0815) and a static function
+`X.name = function () {..}` have the same rules with `X` as their class; an arrow function
+written so has no `this` of its own. A method of a class expression has no class name in the
+index, and `this.name()` in it is not linked, nor is it in an object literal other than that of
+`X.prototype = { .. }`.
+
+A method handed over, `on('x', this.name)`, and `this.name.bind(this)`, `.call(..)` and
+`.apply(..)` are [uses of it](#a-function-handed-over-by-name-0797). Private methods and
+private fields with a function now have entries in the index, such as `A.#name`; they are
+never public.
+
+A call that these rules do not link stays unlinked: `this.name()` never goes to the only method
+of that name elsewhere. The exception is a call whose `this.` is not written so, as
+`this?.name()` or with a line break before the dot: without a method of the class it is still
+read by its name alone, as before.
+
+`index` and `index --incremental` build the call graph anew, also when only the file of a base
+class changed. `watch` does not read the callers again: a method added to a base class is
+linked with the next `index`.
+
+`ledgerful index --incremental` reads the script files of an older index once more. Run
+`ledgerful index --analyze-graph` to rebuild the call graph.
 
 ### A module that is one function (0814)
 
