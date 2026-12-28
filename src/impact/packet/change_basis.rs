@@ -31,11 +31,25 @@ pub struct ChangeBasis {
     /// Changed paths with no file on disk to read, such as a planned path or a
     /// directory. Not reading them says nothing about the code.
     pub nothing_to_read: BTreeSet<PathBuf>,
+    /// The imports that led to a file that the change takes away and lead to
+    /// none now, the certain and the unchanged importers first (0820).
+    pub gone_imports: Vec<GoneImport>,
     /// The changed or removed functions whose callers were looked for, keyed by
     /// `BlastEdge::callee_id`.
     pub callees: BTreeMap<i64, Callee>,
     /// Files that use one of `callees` outside any function.
     pub file_users: BTreeSet<(PathBuf, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoneImport {
+    pub importer: String,
+    /// The import, such as `./a`, `.a` or `mod a`.
+    pub written: String,
+    /// The place may fail on purpose.
+    pub optional: bool,
+    /// The importer is part of the change.
+    pub in_change: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

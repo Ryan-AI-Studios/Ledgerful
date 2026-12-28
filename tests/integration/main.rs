@@ -56,6 +56,7 @@ mod cli_federate;
 mod cli_file_uses;
 mod cli_function_forms;
 mod cli_gate;
+mod cli_gone_imports;
 mod cli_graph_export;
 mod cli_graph_path;
 mod cli_hook_repair;

@@ -7,6 +7,7 @@ pub mod dead_code;
 pub mod dependencies;
 pub mod environment;
 pub mod git;
+pub mod gone_imports;
 pub mod manifests;
 pub mod semantic;
 pub mod temporal;
@@ -37,6 +38,7 @@ impl Default for AnalysisRegistry {
         registry.register(Box::new(environment::EnvironmentImpactProvider));
         registry.register(Box::new(dead_code::DeadCodeImpactProvider));
         registry.register(Box::new(unread::UnreadImpactProvider));
+        registry.register(Box::new(gone_imports::GoneImportImpactProvider));
         registry
     }
 }

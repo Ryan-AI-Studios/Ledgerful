@@ -110,11 +110,14 @@ Understand the "blast radius" of any change before it is committed.
 A change is high only for a named cause:
 
 *   a protected path with a path weight of 0.75 or more;
+*   a file that still imports a file that the change deleted or moved;
 *   a function or method whose signature changed shape while code outside the change that is no test still uses it, or one visible outside its file (`pub`, `pub(crate)`, exported) that was removed while a function outside the change that is no test still calls it;
 *   consumers of a changed contract in another service, or a critical observability signal;
 *   ten or more weighted production files together with a medium reason about code. Tests, docs and lock files do not count here.
 
 A removed type, data model or route is medium: the index does not hold who uses it. So is a removed function that other files use only outside their functions. A reason about an edited symbol, signature, route, data model or dependency of a file with a path weight below 0.5, such as `.md`, is at most low. A file that could not be read makes the change at least medium. A missing call graph never reads as "no callers". `policy check` and `scan --pr-diff` have their own rules.
+
+**Imports of gone files (0820).** A deleted or moved file is checked for files that still import it by path. JavaScript and TypeScript are read for `import`, `export .. from`, `require` and `import()` of a relative path. Python is read for `import` and `from .. import`. Rust is read for `mod name;`. The reason is `Imports a file that is gone: b.js imports ./a`. An import that may fail on purpose is medium: inside a `try`, `with suppress(..)` or before `.catch(..)`. Nothing is said when the import can lead to another file, for a file that Git ignores now, for packages and aliases, for a Python module that a package from outside can replace (a manifest names one like it, or changed too), and for `use` lines of Rust. Importers are read from the work tree, or from the head commit with `--base-ref`. `--paths` plans no edit, so it says nothing. At most five reasons are listed; when there are more, each says how many (`(one of 7)`).
 
 The first line of `change-context` names the strongest reason and counts the others, for example `high: signature of parse_config changed, load_project still calls it (+12 more)`.
 
