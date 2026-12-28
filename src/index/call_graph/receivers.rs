@@ -317,7 +317,8 @@ impl Scopes<'_> {
         while let Some(i) = open.filter(|_| !self.python) {
             if let Some(bound) = self.scopes[i].names.get(name) {
                 let local = i != 0;
-                let outer = self.scopes[0].names.contains_key(name);
+                let outer = self.scopes[0].names.get(name);
+                let outer = outer.is_some_and(|outer| outer.modules != bound.modules);
                 return Hidden {
                     // The import that the file is known by is the outer one.
                     import: local && (outer || !bound.loaded),
