@@ -295,7 +295,8 @@ impl<'c> Classes<'c> {
     }
 
     /// Whether the file binds `name` to more than one thing. Which of them code
-    /// means is not asked: then no constructor is linked by that name (0822).
+    /// means is not asked: then no constructor and no base class is linked by that
+    /// name (0822).
     fn several(&self, name: &str) -> bool {
         self.bound.get(name).is_some_and(|&count| count > 1)
     }
@@ -387,7 +388,7 @@ impl<'c> Classes<'c> {
                     return None;
                 }
             }
-            let base = class.base?;
+            let base = class.base.filter(|base| !self.several(base))?;
             match self.local(class.scope, base) {
                 Some(Some(next)) if !seen.contains(&next) => {
                     seen.push(next);
@@ -677,6 +678,16 @@ mod tests {
             ("class A extends mix(B) { m() { this.a(); } }", &[]),
             (
                 "const B = mix(); class A extends B { m() { this.a(); } }",
+                &[],
+            ),
+            (
+                "class B { a() {} } function f() { const B = require('./b'); \
+                 class A extends B { m() { this.a(); super.a(); } } }",
+                &[],
+            ),
+            (
+                "class B { a() {} } function f() { function B() {} \
+                 class A extends B { m() { this.a(); super.a(); } } }",
                 &[],
             ),
             (

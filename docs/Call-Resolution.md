@@ -388,7 +388,8 @@ five classes. `super.name()` starts there. This works for a plain name after `ex
   from another one.
 
 `extends React.Component`, a call such as `extends mix(A)` and a parameter or variable after
-`extends` are not followed. A field of the name without a function, also one that a
+`extends` are not followed, and neither is a name that the file binds more than once, in any
+scope and in any way (0822). A field of the name without a function, also one that a
 constructor parameter such as `private save: F` makes, ends the search. The method that the
 code names is the target, even when a subclass can override it. Assignments such as
 `this.name = ..` are not read, so a method of a base class can be linked although the object
@@ -442,7 +443,7 @@ constructor above. `super().__init__(..)` and `super(Kit, self).__init__(..)` of
 too, when the class has one base beside `object`.
 
 For a class of the calling file, and for the base class of every `super` call, the file may
-bind the name only once, in any scope and in any way: a second class, a variable, a
+bind the name only once, in any scope and in any way, and in Python not inside a function: a second class, a variable, a
 parameter, an import, a loop or an assignment of that name anywhere in the file gives no
 link, also where the code means the class.
 
