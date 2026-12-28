@@ -321,6 +321,16 @@ fn an_import_that_still_leads_somewhere_says_nothing__slow() {
             expected: &[],
         },
         Case {
+            name: "a folder below src imports without its __init__",
+            base: &[
+                ("src/shop/__init__.py", ""),
+                ("src/shop/a.py", PY_A),
+                ("tests/test_a.py", "import shop\nfrom shop import a\n"),
+            ],
+            edits: &[("src/shop/__init__.py", None)],
+            expected: &[],
+        },
+        Case {
             name: "standard library",
             base: &[
                 ("pkg/__init__.py", ""),

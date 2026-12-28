@@ -530,7 +530,10 @@ impl<'a> Check<'a> {
         }
         // The folder of a package is one without `__init__.py` too.
         let was_package = gone_path.ends_with("/__init__.py");
-        for base in python_bases(importer, module) {
+        // Where the importer looks, and where the gone file was: `src/shop`.
+        let mut bases = python_bases(importer, module);
+        bases.push(python_stem(gone_path).to_string());
+        for base in bases {
             let compiled = [".py", ".pyi", ".pyx", ".so", ".pyd", ".pyc"]
                 .iter()
                 .any(|end| self.side.exists(&format!("{base}{end}")));
@@ -551,9 +554,7 @@ impl<'a> Check<'a> {
     fn python_dependency(&self, gone: &str, module: &str) -> bool {
         let top = module.split('.').next().unwrap_or(module);
         // `src/shop` of `src/shop/a.py` and `shop.a`.
-        let stem = gone.rsplit_once('.').map_or(gone, |(stem, _)| stem);
-        let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
-        let root = stem
+        let root = python_stem(gone)
             .strip_suffix(&module.replace('.', "/"))
             .unwrap_or_default();
         let base = format!("{root}{top}");
@@ -605,6 +606,12 @@ impl<'a> Check<'a> {
                 })
         })
     }
+}
+
+/// `src/shop` of `src/shop.py` and of `src/shop/__init__.py`.
+fn python_stem(path: &str) -> &str {
+    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    stem.strip_suffix("/__init__").unwrap_or(stem)
 }
 
 /// A file that declares Python packages from outside.
