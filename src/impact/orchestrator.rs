@@ -183,6 +183,10 @@ impl ImpactOrchestrator {
         orch.register_enrichment_provider(Box::new(
             crate::impact::enrichment::coupling::CouplingProvider,
         ));
+        // After the coupling provider, whose must-touch list it adds to.
+        orch.register_enrichment_provider(Box::new(
+            crate::impact::enrichment::gone_imports::GoneImportProvider,
+        ));
         orch.register_enrichment_provider(Box::new(
             crate::impact::enrichment::deploy::DeployProvider,
         ));

@@ -5,6 +5,7 @@ use super::storage::{open_storage_for_change_context, storage_unavailable_reason
 use crate::config::model::Config;
 use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
+use crate::impact::analysis::gone_imports::GONE_IMPORT_KIND;
 use crate::impact::budget::is_overall_stop;
 use crate::impact::enrichment::blast::SeedLookup;
 use crate::impact::enrichment::change_hints::LinkCount;
@@ -480,11 +481,14 @@ pub(crate) fn build_agent_summary(
 
     let top_symbols = top_symbols(impact);
 
-    let mut must_touch_sample = impact
-        .blast_radius
-        .as_ref()
-        .map(|b| b.read_order())
-        .unwrap_or_default();
+    let mut must_touch_sample = gone_importers(impact);
+    if let Some(blast) = &impact.blast_radius {
+        for path in blast.read_order() {
+            if !must_touch_sample.contains(&path) {
+                must_touch_sample.push(path);
+            }
+        }
+    }
     must_touch_sample.truncate(5);
 
     let mut suggested_tests_sample: Vec<String> = Vec::new();
@@ -537,6 +541,8 @@ fn risk_one_liner(impact: &ImpactPacket, risk: &str) -> String {
                 "Code outside known symbols changed" | "Private code changed"
             );
             (
+                // A file that no longer loads goes first (0820).
+                kind != GONE_IMPORT_KIND,
                 plain.is_none(),
                 is_circumstance(kind),
                 vague,
@@ -618,7 +624,16 @@ pub(crate) fn build_read_set(
         }
     }
 
-    // Priority 2: blast must-touch files
+    // Priority 2: files that import a file that is gone, then blast must-touch
+    for path in gone_importers(impact) {
+        if seen.insert(path.clone()) {
+            candidates.push(ReadSetEntry {
+                path,
+                reason: "gone_import".to_string(),
+                priority: 2,
+            });
+        }
+    }
     if let Some(ref blast) = impact.blast_radius {
         for path in blast.read_order() {
             if seen.insert(path.clone()) {
@@ -663,6 +678,18 @@ pub(crate) fn build_read_set(
     let capped = total > max_files;
     candidates.truncate(max_files);
     (candidates, capped, total)
+}
+
+/// The files that import a file that is gone, each once, the first ones first.
+fn gone_importers(impact: &ImpactPacket) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    impact
+        .change_basis
+        .gone_imports
+        .iter()
+        .filter(|gone| seen.insert(gone.importer.as_str()))
+        .map(|gone| gone.importer.clone())
+        .collect()
 }
 
 pub(crate) fn normalize_path(path: &Path) -> String {
@@ -795,6 +822,7 @@ pub(crate) fn kind_rank(kind: &str) -> u8 {
             kind,
             "Signature changed" | "Protected path hit" | "WARNING" | "Could not be read"
         )
+        || kind == GONE_IMPORT_KIND
     {
         1
     } else if offered.iter().any(|start| kind.starts_with(start)) {

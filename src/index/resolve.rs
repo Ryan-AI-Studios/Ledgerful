@@ -25,6 +25,7 @@ pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
 };
+pub(crate) use imports::{join as join_path, python_bases, script_paths};
 pub use module_calls::ModuleRef;
 pub(crate) use module_calls::{
     resolve_constructed, resolve_given, resolve_module_call, resolve_super,

@@ -1,0 +1,321 @@
+//! 0820: a file that still imports a deleted or moved file makes the change high.
+
+use crate::common::{git_add_and_commit, git_cmd, run_cli_isolated, setup_git_repo};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use tempfile::{TempDir, tempdir};
+
+const KIND: &str = "Imports a file that is gone: ";
+
+fn write(root: &Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn ledgerful(root: &Path, args: &[&str]) -> String {
+    let (stdout, stderr, code) = run_cli_isolated(root, args);
+    assert_eq!(code, 0, "{args:?}: stdout={stdout} stderr={stderr}");
+    stdout
+}
+
+fn repo(files: &[(&str, &str)]) -> TempDir {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n.ledgerful/\n");
+    for (path, content) in files {
+        write(root, path, content);
+    }
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+    tmp
+}
+
+/// `None` removes the file.
+fn edit(root: &Path, edits: &[(&str, Option<&str>)]) {
+    for (path, content) in edits {
+        match content {
+            Some(content) => write(root, path, content),
+            None => fs::remove_file(root.join(path)).unwrap(),
+        }
+    }
+}
+
+fn context(root: &Path, extra: &[&str]) -> Value {
+    let mut args = vec!["change-context", "--json", "--detail", "standard"];
+    args.extend(extra);
+    serde_json::from_str(&ledgerful(root, &args)).unwrap()
+}
+
+fn gone_reasons(report: &Value) -> Vec<String> {
+    report["riskReasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|reason| reason.strip_prefix(KIND))
+        .map(str::to_string)
+        .collect()
+}
+
+struct Case {
+    name: &'static str,
+    base: &'static [(&'static str, &'static str)],
+    edits: &'static [(&'static str, Option<&'static str>)],
+    expected: &'static [&'static str],
+}
+
+const JS_A: &str = "export function load(x) {\n  return x;\n}\n";
+const JS_B: &str = "import { load } from './a';\nexport function run() {\n  return load(1);\n}\n";
+const PY_A: &str = "def load(x):\n    return x\n";
+const PY_B: &str = "from a import load\n\ndef run():\n    return load(1)\n";
+
+fn run(cases: &[Case]) {
+    for case in cases {
+        let tmp = repo(case.base);
+        let root = tmp.path();
+        edit(root, case.edits);
+        for staged in [false, true] {
+            if staged {
+                git_cmd(root, &["add", "-A"]);
+            }
+            let report = context(root, &[]);
+            let name = case.name;
+            assert_eq!(
+                gone_reasons(&report),
+                case.expected,
+                "{name} staged={staged}: {report:#}"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_broken_import_is_high_in_every_language__slow() {
+    run(&[
+        Case {
+            name: "js moved, importer left",
+            base: &[("a.js", JS_A), ("b.js", JS_B)],
+            edits: &[("a.js", None), ("lib/a.js", Some(JS_A))],
+            expected: &["b.js imports ./a"],
+        },
+        Case {
+            name: "py moved, importer left",
+            base: &[("a.py", PY_A), ("b.py", PY_B)],
+            edits: &[("a.py", None), ("lib/a.py", Some(PY_A))],
+            expected: &["b.py imports a"],
+        },
+        Case {
+            name: "rs moved, mod left",
+            base: &[
+                ("Cargo.toml", "[package]\nname=\"t\"\nversion=\"0.1.0\"\n"),
+                ("src/lib.rs", "pub mod a;\n"),
+                ("src/a.rs", "pub fn load() {}\n"),
+            ],
+            edits: &[("src/a.rs", None), ("src/c.rs", Some("pub fn load() {}\n"))],
+            expected: &["src/lib.rs imports mod a"],
+        },
+        Case {
+            name: "side effect import",
+            base: &[("a.js", "globalThis.x = 1;\n"), ("b.js", "import './a';\n")],
+            edits: &[("a.js", None)],
+            expected: &["b.js imports ./a"],
+        },
+        Case {
+            name: "only a constant used",
+            base: &[
+                ("a.js", "export const LIMIT = 1;\n"),
+                (
+                    "b.js",
+                    "import { LIMIT } from './a';\nexport const b = LIMIT;\n",
+                ),
+            ],
+            edits: &[("a.js", None)],
+            expected: &["b.js imports ./a"],
+        },
+        Case {
+            name: "py constant",
+            base: &[("a.py", "LIMIT = 1\n"), ("b.py", "from a import LIMIT\n")],
+            edits: &[("a.py", None)],
+            expected: &["b.py imports a"],
+        },
+        Case {
+            name: "py module of a package",
+            base: &[
+                ("pkg/__init__.py", ""),
+                ("pkg/a.py", PY_A),
+                ("pkg/b.py", "from . import a\n"),
+            ],
+            edits: &[("pkg/a.py", None)],
+            expected: &["pkg/b.py imports .a"],
+        },
+        Case {
+            name: "export from and require",
+            base: &[
+                ("a.ts", "export const a = 1;\n"),
+                ("b.ts", "export * from './a';\n"),
+                ("c.js", "const a = require('./a');\n"),
+            ],
+            edits: &[("a.ts", None)],
+            expected: &["b.ts imports ./a", "c.js imports ./a"],
+        },
+    ]);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn an_import_that_still_leads_somewhere_says_nothing__slow() {
+    const LIB_B: &str = "import { load } from './lib/a';\nexport const b = load;\n";
+    run(&[
+        Case {
+            name: "importer updated",
+            base: &[("a.js", JS_A), ("b.js", JS_B)],
+            edits: &[
+                ("a.js", None),
+                ("lib/a.js", Some(JS_A)),
+                ("b.js", Some(LIB_B)),
+            ],
+            expected: &[],
+        },
+        Case {
+            name: "importer deleted",
+            base: &[("a.js", JS_A), ("b.js", JS_B)],
+            edits: &[("a.js", None), ("b.js", None)],
+            expected: &[],
+        },
+        Case {
+            name: "a.js became a.ts",
+            base: &[("a.js", JS_A), ("b.js", JS_B)],
+            edits: &[("a.js", None), ("a.ts", Some(JS_A))],
+            expected: &[],
+        },
+        Case {
+            name: "a.js became a folder",
+            base: &[("a.js", JS_A), ("b.js", JS_B)],
+            edits: &[("a.js", None), ("a/index.js", Some(JS_A))],
+            expected: &[],
+        },
+        Case {
+            name: "module in a source folder",
+            base: &[("a.py", PY_A), ("b.py", PY_B)],
+            edits: &[("a.py", None), ("src/a.py", Some(PY_A))],
+            expected: &[],
+        },
+        Case {
+            name: "alias and package",
+            base: &[
+                ("a.js", JS_A),
+                ("b.js", "import x from '@/a';\nimport y from 'a';\n"),
+            ],
+            edits: &[("a.js", None)],
+            expected: &[],
+        },
+        Case {
+            name: "made by a build now",
+            base: &[
+                ("gen/a.js", JS_A),
+                ("b.js", "import { load } from './gen/a';\nload(1);\n"),
+            ],
+            edits: &[("gen/a.js", None), (".gitignore", Some("gen/\n"))],
+            expected: &[],
+        },
+        Case {
+            name: "a package from outside took over",
+            base: &[
+                ("yaml.py", PY_A),
+                ("b.py", "import yaml\n"),
+                ("requirements.txt", "yaml==6.0\n"),
+            ],
+            edits: &[("yaml.py", None)],
+            expected: &[],
+        },
+        Case {
+            name: "standard library",
+            base: &[
+                ("pkg/__init__.py", ""),
+                ("pkg/logging.py", PY_A),
+                ("pkg/b.py", "import logging\n"),
+            ],
+            edits: &[("pkg/logging.py", None)],
+            expected: &[],
+        },
+        Case {
+            name: "nobody imports",
+            base: &[("a.js", JS_A), ("b.js", "export const z = 1;\n// './a'\n")],
+            edits: &[("a.js", None), ("lib/a.js", Some(JS_A))],
+            expected: &[],
+        },
+        Case {
+            name: "a name is gone and the file stays",
+            base: &[
+                ("a.js", "export const LIMIT = 1;\nexport const B = 2;\n"),
+                ("b.js", "import { LIMIT } from './a';\n"),
+            ],
+            edits: &[("a.js", Some("export const B = 2;\n"))],
+            expected: &[],
+        },
+    ]);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn level_first_line_and_read_set__slow() {
+    let tmp = repo(&[("a.js", JS_A), ("b.js", JS_B)]);
+    let root = tmp.path();
+    edit(root, &[("a.js", None), ("lib/a.js", Some(JS_A))]);
+    let report = context(root, &[]);
+    assert_eq!(report["riskLevel"], "high", "{report:#}");
+    let line = report["agentSummary"]["riskOneLiner"].as_str().unwrap();
+    assert!(
+        line.starts_with("high: b.js still imports ./a, which is gone"),
+        "{line}"
+    );
+    assert!(
+        report["readSet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "b.js"),
+        "{report:#}"
+    );
+    // A planned path has no edit.
+    assert!(gone_reasons(&context(root, &["--paths", "a.js"])).is_empty());
+
+    // Kept in the index only: the file is still there.
+    let tmp = repo(&[("a.js", JS_A), ("b.js", JS_B)]);
+    git_cmd(tmp.path(), &["rm", "-q", "--cached", "a.js"]);
+    assert!(gone_reasons(&context(tmp.path(), &[])).is_empty());
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn an_import_that_may_fail_is_medium__slow() {
+    let tmp = repo(&[
+        ("a.py", PY_A),
+        (
+            "b.py",
+            "try:\n    import a\nexcept ImportError:\n    a = None\n",
+        ),
+    ]);
+    edit(tmp.path(), &[("a.py", None)]);
+    let report = context(tmp.path(), &[]);
+    assert_eq!(gone_reasons(&report), ["b.py imports a"], "{report:#}");
+    assert_eq!(report["riskLevel"], "medium", "{report:#}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_range_is_read_at_its_head__slow() {
+    let tmp = repo(&[("a.js", JS_A), ("b.js", JS_B)]);
+    let root = tmp.path();
+    edit(root, &[("a.js", None)]);
+    git_add_and_commit(root, "delete a");
+    // Not part of the compared head.
+    write(root, "b.js", "export const b = 1;\n");
+    let report = context(root, &["--base-ref", "HEAD~1"]);
+    assert_eq!(gone_reasons(&report), ["b.js imports ./a"], "{report:#}");
+}

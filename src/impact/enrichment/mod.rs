@@ -17,6 +17,7 @@ pub mod deploy;
 pub mod edge_confidence;
 pub mod environment;
 pub mod federated;
+pub mod gone_imports;
 pub mod hotspots;
 pub mod infrastructure;
 pub mod kg_provider;

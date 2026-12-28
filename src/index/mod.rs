@@ -21,6 +21,7 @@ pub mod env_schema;
 pub mod git_worker;
 pub mod graph_loader;
 pub mod graph_worker;
+pub(crate) mod import_sites;
 pub(crate) mod incoming_calls;
 pub mod incremental;
 pub mod languages;

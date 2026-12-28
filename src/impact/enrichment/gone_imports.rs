@@ -1,0 +1,573 @@
+//! Which files still import a file that the change deletes or moves (0820).
+//!
+//! Every path and text is read from the side that the change is compared to:
+//! the work tree, or the head commit of a range. A reason needs both that the
+//! import led to the gone file and that none of the places it can lead to has a
+//! file now, so doubt says nothing.
+
+use crate::git::blob::read_blob_at;
+use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider};
+use crate::impact::packet::{ChangedFile, GoneImport, ImpactPacket};
+use crate::index::import_sites::{Import, ImportSite, import_sites};
+use crate::index::resolve::{
+    Family, ImportIndex, file_family, join_path, python_bases, script_paths,
+};
+use miette::{IntoDiagnostic, Result, miette};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Read;
+use std::path::Path;
+use std::time::Instant;
+
+/// Gone files that are looked at in one run.
+const MAX_GONE: usize = 200;
+/// Files that name a gone file and are parsed in one run.
+const MAX_CANDIDATES: usize = 2000;
+/// A larger file is not read.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+pub struct GoneImportProvider;
+
+impl EnrichmentProvider for GoneImportProvider {
+    fn name(&self) -> &'static str {
+        "Gone Import Enrichment Provider"
+    }
+
+    fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
+        let found = find(context, packet)?;
+        // What to read: the importers belong to the files that must be touched.
+        if let Some(blast) = packet.blast_radius.as_mut() {
+            for gone in &found {
+                blast.must_touch_files.push(gone.importer.clone());
+                blast.priority_files.insert(gone.importer.clone());
+            }
+            blast.must_touch_files.sort_unstable();
+            blast.must_touch_files.dedup();
+        }
+        packet.change_basis.gone_imports = found;
+        Ok(())
+    }
+}
+
+/// The side that the change is compared to.
+struct Side<'a> {
+    root: &'a Path,
+    /// `None` for the work tree.
+    commit: Option<(&'a gix::Repository, &'a str)>,
+    files: BTreeSet<String>,
+}
+
+impl Side<'_> {
+    fn exists(&self, path: &str) -> bool {
+        match self.commit {
+            Some(_) => self.files.contains(path),
+            None => self.root.join(path).is_file(),
+        }
+    }
+
+    /// `None` also for a file over the size limit.
+    fn read(&self, path: &str) -> Option<String> {
+        let bytes = match self.commit {
+            Some((repo, commit)) => read_blob_at(repo, Some(commit), Path::new(path))?,
+            None => {
+                let file = std::fs::File::open(self.root.join(path)).ok()?;
+                let mut bytes = Vec::new();
+                file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+                bytes
+            }
+        };
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
+}
+
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// The families whose files are imported by path.
+fn family_of(path: &str) -> Option<Family> {
+    file_family(path)
+        .filter(|family| matches!(family, Family::Script | Family::Python | Family::Rust))
+}
+
+/// The paths that the change takes away.
+fn taken_away(changes: &[ChangedFile]) -> BTreeSet<String> {
+    changes
+        .iter()
+        .filter_map(|change| match change.status.as_str() {
+            "Deleted" => Some(slashed(&change.path)),
+            "Renamed" => change.old_path.as_deref().map(slashed),
+            _ => None,
+        })
+        .filter(|path| family_of(path).is_some())
+        .collect()
+}
+
+/// Every file of the side. `args` start a `git` command that lists paths.
+fn git_paths(root: &Path, args: &[&str]) -> Result<Vec<String>> {
+    let output = crate::git::git_command()?
+        .args(args)
+        .current_dir(root)
+        .output()
+        .into_diagnostic()?;
+    // `git grep` ends with 1 when nothing matches.
+    let nothing = output.status.code() == Some(1) && output.stderr.is_empty();
+    if !output.status.success() && !nothing {
+        return Err(miette!(
+            "git {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(output
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(str::to_string)
+        .collect())
+}
+
+/// What the text of a file that imports `gone` holds. Only a first filter.
+fn needles_of(gone: &str, needles: &mut BTreeSet<String>) {
+    let (folder, name) = gone.rsplit_once('/').unwrap_or(("", gone));
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let stem = stem.strip_suffix(".d").unwrap_or(stem);
+    let folder_name = folder.rsplit('/').next().unwrap_or_default();
+    match family_of(gone) {
+        // `.`, `..` and `./` name an index file too.
+        Some(Family::Script) if stem == "index" => {
+            needles.extend(["import", "require", "export"].map(str::to_string));
+        }
+        Some(Family::Python) if stem == "__init__" && !folder_name.is_empty() => {
+            needles.insert(folder_name.to_string());
+        }
+        Some(Family::Rust) if stem == "mod" && !folder_name.is_empty() => {
+            needles.insert(folder_name.to_string());
+        }
+        _ => {
+            needles.insert(stem.to_string());
+        }
+    }
+}
+
+fn pathspecs(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Python => &["*.py", "*.pyi"],
+        Family::Rust => &["*.rs"],
+        _ => &[
+            "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.mts", "*.cts",
+        ],
+    }
+}
+
+/// The files of the side whose text can name a gone file.
+fn candidates(side: &Side, gone: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let mut wanted: BTreeMap<u8, (Family, BTreeSet<String>)> = BTreeMap::new();
+    for path in gone {
+        let Some(family) = family_of(path) else {
+            continue;
+        };
+        let key = match family {
+            Family::Python => 1,
+            Family::Rust => 2,
+            _ => 0,
+        };
+        let entry = wanted
+            .entry(key)
+            .or_insert_with(|| (family, BTreeSet::new()));
+        needles_of(path, &mut entry.1);
+    }
+    let mut found = BTreeSet::new();
+    for (family, needles) in wanted.values() {
+        let mut args = vec!["grep", "-z", "-l", "-I", "-F", "--full-name"];
+        if side.commit.is_none() {
+            args.push("--untracked");
+        }
+        for needle in needles {
+            args.extend(["-e", needle.as_str()]);
+        }
+        if let Some((_, commit)) = side.commit {
+            args.push(commit);
+        }
+        args.push("--");
+        args.extend(pathspecs(*family));
+        let prefix = side.commit.map(|(_, commit)| format!("{commit}:"));
+        for path in git_paths(side.root, &args)? {
+            let path = match &prefix {
+                Some(prefix) => path.strip_prefix(prefix.as_str()).unwrap_or(&path),
+                None => &path,
+            };
+            found.insert(path.to_string());
+        }
+    }
+    Ok(found)
+}
+
+fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Vec<GoneImport>> {
+    // Prospective paths have no edit to compare.
+    if packet.analysis_mode == "prospective" {
+        return Ok(Vec::new());
+    }
+    let mut gone = taken_away(&packet.changes);
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let root = context.project_root.as_path();
+    let repo = crate::git::repo::open_repo(root).into_diagnostic()?;
+    let base = packet.change_basis.base_commit.as_deref();
+    let head = packet.change_basis.head_commit.as_deref();
+    let of_range = head.is_some() || matches!(packet.analysis_mode.as_str(), "base_ref" | "range");
+    // A range run without its base cannot tell what was there before.
+    if of_range && base.is_none() {
+        return Ok(Vec::new());
+    }
+    let commit = of_range.then(|| (&repo, head.unwrap_or("HEAD")));
+    let listed = match commit {
+        Some((_, commit)) => git_paths(
+            root,
+            &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
+        )?,
+        None => git_paths(
+            root,
+            &[
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ],
+        )?,
+    };
+    let files = listed
+        .into_iter()
+        .filter(|path| !path.split('/').any(|part| part == "node_modules"))
+        .filter(|path| commit.is_some() || root.join(path).is_file())
+        .collect();
+    let side = Side {
+        root,
+        commit,
+        files,
+    };
+
+    // A file that is still there is not gone, and one that never was there is
+    // not taken away.
+    gone.retain(|path| !side.exists(path) && read_blob_at(&repo, base, Path::new(path)).is_some());
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+    if gone.len() > MAX_GONE {
+        context.add_warning(format!(
+            "Imports of gone files: only {MAX_GONE} of {} gone files were looked for.",
+            gone.len()
+        ));
+        gone = gone.into_iter().take(MAX_GONE).collect();
+    }
+
+    // A file that Git ignores now is made by a build, so its importers are right.
+    let mut args = vec!["check-ignore", "-z", "--no-index", "--"];
+    args.extend(gone.iter().map(String::as_str));
+    for built in git_paths(root, &args)? {
+        gone.remove(&built);
+    }
+    if gone.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let changed: HashSet<String> = packet
+        .changes
+        .iter()
+        .flat_map(|change| std::iter::once(change.path.as_path()).chain(change.old_path.as_deref()))
+        .map(slashed)
+        .collect();
+    let mut importers: Vec<(bool, String)> = candidates(&side, &gone)?
+        .into_iter()
+        .filter(|path| side.files.contains(path))
+        .map(|path| (changed.contains(&path), path))
+        .collect();
+    if importers.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Files outside the change first.
+    importers.sort();
+    if importers.len() > MAX_CANDIDATES {
+        context.add_warning(format!(
+            "Imports of gone files: only {MAX_CANDIDATES} of {} files that may import one were read.",
+            importers.len()
+        ));
+        importers.truncate(MAX_CANDIDATES);
+    }
+
+    let check = Check::new(&side, &gone);
+    let mut found = BTreeMap::new();
+    let mut unread = 0;
+    for (in_change, importer) in &importers {
+        if context
+            .overall_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            context.add_warning(
+                "Imports of gone files: stopped at the time limit; not all files were read."
+                    .to_string(),
+            );
+            break;
+        }
+        let Some(text) = side.read(importer) else {
+            unread += 1;
+            continue;
+        };
+        for ImportSite { import, guarded } in import_sites(importer, &text) {
+            if let Some(written) = check.broken(importer, &import) {
+                // One certain place outweighs a guarded one.
+                found
+                    .entry((importer.clone(), written))
+                    .and_modify(|entry: &mut (bool, bool)| entry.0 &= guarded)
+                    .or_insert((guarded, *in_change));
+            }
+        }
+    }
+    if unread > 0 {
+        context.add_warning(format!(
+            "Imports of gone files: {unread} files were too large or not readable."
+        ));
+    }
+
+    let mut found: Vec<GoneImport> = found
+        .into_iter()
+        .map(|((importer, written), (optional, in_change))| GoneImport {
+            importer,
+            written,
+            optional,
+            in_change,
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        (a.optional, a.in_change, &a.importer, &a.written).cmp(&(
+            b.optional,
+            b.in_change,
+            &b.importer,
+            &b.written,
+        ))
+    });
+    Ok(found)
+}
+
+/// The imports of the side, read with the gone files and without them.
+struct Check<'a> {
+    side: &'a Side<'a>,
+    gone: HashSet<i64>,
+    gone_paths: &'a BTreeSet<String>,
+    ids: BTreeMap<String, i64>,
+    before: ImportIndex,
+    now: ImportIndex,
+}
+
+impl<'a> Check<'a> {
+    fn new(side: &'a Side<'a>, gone_paths: &'a BTreeSet<String>) -> Self {
+        let ids: BTreeMap<String, i64> = side
+            .files
+            .iter()
+            .chain(gone_paths)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .zip(1..)
+            .map(|(path, id)| (path.clone(), id))
+            .collect();
+        let read = |path: &str| side.read(path);
+        let before =
+            ImportIndex::with_manifests(ids.iter().map(|(path, id)| (*id, path.as_str())), read);
+        let now = ImportIndex::with_manifests(
+            ids.iter()
+                .filter(|(path, _)| side.files.contains(*path))
+                .map(|(path, id)| (*id, path.as_str())),
+            read,
+        );
+        let gone = gone_paths
+            .iter()
+            .filter_map(|path| ids.get(path).copied())
+            .collect();
+        Self {
+            side,
+            gone,
+            gone_paths,
+            ids,
+            before,
+            now,
+        }
+    }
+
+    /// How the import is written, when it led to a gone file and leads to no
+    /// file now.
+    fn broken(&self, importer: &str, import: &Import) -> Option<String> {
+        let id = *self.ids.get(importer)?;
+        match import {
+            Import::Script(module) => {
+                let first = *self.before.script_files(id, module).first()?;
+                (self.gone.contains(&first) && !self.script_leads_on(importer, module))
+                    .then(|| module.clone())
+            }
+            Import::Python(module) => self
+                .python_broken(importer, id, module)
+                .map(|_| module.clone()),
+            Import::PythonName { module, name } => {
+                let written = if module.ends_with('.') {
+                    format!("{module}{name}")
+                } else {
+                    format!("{module}.{name}")
+                };
+                let gone = self.python_broken(importer, id, &written)?;
+                (!self.package_gives(gone, name)).then_some(written)
+            }
+            Import::RustMod(name) => {
+                let files = self.before.module_files(id, name, false);
+                let led = !files.is_empty() && files.iter().all(|f| self.gone.contains(f));
+                let leads = self
+                    .before
+                    .module_paths(id, name, false)
+                    .iter()
+                    .any(|path| self.side.exists(path));
+                (led && !leads).then(|| format!("mod {name}"))
+            }
+            Import::RustPath { name, relative } => {
+                let folder = importer.rsplit_once('/').map_or("", |(folder, _)| folder);
+                let target = join_path(folder, relative)?;
+                (self.gone_paths.contains(&target) && !self.side.exists(&target))
+                    .then(|| format!("mod {name}"))
+            }
+        }
+    }
+
+    /// Whether any file of the side can answer to a relative script import.
+    fn script_leads_on(&self, importer: &str, module: &str) -> bool {
+        let paths = script_paths(importer, module);
+        if paths.iter().any(|path| self.side.exists(path)) {
+            return true;
+        }
+        let Some(base) = join_path(
+            importer.rsplit_once('/').map_or("", |(folder, _)| folder),
+            module,
+        ) else {
+            return true;
+        };
+        let stem = base
+            .rsplit_once('.')
+            .map_or(base.as_str(), |(stem, _)| stem);
+        // What TypeScript, Node and bundlers also take for the same words.
+        let mut others: Vec<String> = [
+            "d.ts",
+            "d.mts",
+            "d.cts",
+            "json",
+            "node",
+            "ios.js",
+            "ios.ts",
+            "ios.tsx",
+            "android.js",
+            "android.ts",
+            "android.tsx",
+            "native.js",
+            "native.ts",
+            "native.tsx",
+            "web.js",
+            "web.ts",
+            "web.tsx",
+        ]
+        .iter()
+        .map(|extension| format!("{base}.{extension}"))
+        .collect();
+        others.push(format!("{stem}.d.ts"));
+        others.push(join_below(&base, "index.d.ts"));
+        others.push(join_below(&base, "package.json"));
+        others.iter().any(|path| self.side.exists(path))
+    }
+
+    /// The gone file that `module` led to, when nothing answers to it now.
+    fn python_broken(&self, importer: &str, id: i64, module: &str) -> Option<&str> {
+        let relative = module.starts_with('.');
+        let first = if relative {
+            self.before.python_files(id, module).first().copied()
+        } else {
+            self.before.python_module(id, module)
+        }?;
+        if !self.gone.contains(&first) {
+            return None;
+        }
+        // Another file, also in another source folder.
+        if !self.now.python_files(id, module).is_empty()
+            || (!relative
+                && (self.now.python_module(id, module).is_some()
+                    || !self.now.python_roots(module).is_empty()))
+        {
+            return None;
+        }
+        if !relative && !module.contains('.') && self.python_dependency(module) {
+            return None;
+        }
+        for base in python_bases(importer, module) {
+            let compiled = [".py", ".pyi", ".pyx", ".so", ".pyd", ".pyc"]
+                .iter()
+                .any(|end| self.side.exists(&format!("{base}{end}")));
+            // A folder of modules imports as a package without `__init__.py`.
+            let below = format!("{base}/");
+            let folder = self
+                .side
+                .files
+                .range(below.clone()..)
+                .take_while(|path| path.starts_with(&below))
+                .any(|path| path.ends_with(".py"));
+            if compiled || folder || self.side.exists(&join_below(&base, "__init__.py")) {
+                return None;
+            }
+        }
+        self.ids
+            .iter()
+            .find(|(_, id)| **id == first)
+            .map(|(path, _)| path.as_str())
+    }
+
+    /// Whether a manifest names `module`: a package from outside can answer to
+    /// it now.
+    fn python_dependency(&self, module: &str) -> bool {
+        let names = |path: &&String| {
+            let file = path.rsplit('/').next().unwrap_or(path);
+            matches!(
+                file,
+                "pyproject.toml" | "setup.py" | "setup.cfg" | "Pipfile"
+            ) || (file.contains("requirements") && file.ends_with(".txt"))
+        };
+        self.side.files.iter().filter(names).any(|path| {
+            self.side.read(path).is_none_or(|text| {
+                text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+                    .any(|word| word.replace('-', "_").eq_ignore_ascii_case(module))
+            })
+        })
+    }
+
+    /// Whether the package of the gone module can give `name` by itself.
+    fn package_gives(&self, gone: &str, name: &str) -> bool {
+        let module = gone.strip_suffix("/__init__.py").unwrap_or(gone);
+        let package = module.rsplit_once('/').map_or("", |(folder, _)| folder);
+        ["__init__.py", "__init__.pyi"].iter().any(|file| {
+            let path = join_below(package, file);
+            self.side.exists(&path)
+                && self.side.read(&path).is_none_or(|text| {
+                    text.contains("import *")
+                        || text.contains("__getattr__")
+                        || text
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .any(|word| word == name)
+                })
+        })
+    }
+}
+
+fn join_below(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
+    }
+}

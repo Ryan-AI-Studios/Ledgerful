@@ -174,7 +174,7 @@ impl ImportIndex {
     }
 
     /// [`Self::new`] with a reader of files by their path in the repository.
-    fn with_manifests<'a>(
+    pub(crate) fn with_manifests<'a>(
         files: impl IntoIterator<Item = (i64, &'a str)>,
         read: impl Fn(&str) -> Option<String>,
     ) -> Self {
@@ -399,46 +399,10 @@ impl ImportIndex {
     /// The indexed files that a relative script import of `module` can mean. The
     /// first is the one meant when all of them exist.
     pub(crate) fn script_files(&self, file_id: i64, module: &str) -> Vec<i64> {
-        // A bare specifier is a package, or an alias of a `tsconfig`.
-        let relative =
-            matches!(module, "." | "..") || module.starts_with("./") || module.starts_with("../");
-        if !relative {
-            return Vec::new();
-        }
         let Some(caller) = self.paths.get(&file_id) else {
             return Vec::new();
         };
-        let Some(base) = join(parent(caller), module) else {
-            return Vec::new();
-        };
-        // TypeScript writes `x.ts` as `./x.js` and `x.mts` as `./x.mjs`.
-        let sources: &[&str] = match base.rsplit_once('.') {
-            Some((_, "js")) => &["ts", "tsx"],
-            Some((_, "jsx")) => &["tsx", "ts"],
-            Some((_, "mjs")) => &["mts"],
-            Some((_, "cjs")) => &["cts"],
-            _ => &[],
-        };
-        let stem = base.rsplit_once('.').map_or("", |(stem, _)| stem);
-        let mut paths: Vec<String> = sources
-            .iter()
-            .map(|extension| format!("{stem}.{extension}"))
-            .collect();
-        // It takes the source before the file built from it; Node reads what is
-        // written there.
-        let typescript = [".ts", ".tsx", ".mts", ".cts"]
-            .iter()
-            .any(|end| caller.ends_with(end));
-        let at = if typescript { paths.len() } else { 0 };
-        paths.insert(at, base.clone());
-        // `./x` is a file before it is a folder; `./` and `..` are folders.
-        if !matches!(module.rsplit('/').next(), Some("" | "." | "..")) {
-            paths.extend(SCRIPT_EXTENSIONS.map(|extension| format!("{base}.{extension}")));
-        }
-        paths.extend(
-            SCRIPT_EXTENSIONS.map(|extension| in_folder(&base, &["index.", extension].concat())),
-        );
-        paths
+        script_paths(caller, module)
             .iter()
             .filter_map(|path| self.ids.get(path).copied())
             .collect()
@@ -472,33 +436,15 @@ impl ImportIndex {
 
     /// The files of the Python module `module`, as written in `file_id`.
     pub(crate) fn python_files(&self, file_id: i64, module: &str) -> Vec<i64> {
-        let rest = module.trim_start_matches('.');
-        let dots = module.len() - rest.len();
-        let Some(folder) = self.paths.get(&file_id).map(|path| parent(path)) else {
+        let Some(caller) = self.paths.get(&file_id) else {
             return Vec::new();
         };
-        // A relative module counts from the folder of the file. An absolute one
-        // is looked for there and at the top of the repository.
-        let mut bases = Vec::new();
-        if dots == 0 {
-            bases.push(folder.to_string());
-            if !folder.is_empty() {
-                bases.push(String::new());
-            }
-        } else {
-            let Some(base) = join(folder, &"../".repeat(dots - 1)) else {
-                return Vec::new();
-            };
-            bases.push(base);
-        }
+        let package_itself = module.trim_start_matches('.').is_empty();
         let mut files = Vec::new();
-        for base in bases {
-            let Some(path) = join(&base, &rest.replace('.', "/")) else {
-                return Vec::new();
-            };
+        for path in python_bases(caller, module) {
             // Python takes the package over a module of the same name.
             let package = in_folder(&path, "__init__.py");
-            let paths = if rest.is_empty() || self.ids.contains_key(&package) {
+            let paths = if package_itself || self.ids.contains_key(&package) {
                 vec![package]
             } else {
                 vec![format!("{path}.py"), format!("{path}.pyi")]
@@ -508,12 +454,38 @@ impl ImportIndex {
         files
     }
 
+    /// The source folders that hold the absolute Python module `module` (0803).
+    /// A module of one name counts only in `src`, as it is often a package from
+    /// outside.
+    pub(crate) fn python_roots(&self, module: &str) -> BTreeSet<&str> {
+        let relative = module.replace('.', "/");
+        let is_package = |folder: &str| self.ids.contains_key(&in_folder(folder, "__init__.py"));
+        let mut roots = BTreeSet::new();
+        for id in self.python_modules.get(module).into_iter().flatten() {
+            let Some((stem, _)) = self.paths.get(id).and_then(|path| path.rsplit_once('.')) else {
+                continue;
+            };
+            let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
+            let Some(root) = stem
+                .strip_suffix(relative.as_str())
+                .and_then(|root| root.strip_suffix('/'))
+            else {
+                continue;
+            };
+            let source = root == "src" || root.ends_with("/src");
+            if !is_package(root) && (module.contains('.') || source) {
+                roots.insert(root);
+            }
+        }
+        roots
+    }
+
     /// The one file that the Python module `module`, as written in `file_id`,
     /// is (0803). An absolute module of the standard library is none. One that
     /// is neither beside a script nor at the top is taken from a source folder
     /// only when there is one such folder; a module of one name only from
     /// `src`, as it is often a package from outside.
-    pub(super) fn python_module(&self, file_id: i64, module: &str) -> Option<i64> {
+    pub(crate) fn python_module(&self, file_id: i64, module: &str) -> Option<i64> {
         if module.starts_with('.') {
             return self.python_files(file_id, module).first().copied();
         }
@@ -545,23 +517,7 @@ impl ImportIndex {
                 return None;
             }
         }
-        let mut roots = BTreeSet::new();
-        for id in self.python_modules.get(module).into_iter().flatten() {
-            let Some((stem, _)) = self.paths.get(id).and_then(|path| path.rsplit_once('.')) else {
-                continue;
-            };
-            let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
-            let Some(root) = stem
-                .strip_suffix(relative.as_str())
-                .and_then(|root| root.strip_suffix('/'))
-            else {
-                continue;
-            };
-            let source = root == "src" || root.ends_with("/src");
-            if !is_package(root) && (module.contains('.') || source) {
-                roots.insert(root);
-            }
-        }
+        let roots = self.python_roots(module);
         match roots.len() {
             1 => roots.first().and_then(|root| file_at(root)),
             _ => None,
@@ -648,7 +604,20 @@ impl ImportIndex {
 
     /// The files that `mod name;` in `file_id` can load. A file that `#[path]`
     /// loads looks beside itself, as a crate root and a `mod.rs` do.
-    pub(super) fn module_files(&self, file_id: i64, name: &str, loaded_by_path: bool) -> Vec<i64> {
+    pub(crate) fn module_files(&self, file_id: i64, name: &str, loaded_by_path: bool) -> Vec<i64> {
+        self.module_paths(file_id, name, loaded_by_path)
+            .iter()
+            .filter_map(|path| self.ids.get(path).copied())
+            .collect()
+    }
+
+    /// The paths that `mod name;` in `file_id` is looked for at.
+    pub(crate) fn module_paths(
+        &self,
+        file_id: i64,
+        name: &str,
+        loaded_by_path: bool,
+    ) -> Vec<String> {
         let Some(path) = self.paths.get(&file_id) else {
             return Vec::new();
         };
@@ -672,7 +641,6 @@ impl ImportIndex {
                     in_folder(folder, &format!("{name}/mod.rs")),
                 ]
             })
-            .filter_map(|path| self.ids.get(&path).copied())
             .collect()
     }
 
@@ -786,6 +754,71 @@ impl ImportIndex {
     }
 }
 
+/// The paths that a relative script import of `module` in `caller` is looked for
+/// at, the one meant first. None for a bare specifier: a package, or an alias of
+/// a `tsconfig`.
+pub(crate) fn script_paths(caller: &str, module: &str) -> Vec<String> {
+    let relative =
+        matches!(module, "." | "..") || module.starts_with("./") || module.starts_with("../");
+    if !relative {
+        return Vec::new();
+    }
+    let Some(base) = join(parent(caller), module) else {
+        return Vec::new();
+    };
+    // TypeScript writes `x.ts` as `./x.js` and `x.mts` as `./x.mjs`.
+    let sources: &[&str] = match base.rsplit_once('.') {
+        Some((_, "js")) => &["ts", "tsx"],
+        Some((_, "jsx")) => &["tsx", "ts"],
+        Some((_, "mjs")) => &["mts"],
+        Some((_, "cjs")) => &["cts"],
+        _ => &[],
+    };
+    let stem = base.rsplit_once('.').map_or("", |(stem, _)| stem);
+    let mut paths: Vec<String> = sources
+        .iter()
+        .map(|extension| format!("{stem}.{extension}"))
+        .collect();
+    // It takes the source before the file built from it; Node reads what is
+    // written there.
+    let typescript = [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|end| caller.ends_with(end));
+    let at = if typescript { paths.len() } else { 0 };
+    paths.insert(at, base.clone());
+    // `./x` is a file before it is a folder; `./` and `..` are folders.
+    if !matches!(module.rsplit('/').next(), Some("" | "." | "..")) {
+        paths.extend(SCRIPT_EXTENSIONS.map(|extension| format!("{base}.{extension}")));
+    }
+    paths.extend(
+        SCRIPT_EXTENSIONS.map(|extension| in_folder(&base, &["index.", extension].concat())),
+    );
+    paths
+}
+
+/// The paths without extension that the Python module `module` in `caller` can
+/// stand at. A relative module counts from the folder of the file. An absolute
+/// one is looked for there and at the top of the repository.
+pub(crate) fn python_bases(caller: &str, module: &str) -> Vec<String> {
+    let rest = module.trim_start_matches('.');
+    let dots = module.len() - rest.len();
+    let folder = parent(caller);
+    let mut bases = Vec::new();
+    if dots == 0 {
+        bases.push(folder.to_string());
+        if !folder.is_empty() {
+            bases.push(String::new());
+        }
+    } else {
+        let Some(base) = join(folder, &"../".repeat(dots - 1)) else {
+            return Vec::new();
+        };
+        bases.push(base);
+    }
+    let rest = rest.replace('.', "/");
+    bases.iter().filter_map(|base| join(base, &rest)).collect()
+}
+
 /// The folder of `path`; empty at the top of the repository.
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
@@ -800,7 +833,7 @@ fn in_folder(folder: &str, name: &str) -> String {
 }
 
 /// `relative` read from `folder`; `None` when it leaves the repository.
-fn join(folder: &str, relative: &str) -> Option<String> {
+pub(crate) fn join(folder: &str, relative: &str) -> Option<String> {
     let mut parts: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
     for part in relative.split(['/', '\\']) {
         match part {
