@@ -110,11 +110,11 @@ Understand the "blast radius" of any change before it is committed.
 A change is high only for a named cause:
 
 *   a protected path with a path weight of 0.75 or more;
-*   a function or method whose signature changed shape while code outside the change that is no test still uses it, or a public one that was removed while a function outside the change that is no test still calls it;
+*   a function or method whose signature changed shape while code outside the change that is no test still uses it, or one visible outside its file (`pub`, `pub(crate)`, exported) that was removed while a function outside the change that is no test still calls it;
 *   consumers of a changed contract in another service, or a critical observability signal;
 *   ten or more weighted production files together with a medium reason about code. Tests, docs and lock files do not count here.
 
-A removed type, data model or route is medium: the index does not hold who uses it. So is a removed function that other files use only outside their functions. A reason about the code, routes, data models or dependencies of a file with a path weight below 0.5, such as `.md`, is at most low. A file that could not be read makes the change at least medium. A missing call graph never reads as "no callers". `policy check` and `scan --pr-diff` have their own rules.
+A removed type, data model or route is medium: the index does not hold who uses it. So is a removed function that other files use only outside their functions. A reason about an edited symbol, signature, route, data model or dependency of a file with a path weight below 0.5, such as `.md`, is at most low. A file that could not be read makes the change at least medium. A missing call graph never reads as "no callers". `policy check` and `scan --pr-diff` have their own rules.
 
 The first line of `change-context` names the strongest reason and counts the others, for example `high: signature of parse_config changed, load_project still calls it (+12 more)`.
 
