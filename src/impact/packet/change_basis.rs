@@ -34,6 +34,9 @@ pub struct ChangeBasis {
     /// The imports that led to a file that the change takes away and lead to
     /// none now, the certain and the unchanged importers first (0820).
     pub gone_imports: Vec<GoneImport>,
+    /// The imports of a name that a changed file no longer offers, in the same
+    /// order (0821).
+    pub gone_names: Vec<GoneName>,
     /// The changed or removed functions whose callers were looked for, keyed by
     /// `BlastEdge::callee_id`.
     pub callees: BTreeMap<i64, Callee>,
@@ -45,6 +48,19 @@ pub struct ChangeBasis {
 pub struct GoneImport {
     pub importer: String,
     /// The import, such as `./a`, `.a` or `mod a`.
+    pub written: String,
+    /// The place may fail on purpose.
+    pub optional: bool,
+    /// The importer is part of the change.
+    pub in_change: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoneName {
+    pub importer: String,
+    /// The name that is taken, such as `LIMIT` or `default`.
+    pub name: String,
+    /// The module as written, such as `./a` or `.a`.
     pub written: String,
     /// The place may fail on purpose.
     pub optional: bool,

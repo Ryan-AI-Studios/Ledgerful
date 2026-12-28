@@ -1,14 +1,18 @@
-//! A file that imports a file that is gone is broken (0820).
+//! A file that imports a file that is gone is broken (0820), and so is one that
+//! imports a name that is gone (0821).
 
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, ReasonRole, RiskImpact, RiskLevel, RiskReason};
+use crate::impact::packet::{
+    GoneName, ImpactPacket, ReasonRole, RiskImpact, RiskLevel, RiskReason,
+};
 use crate::policy::rules::Rules;
 use miette::Result;
 
 const MAX_REASONS: usize = 5;
 /// The kind of the reasons, for the order of a report.
 pub(crate) const GONE_IMPORT_KIND: &str = "Imports a file that is gone";
+pub(crate) const GONE_NAME_KIND: &str = "Imports a name that is gone";
 
 pub struct GoneImportImpactProvider;
 
@@ -32,7 +36,7 @@ impl ImpactProvider for GoneImportImpactProvider {
             }
         };
         let total = of_all(found.len());
-        let reasons: Vec<RiskReason> = found
+        let mut reasons: Vec<RiskReason> = found
             .iter()
             .take(MAX_REASONS)
             .map(|gone| {
@@ -45,6 +49,24 @@ impl ImpactProvider for GoneImportImpactProvider {
                 .with_plain(format!("{importer} still imports {written}, which is gone"))
             })
             .collect();
+        let names = &packet.change_basis.gone_names;
+        let total = of_all(names.len());
+        reasons.extend(names.iter().take(MAX_REASONS).map(|gone| {
+            let GoneName {
+                importer,
+                name,
+                written,
+                ..
+            } = gone;
+            RiskReason::new(
+                level(gone.optional),
+                format!("{GONE_NAME_KIND}: {importer} imports {name} from {written}{total}"),
+            )
+            .with_role(ReasonRole::Code)
+            .with_plain(format!(
+                "{importer} still imports {name} from {written}, which no longer has it"
+            ))
+        }));
         Ok(RiskImpact { reasons })
     }
 }
@@ -83,6 +105,26 @@ mod tests {
         assert_eq!(
             texts[0],
             "Imports a file that is gone: b0.js imports ./a (one of 7)"
+        );
+        assert_eq!(impact.level(), Some(RiskLevel::High));
+    }
+
+    #[test]
+    fn a_name_that_is_gone_is_named() {
+        let mut packet = ImpactPacket::default();
+        packet.change_basis.gone_names = vec![GoneName {
+            importer: "b.js".to_string(),
+            name: "LIMIT".to_string(),
+            written: "./a".to_string(),
+            optional: false,
+            in_change: false,
+        }];
+        let impact = GoneImportImpactProvider
+            .analyze(&packet, &Rules::default(), &Config::default())
+            .expect("reasons");
+        assert_eq!(
+            impact.texts(),
+            ["Imports a name that is gone: b.js imports LIMIT from ./a"]
         );
         assert_eq!(impact.level(), Some(RiskLevel::High));
     }
