@@ -48,8 +48,9 @@ pub(super) struct Classes<'c> {
     written: HashSet<(&'c str, &'c str, bool)>,
     /// How many classes have each name.
     named: HashMap<&'c str, usize>,
-    /// The functions that a scope declares.
-    functions: HashSet<(usize, &'c str)>,
+    /// The names that a scope gives a function or what a module loads. None of
+    /// them is a class of the file; the resolver finds a loaded one.
+    others: HashSet<(usize, &'c str)>,
     /// Names that the file assigns to somewhere.
     assigned: HashSet<&'c str>,
 }
@@ -146,7 +147,7 @@ impl<'c> Classes<'c> {
                         "function_declaration" | "generator_function_declaration"
                     ) && let Some(name) = node.child_by_field_name("name")
                     {
-                        read.functions.insert((scope, text(name, content)));
+                        read.others.insert((scope, text(name, content)));
                     }
                     read.open(node.id(), &mut scope);
                     read.own_name(node, scope, content);
@@ -160,6 +161,22 @@ impl<'c> Classes<'c> {
                     read.own_name(node, scope, content);
                 }
                 "variable_declarator" => read.variable(node, scope, content),
+                kind @ ("catch_clause" | "for_in_statement") => {
+                    read.open(node.id(), &mut scope);
+                    // `for (x of ..)` without `const` or `let` declares nothing.
+                    let binding = match kind {
+                        "catch_clause" => node.child_by_field_name("parameter"),
+                        _ => node
+                            .child_by_field_name("kind")
+                            .and_then(|_| node.child_by_field_name("left")),
+                    };
+                    if let Some(binding) = binding {
+                        let mut names = Vec::new();
+                        pattern_names(binding, content, &mut names);
+                        let names = names.into_iter().map(|name| ((scope, name), None));
+                        read.declared.extend(names);
+                    }
+                }
                 "assignment_expression" | "augmented_assignment_expression" => {
                     if let Some(left) = node.child_by_field_name("left") {
                         let mut names = Vec::new();
@@ -223,14 +240,16 @@ impl<'c> Classes<'c> {
     /// module, which the resolver follows.
     fn variable(&mut self, declarator: Node, scope: usize, content: &'c str) {
         let value = declarator.child_by_field_name("value");
-        if value.and_then(|value| loaded(value, content)).is_some() {
-            return;
-        }
+        let loads = value.and_then(|value| loaded(value, content)).is_some();
         if let Some(name) = declarator.child_by_field_name("name") {
             let mut names = Vec::new();
             pattern_names(name, content, &mut names);
             for name in names {
-                self.declared.insert((scope, name), None);
+                if loads {
+                    self.others.insert((scope, name));
+                } else {
+                    self.declared.insert((scope, name), None);
+                }
             }
         }
     }
@@ -276,7 +295,8 @@ impl<'c> Classes<'c> {
             let name = text(name, content);
             let statics = has_child(member, &["static"]);
             match member.kind() {
-                "method_definition" if name == "constructor" => {
+                // Also `'constructor'() {}`.
+                "method_definition" if name.trim_matches(['"', '\'']) == "constructor" => {
                     class.constructor = true;
                     // `constructor(private save: F)` makes a field.
                     let Some(list) = member.child_by_field_name("parameters") else {
@@ -312,10 +332,13 @@ impl<'c> Classes<'c> {
         self.all.insert(node.id(), class);
     }
 
-    /// What `name` means as a class in `scope`: `None` when no scope of the file
-    /// declares it.
+    /// What `name` means as a class in `scope`: `None` when the file does not
+    /// declare it, or gives the name a function or a loaded module there.
     fn local(&self, mut scope: usize, name: &str) -> Option<Option<usize>> {
         loop {
+            if self.others.contains(&(scope, name)) {
+                return None;
+            }
             if let Some(&found) = self.declared.get(&(scope, name)) {
                 return Some(found);
             }
@@ -359,8 +382,8 @@ impl<'c> Classes<'c> {
             .find(|id| self.outer.contains_key(id))
             .unwrap_or(self.root);
         loop {
-            // A function of the name is what `new` calls.
-            if self.functions.contains(&(scope, name)) {
+            // A function or a loaded class of the name is what `new` calls.
+            if self.others.contains(&(scope, name)) {
                 return None;
             }
             if let Some(&found) = self.declared.get(&(scope, name)) {
@@ -713,7 +736,12 @@ mod tests {
              function g(A) { new A(); } \
              class H { make = function A() { return new A(); }; } \
              const I = class A { make() { return new A(); } }; \
-             class J { constructor() {} } [J] = f; new J();";
+             class J { constructor() {} } [J] = f; new J(); \
+             class K { constructor() {} } \
+             function l() { const K = require('./k'); class L extends K { constructor() { super(); } } } \
+             function m() { function K() {} class M extends K { constructor() { super(); } } } \
+             function n() { for (const K of f) { class N extends K { constructor() { super(); } } } } \
+             function o() { try {} catch (K) { class O extends K { constructor() { super(); } } } }";
         let found: Vec<String> = extract_calls(Path::new("a.ts"), content, &[])
             .unwrap()
             .into_iter()
@@ -727,6 +755,8 @@ mod tests {
                 "dynamic:super #initbase:D",
                 "new_expr:new A() #init:A.constructor",
                 "new_expr:new B() #init:A.constructor",
+                "dynamic:super #initbase:K",
+                "dynamic:super #initbase:K",
             ]
         );
     }

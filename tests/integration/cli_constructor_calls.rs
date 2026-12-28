@@ -38,7 +38,9 @@ const SCRIPTS: [(&str, &str); 8] = [
         "shade.js",
         "const Base = require('./lib/list');\n\
          function shaded() { const Base = require('./lib/other'); class In extends Base { constructor() { super(); } } }\n\
-         function only() { const Low = require('./lib/other'); class Sole extends Low { constructor() { super(); } } }\n",
+         function only() { const Low = require('./lib/other'); class Sole extends Low { constructor() { super(); } } }\n\
+         class Two { constructor() {} }\n\
+         function inside() { const Two = require('./lib/other'); class Part extends Two { constructor() { super(); } } }\n",
     ),
     ("barrel.js", "export { Kit as Box } from './lib/kit';\n"),
     (
@@ -77,7 +79,7 @@ const SCRIPTS: [(&str, &str); 8] = [
     ),
 ];
 
-const SCRIPT_LINKS: [&str; 12] = [
+const SCRIPT_LINKS: [&str; 13] = [
     "app.js:inner -> lib/list.js:List.constructor",
     "app.js:loaded -> lib/list.js:List.constructor",
     "app.js:main -> lib/kit.js:Main.constructor",
@@ -89,6 +91,7 @@ const SCRIPT_LINKS: [&str; 12] = [
     "own.js:Own.make -> own.js:Own.constructor",
     "own.js:loading -> own.js:load",
     "own.js:mid -> own.js:Own.constructor",
+    "shade.js:Part.constructor -> lib/other.js:Other.constructor",
     "shade.js:Sole.constructor -> lib/other.js:Other.constructor",
 ];
 
