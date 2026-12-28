@@ -29,7 +29,10 @@ const FILES: [(&str, &str); 8] = [
         "class List { static from() {} push() {} }\nmodule.exports = List;\n",
     ),
     // Another pair of the names of `Kit.build`: the import says which it is.
-    ("lib/other.js", "export class Kit { static build() {} }\n"),
+    (
+        "lib/other.js",
+        "export class Kit { static build() {} static get() {} }\n",
+    ),
     (
         "barrel.js",
         "export * from './lib/kit';\nexport { default as Main2 } from './lib/kit';\n",
@@ -53,7 +56,10 @@ const FILES: [(&str, &str); 8] = [
         "const List = require('./lib/list');\n\
          const { Kit } = require('./lib/other');\n\
          function whole() { List.from(); new List().push(1); }\n\
-         function part() { Kit.build(); }\n",
+         function part() { Kit.build(); }\n\
+         function inside() { const Li = require('./lib/list'); new Li().push(1); }\n\
+         function hidden(Kit) { Kit.get(); }\n\
+         function local() { class Bag { add() {} } new Bag().add(1); }\n",
     ),
     (
         "own.js",
@@ -69,7 +75,7 @@ const FILES: [(&str, &str); 8] = [
     ),
 ];
 
-const LINKS: [&str; 12] = [
+const LINKS: [&str; 14] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
@@ -77,6 +83,8 @@ const LINKS: [&str; 12] = [
     "app.js:renamed -> lib/kit.js:Kit.get:3",
     "app.js:unique -> lib/kit.js:Kit.spin:5",
     "app.js:whole -> lib/kit.js:Main.make:7",
+    "common.js:inside -> lib/list.js:List.push:1",
+    "common.js:local -> common.js:Bag.add:7",
     "common.js:part -> lib/other.js:Kit.build:1",
     "common.js:whole -> lib/list.js:List.from:1",
     "common.js:whole -> lib/list.js:List.push:1",
@@ -135,6 +143,9 @@ fn a_method_is_called_on_the_class_that_the_code_names__slow() {
     ledgerful(&root, &["init"]);
     ledgerful(&root, &["index", "--analyze-graph"]);
     assert_eq!(links(&root), LINKS);
+    // The marks of the resolver are not stored.
+    let marks = "SELECT evidence FROM structural_edges WHERE instr(evidence, ' #') > 0";
+    assert_eq!(rows(&root, marks), Vec::<String>::new());
 
     for (path, content) in FILES {
         write(path, &format!("{content}// edited\n"));
@@ -193,10 +204,13 @@ fn a_method_that_an_unknown_call_may_reach_is_not_unused__slow() {
     );
     write(
         "src/own.ts",
-        "class Own { used() {} get() {} never() {} }\n\
+        "class Own { used() {} get() {} find() {} add() {} never() {} }\n\
          function make() { return new Own(); }\n\
          function run() { const own = make(); own.used(); own.get(1); }\n\
-         run();\n",
+         run();\n\
+         const top = make();\n\
+         top.find();\n\
+         on('x', () => { top.add(); });\n",
     );
     git_add_and_commit(&root, "initial");
     ledgerful(&root, &["init"]);

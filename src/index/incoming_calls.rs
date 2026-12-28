@@ -44,7 +44,7 @@ fn itself_row(conn: &Connection, file_id: i64) -> Result<Option<String>> {
     .into_diagnostic()
 }
 
-/// `row` when the function of these names is the module by it. Then the link
+/// `row` when the function of these names is the module, or a method of it. Then the link
 /// goes with a change of the row: the module can be another function now.
 fn itself_of(
     row: &Option<String>,
@@ -55,7 +55,10 @@ fn itself_of(
     let line = row.as_deref()?;
     let mut parts = line.split('\t');
     let named = match (parts.next()?, parts.next()?) {
-        ("def", declared) => declared == qualified_name,
+        // Also a method of it (0818).
+        ("def" | "class", declared) => qualified_name
+            .strip_prefix(declared)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.')),
         // A function written there is the only one of a script with a `.` in its
         // qualified name; `one::help` is inside another.
         _ => {

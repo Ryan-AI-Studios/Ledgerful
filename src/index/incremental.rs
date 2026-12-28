@@ -3,7 +3,7 @@ use crate::config::model::Config;
 use crate::index::bindings::FileBinding;
 use crate::index::call_graph::{
     CallEdge, CallerIndex, CallerLookupRow, FileUseCollector, INSERT_FILE_USE, Receivers, Sight,
-    around_call, keeps_row, lookup_caller_id, needs_module, resolve_edge,
+    around_call, keeps_row, lookup_caller_id, needs_module, resolve_edge, stored_evidence,
 };
 use crate::index::derived_rows::{self, Built, FileRows};
 use crate::index::incoming_calls;
@@ -548,7 +548,7 @@ impl IncrementalSyncEngine {
                         call.call_kind.as_str(),
                         resolution_status,
                         call.confidence,
-                        call.evidence.clone(),
+                        stored_evidence(&call.evidence),
                     ],
                 )
                 .into_diagnostic()?;

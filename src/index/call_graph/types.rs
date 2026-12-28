@@ -76,6 +76,20 @@ pub(crate) fn constructed(evidence: &str) -> Option<&str> {
         .then_some(class)
 }
 
+/// The evidence as it is stored and shown, without a mark at its end that only
+/// the resolver reads.
+pub(crate) fn stored_evidence(evidence: &str) -> &str {
+    if constructed(evidence).is_some() {
+        return evidence
+            .rsplit_once(NEW_EVIDENCE)
+            .map_or(evidence, |(text, _)| text);
+    }
+    evidence
+        .strip_suffix(ITSELF_EVIDENCE)
+        .or_else(|| evidence.strip_suffix(OWN_EVIDENCE))
+        .unwrap_or(evidence)
+}
+
 /// Before the module in the evidence of `require('./a')(..)` (0814).
 pub(crate) const LOADED_CALL: &str = "call_expr:require:";
 

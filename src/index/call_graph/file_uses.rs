@@ -17,6 +17,7 @@ use std::path::Path;
 use super::builder::{CallerLookupRow, resolve_edge};
 use super::types::{
     CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, VALUE_EVIDENCE, constructed,
+    stored_evidence,
 };
 
 pub(crate) const INSERT_FILE_USE: &str = "INSERT OR IGNORE INTO file_uses \
@@ -93,7 +94,7 @@ impl<'c> FileUseCollector<'c> {
             callee_symbol_id,
             is_call: !call.evidence.starts_with(VALUE_EVIDENCE),
             line: line_of(self.content, call.at),
-            evidence: call.evidence.clone(),
+            evidence: stored_evidence(&call.evidence).to_string(),
         });
     }
 

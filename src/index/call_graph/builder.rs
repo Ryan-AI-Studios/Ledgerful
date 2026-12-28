@@ -32,7 +32,7 @@ use super::sight::Sight;
 use super::state;
 use super::types::{
     CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
-    ResolutionStatus, VALUE_EVIDENCE, constructed,
+    ResolutionStatus, VALUE_EVIDENCE, constructed, stored_evidence,
 };
 
 /// The columns of a `project_symbols` row that the edges of its file need.
@@ -208,7 +208,7 @@ impl CallContext {
                 call_kind: call_edge.call_kind.as_str().to_string(),
                 resolution_status: resolved.status.as_str().to_string(),
                 confidence,
-                evidence: call_edge.evidence.clone(),
+                evidence: stored_evidence(&call_edge.evidence).to_string(),
                 // Used for sorting/cap prioritization:
                 public_priority: caller_is_public || callee_is_public,
             });

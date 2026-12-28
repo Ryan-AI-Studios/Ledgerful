@@ -334,10 +334,14 @@ impl ResolveInput<'_> {
     }
 
     /// Whether the receiver of `Owner.name` is surely the owner of `c`: the call
-    /// is in its file, or an import of the calling file leads there.
+    /// is in its file, or an import of the calling file leads there. A parameter
+    /// or local variable `Owner` around the call is not the import.
     fn knows_owner(&self, c: &ResolveCandidate) -> bool {
         if c.file_id == self.caller_file_id {
             return true;
+        }
+        if self.reach.is_some_and(|reach| reach.receiver.is_empty()) {
+            return false;
         }
         let (Some(imports), Some((owner, _))) = (self.imports, c.qualified_name.split_once('.'))
         else {
