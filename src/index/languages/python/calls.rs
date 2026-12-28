@@ -495,10 +495,19 @@ fn constructed_mark(
     }
     // A function or an import of the name around the call is what it means.
     let mut child = call;
+    let mut in_function = false;
     for &node in above.iter().rev() {
+        // Only the code of a class body itself sees the names of the class.
+        if node.kind() == "class_definition"
+            && !in_function
+            && scopes.selves.holds(node.start_byte(), name)
+        {
+            return None;
+        }
         if matches!(node.kind(), "function_definition" | "lambda")
             && node.child_by_field_name("body") == Some(child)
         {
+            in_function = true;
             let scope = scopes.of(node, name);
             if scope.function || scope.imported {
                 return None;
@@ -1269,6 +1278,7 @@ class A:\n    def __init__(self):\n        pass\n\
 class B(A):\n    pass\n\
 class C(D):\n    def __init__(self):\n        super().__init__()\n\
 class E(A, D):\n    def __init__(self):\n        super().__init__()\n\
+class F:\n    A = make()\n    a = A()\n\
 def f():\n    A()\n    B()\n    D()\n\
 def g(A):\n    A()\n\
 def h():\n    def B():\n        pass\n    B()\n";

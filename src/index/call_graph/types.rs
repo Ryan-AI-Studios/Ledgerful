@@ -130,6 +130,10 @@ pub(crate) enum InitMark<'e> {
 
 /// The mark of [`INIT_EVIDENCE`] or [`INIT_BASE_EVIDENCE`].
 pub(crate) fn init_mark(evidence: &str) -> Option<InitMark<'_>> {
+    // `require('./x #init:A')` ends with a path.
+    if evidence.starts_with(LOADED_CALL) {
+        return None;
+    }
     let named = |text: &str| {
         !text.is_empty()
             && text
@@ -373,8 +377,13 @@ mod this_mark_tests {
         assert_eq!(this_mark(base), Some(ThisMark::Base("B")));
         assert_eq!(stored_evidence(base), "value:this.a");
         // A text of a call that only looks like a mark.
-        for plain in ["method_call:a(' #this:A.b')", "call_expr:a()"] {
+        for plain in [
+            "method_call:a(' #this:A.b')",
+            "call_expr:a()",
+            "call_expr:require:./x #init:A",
+        ] {
             assert_eq!(this_mark(plain), None, "{plain}");
+            assert_eq!(init_mark(plain), None, "{plain}");
             assert_eq!(stored_evidence(plain), plain);
         }
         for (marked, stored) in [

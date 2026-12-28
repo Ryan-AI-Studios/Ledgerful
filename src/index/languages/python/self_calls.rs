@@ -479,6 +479,13 @@ impl<'c> SelfClasses<'c> {
         }
     }
 
+    /// Whether the body of the class that starts at `start` binds `name`.
+    pub(super) fn holds(&self, start: usize, name: &str) -> bool {
+        self.classes.iter().any(|class| {
+            class.start == start && (class.values.contains(name) || class.functions.contains(name))
+        })
+    }
+
     pub(super) fn has_methods(&self) -> bool {
         !self.methods.is_empty()
     }

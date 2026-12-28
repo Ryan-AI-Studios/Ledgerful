@@ -501,7 +501,8 @@ A class of the calling file that has no constructor of its own uses the one of t
 it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
 classes, and of an imported base only its own constructor. An imported class without its own
 constructor is not linked. `super(..)` in a constructor of a script is a call of the
-constructor above. `super().__init__(..)` and `super(Kit, self).__init__(..)` of Python are
+constructor above. A base whose name is something else where the call stands than outside the
+functions gives no link. `super().__init__(..)` and `super(Kit, self).__init__(..)` of Python are
 too, when the class has one base beside `object`.
 
 Not linked:
