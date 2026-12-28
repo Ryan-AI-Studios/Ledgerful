@@ -412,7 +412,8 @@ read by its name alone, as before.
 
 `index` and `index --incremental` build the call graph anew, also when only the file of a base
 class changed. `watch` does not read the callers again: a method added to a base class is
-linked with the next `index`.
+linked with the next `index`, and so is a call when the file between, `export { Base } from
+'./base'`, gives out another class.
 
 `ledgerful index --incremental` reads the script files of an older index once more. Run
 `ledgerful index --analyze-graph` to rebuild the call graph.
@@ -797,6 +798,9 @@ function `Button` of a file that gives out `memo(Button)`.
 `<ns.Row />` goes where `ns.Row()` would through an import of `ns`: to the function `Row` of
 a module (`import * as ns`), or to the method `Row` of an imported class or function. A tag
 of a member of an imported plain object, `<Kit.Header />`, is not linked.
+
+`watch` does not read the importing files again. When a file gives out another function under
+the same name, their links follow with the next `index`.
 
 `index` and `index --incremental` build the call graph anew. `watch` does not read the
 callers again: when a file gives out another function under a name and keeps the old one,
