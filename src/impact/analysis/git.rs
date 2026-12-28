@@ -1,6 +1,7 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::packet::{ImpactPacket, ReasonRole, RiskImpact, RiskReason};
+use crate::impact::path_class::normalize_path;
 use crate::index::test_mapping::is_test_path;
 use crate::policy::protected_paths::ProtectedPathChecker;
 use crate::policy::rules::Rules;
@@ -35,13 +36,13 @@ impl ImpactProvider for GitImpactProvider {
 
         // 2. Volume-based risk
         let mut weighted_file_count = 0.0;
-        // Without tests, docs, generated and lock files (0819).
+        // Without tests, docs and lock files (0819).
         let mut production_file_count = 0.0;
         let mut production_files = 0usize;
         for change in &packet.changes {
             let weight = config.impact.get_path_weight(&change.path);
             weighted_file_count += weight;
-            let path = change.path.to_string_lossy();
+            let path = normalize_path(&change.path.to_string_lossy());
             if weight >= 0.5
                 && !is_test_path(&path)
                 && !is_lock_file(&path)

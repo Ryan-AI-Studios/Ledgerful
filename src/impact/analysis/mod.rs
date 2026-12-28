@@ -270,6 +270,28 @@ mod tests {
     }
 
     #[test]
+    fn lock_files_and_docs_are_no_code_of_a_large_change() {
+        for (name, expected) in [
+            ("a.rs", RiskLevel::High),
+            ("go.sum", RiskLevel::Medium),
+            ("a.md", RiskLevel::Medium),
+        ] {
+            // Enough of them, so that docs with their low weight reach the volume.
+            let mut packet = files("src", 0);
+            packet.changes = (0..120)
+                .map(|i| ChangedFile {
+                    path: PathBuf::from(format!("part{i}/{name}")),
+                    status: "Modified".to_string(),
+                    ..ChangedFile::default()
+                })
+                .collect();
+            packet.add_risk_reason(RiskReason::medium("edit").with_role(ReasonRole::Code));
+            analyze_risk(&mut packet, &Rules::default(), &Config::default()).expect("risk");
+            assert_eq!(packet.risk_level, expected, "{name}");
+        }
+    }
+
+    #[test]
     fn a_changed_signature_is_high_only_with_a_caller_that_was_left_alone() {
         for (caller_file, caller_is_test, expected) in [
             ("src/other.rs", false, RiskLevel::High),
@@ -299,12 +321,17 @@ mod tests {
                     caller_file_path: PathBuf::from(caller_file),
                     caller_is_test,
                 });
+            let mut cut = packet.clone();
             analyze_risk(&mut packet, &Rules::default(), &Config::default()).expect("risk");
             assert_eq!(
                 packet.risk_level, expected,
                 "{caller_file} {caller_is_test}: {:?}",
                 packet.risk_reasons
             );
+            // The list of calls was cut: nothing proves which function it means.
+            cut.blast_radius = Some(crate::impact::packet::BlastRadius::default());
+            analyze_risk(&mut cut, &Rules::default(), &Config::default()).expect("risk");
+            assert_eq!(cut.risk_level, RiskLevel::Medium, "{caller_file}");
         }
     }
 }

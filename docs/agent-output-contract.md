@@ -405,7 +405,7 @@ Interactive prune and human explain have no machine schema (explain types lack
 | `scan --json` with `--paths` | exit **1**; `--paths requires --impact` |
 | `scan --json` auto-implies `--impact` | **Not supported** — impact analysis is expensive; pass `--impact` explicitly |
 | `scan --mode docs` without `--impact` | exit **1**; `--mode requires --impact` (miette; reject **before** gitScan). Unknown `--mode fast` is clap-rejected |
-| `scan --impact --mode docs` | Docs presentation: human **Actionable (≤5)** first; JSON additive `actionableLead` (cap 5, sorted) + `glossary` for `no_source_seeds` / `mapped=0`. `temporalCouplings` is the path-mode file list. Omit-empty `temporalCouplingsAudit` is the honesty list. Omit-empty `discardedTreePaths` names directory partners that survived the change filter. Does **not** rewrite `latest-impact.json`. Auto-detects when **every** dirty/`--paths` entry is documentation-shaped (`.md`/`.txt`/`.rst`/`docs/**`/conductor process docs). Mixed `src`+docs does **not** auto-enter. `--include-governance` still restores pathMode=all **weights** for governance and changelog file pairs; directory partners stay off the default list. Docs mode is presentation. `--full` expands remaining couplings in human output |
+| `scan --impact --mode docs` | Docs presentation: human **Actionable (≤5)** first; JSON additive `actionableLead` (cap 5, sorted) + `glossary` for `no_source_seeds` / `mapped=0`. `temporalCouplings` is the path-mode file list. Omit-empty `temporalCouplingsAudit` is the honesty list. Omit-empty `discardedTreePaths` names directory partners that survived the change filter. Does **not** rewrite `latest-impact.json`. Auto-detects when **every** dirty/`--paths` entry is documentation-shaped (`.md`/`.txt`/`.rst`/`docs/**`/conductor process docs). Mixed `src`+docs does **not** auto-enter. `--include-governance` still restores the pathMode=all **risk reasons** for governance and changelog file pairs; directory partners stay off the default list. Docs mode is presentation. `--full` expands remaining couplings in human output |
 
 ### `scan --json` gitScan schema (0180)
 
@@ -2375,8 +2375,8 @@ dependencies with the previous version of the file.
 - A new manifest gives only `New package manifest: {path}`, a deleted one only
   `Package manifest deleted: {path}`. After 10 of these the rest is counted.
 - At most 10 dependency reasons are listed, normal ones kept first, and then
-  `.. and {n} more dependency changes`. The packet sorts `riskReasons`, so their
-  order there is alphabetical.
+  `.. and {n} more dependency changes`. The packet sorts `riskReasons`
+  strongest level first, and by text within a level.
 - **0819:** a normal or build dependency that is added, changed, removed or moved
   is medium, and low in a file with a path weight below 0.5. Development
   dependencies, settings and new or deleted manifests are low.
@@ -2475,8 +2475,9 @@ ledgerful scan --impact --json --paths src/foo.rs
   `pub(crate)` or the like reads
   `Internal API present (prospective): {path} ({n} internal symbol(s))`.
   Per-symbol 30×N does not apply.
-  HIGH still possible from protected path / centrality / volume /
-  temporal. `schemaVersion` unchanged.
+  These reasons are low (0819). HIGH is still possible, for example from a
+  protected path.
+  `schemaVersion` unchanged.
 
 ### Docs-mode impact lead — 0227
 
@@ -2495,7 +2496,7 @@ couplings / test-gap rows instead of crate co-change trivia:
 | `schemaVersion` | string **`"v1"`** (unchanged; not numeric 1) |
 | `actionableLead` | Additive array, cap 5, **sorted**. Omitted when empty (non-docs runs). Items: `kind` `coupling` \| `test_gap`; coupling rows have `fileA`/`fileB`/`score`; test-gap rows have `status` / `mappedCount` / `explain` |
 | `glossary` | Object with `no_source_seeds` and `mapped=0` explanations. Present in docs mode. Omitted otherwise |
-| `temporalCouplings` | Path-mode file list. `code` drops governance and changelog pairs; `all` restores those file pairs. Directory partners are never in this list. A side may be a rename `oldPath` and need not be the current worktree path. History spelling stays. Trivia is out of the lead only. **0780:** a pair has a direction. `score` is the share of the commits of `fileA` that also changed `fileB`, with recent commits counting more. A pair is listed only when the change touches `fileA` (by its path or rename `oldPath`). Before, a change of `fileB` alone was enough, although the percentage says nothing about it. The risk reason reads `High temporal coupling: {fileA} is usually changed together with {fileB} ({n}%)`. **0781:** there is no reason, and no weight in `riskLevel`, when the change touches `fileB` too. The pair stays in this list; when the list is cut at `coverage.max_coupling_pairs`, pairs whose `fileB` the change leaves out are kept first |
+| `temporalCouplings` | Path-mode file list. `code` drops governance and changelog pairs; `all` restores those file pairs. Directory partners are never in this list. A side may be a rename `oldPath` and need not be the current worktree path. History spelling stays. Trivia is out of the lead only. **0780:** a pair has a direction. `score` is the share of the commits of `fileA` that also changed `fileB`, with recent commits counting more. A pair is listed only when the change touches `fileA` (by its path or rename `oldPath`). Before, a change of `fileB` alone was enough, although the percentage says nothing about it. The risk reason reads `High temporal coupling: {fileA} is usually changed together with {fileB} ({n}%)`. **0781:** there is no reason when the change touches `fileB` too. The pair stays in this list; when the list is cut at `coverage.max_coupling_pairs`, pairs whose `fileB` the change leaves out are kept first |
 | `temporalCouplingsAudit` | Omit-empty honesty list: audit pairs whose `fileA` the change touches, as in `temporalCouplings` (leaves, governance, directory partners). Not truncated together with `discardedTreePaths` |
 | `discardedTreePaths` | Omit-empty sorted directory paths that appear on a change-filtered audit pair before the audit cap. A path can remain after its pair is cut |
 | `agentSummary` | **Not** on `ImpactPacket` — change-context only |

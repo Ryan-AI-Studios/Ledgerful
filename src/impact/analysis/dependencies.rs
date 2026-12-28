@@ -63,18 +63,15 @@ pub(crate) fn outside_user<'a>(
         if only_by_name(blast, coupling) {
             return false;
         }
-        let mut edges = blast
-            .edges
-            .iter()
-            .filter(|e| {
-                e.hop == 1
-                    && e.from_symbol == coupling.caller_symbol_name
-                    && e.to_symbol == coupling.callee_symbol_name
-                    && Path::new(&e.from_file) == coupling.caller_file_path
-            })
-            .peekable();
-        // A use outside any function has no edge.
-        edges.peek().is_none() || edges.any(|e| in_file(&e.to_file))
+        let mut edges = blast.edges.iter().filter(|e| {
+            e.hop == 1
+                && e.from_symbol == coupling.caller_symbol_name
+                && e.to_symbol == coupling.callee_symbol_name
+                && Path::new(&e.from_file) == coupling.caller_file_path
+        });
+        // A use outside any function has no edge. A call without one was cut
+        // from the list, so nothing proves which function it means.
+        coupling.is_file_use() || edges.any(|e| in_file(&e.to_file))
     })
 }
 
