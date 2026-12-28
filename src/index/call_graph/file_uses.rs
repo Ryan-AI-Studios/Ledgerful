@@ -127,8 +127,9 @@ impl<'c> FileUseCollector<'c> {
 /// that name in the project, and no method of a value that nothing tells.
 fn resolve_use(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let name = call.callee_name.as_str();
+    // A value, unless an import gives the local its function (0817).
     if call.call_kind == CallKind::Dynamic {
-        return unlinked_call(name);
+        return resolve_given(&input).unwrap_or_else(|| unlinked_call(name));
     }
     // A path, a tag or a name handed over: the rules of a function's calls.
     if name.contains('.')

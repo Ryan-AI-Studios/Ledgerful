@@ -12,7 +12,8 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 26] = [
+const FILES: [(&str, &str); 27] = [
+    ("lib/whole.js", "module.exports = function whole() {};\n"),
     ("lib/fn.js", "export default function load() {}\n"),
     ("lib/anon.js", "export default function () {}\n"),
     ("lib/arrow.js", "export default () => 1;\n"),
@@ -77,6 +78,10 @@ const FILES: [(&str, &str); 26] = [
          export function made() { new a(); }\n\
          export function inside() { const { go: i } = require('./lib/common'); i(); }\n\
          export function member() { const m = require('./lib/other').load; m(); }\n\
+         export function handedLocal(list) { const { go: j } = require('./lib/common'); return list.map(j); }\n\
+         export function taggedLocal() { const Row = require('./lib/row').Row; return <Row />; }\n\
+         export function wholeLocal() { const w = require('./lib/whole'); w(); }\n\
+         { const z = require('./lib/other').load; z(); }\n\
          export function tagged() { return <V />; }\n\
          export function dotted() { return <ns.Row />; }\n\
          export function valued(list) { return list.map(b); }\n\
@@ -97,7 +102,10 @@ const FILES: [(&str, &str); 26] = [
          export function both() { twice(); }\n\
          export function cycle() { spin(); }\n\
          export function packaged() { pkg(); }\n\
-         export function object() { return <Kit.Header />; }\n",
+         export function object() { return <Kit.Header />; }\n\
+         export function reassigned(list) { let q = require('./lib/other').load; q = null; q(); list.map(q); }\n\
+         export function sometimes(c) { let s; if (c) { s = require('./lib/other').load; } s(); }\n\
+         export function either(c) { const u = c ? require('./lib/other').load : null; u(); }\n",
     ),
     // A wrapped default stays linked by the name of its function.
     (
@@ -110,11 +118,12 @@ const FILES: [(&str, &str); 26] = [
     ),
 ];
 
-const LINKS: [&str; 18] = [
+const LINKS: [&str; 21] = [
     "app.jsx:anonymous -> lib/anon.js:lib.anon.default:1",
     "app.jsx:arrow -> lib/arrow.js:lib.arrow.default:1",
     "app.jsx:declared -> lib/named.js:f:1",
     "app.jsx:dotted -> lib/row.jsx:Row:1",
+    "app.jsx:handedLocal -> lib/common.js:load:1",
     "app.jsx:inside -> lib/common.js:load:1",
     "app.jsx:listed -> lib/as.js:g:1",
     "app.jsx:made -> lib/fn.js:load:1",
@@ -126,14 +135,17 @@ const LINKS: [&str; 18] = [
     "app.jsx:required -> lib/common.js:load:1",
     "app.jsx:starred -> lib/other.js:load:1",
     "app.jsx:tagged -> lib/view.jsx:View:1",
+    "app.jsx:taggedLocal -> lib/row.jsx:Row:1",
     "app.jsx:taken -> lib/other.js:load:1",
     "app.jsx:valued -> lib/anon.js:lib.anon.default:1",
+    "app.jsx:wholeLocal -> lib/whole.js:lib.whole.whole:1",
     "same.js:wrapper -> lib/wrapped.js:Button:1",
 ];
 
 /// The uses outside any function.
-const USES: [&str; 2] = [
+const USES: [&str; 3] = [
     "app.jsx -> lib/arrow.js:lib.arrow.default",
+    "app.jsx -> lib/other.js:load",
     "lib/wrapped.js -> lib/wrapped.js:Button",
 ];
 
@@ -200,6 +212,10 @@ fn an_imported_name_goes_to_what_the_other_file_gives_out__slow() {
     ledgerful(&root, &["index", "--analyze-graph"]);
     assert_eq!(links(&root), LINKS);
     assert_eq!(uses(&root), USES);
+    // A link of a local is stored as one of an import of the file.
+    let unlike = "SELECT evidence FROM structural_edges \
+         WHERE callee_symbol_id IS NOT NULL AND (call_kind = 'DYNAMIC' OR confidence <> 1.0)";
+    assert_eq!(rows(&root, unlike), Vec::<String>::new());
 
     for (path, content) in FILES {
         write(path, &format!("{content}// edited\n"));
@@ -240,5 +256,6 @@ fn an_imported_name_goes_to_what_the_other_file_gives_out__slow() {
             .unwrap();
         assert_eq!(links(&root), LINKS, "{paths:?}");
         assert_eq!(uses(&root), USES, "{paths:?}");
+        assert_eq!(rows(&root, unlike), Vec::<String>::new(), "{paths:?}");
     }
 }

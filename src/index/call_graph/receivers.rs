@@ -236,12 +236,12 @@ impl<'c> Receivers<'c> {
     }
 
     /// What imports give the plain name that `call` of a script calls or hands
-    /// over, where it stands (0817).
+    /// over, where it stands (0817). Also that of a local, whose call is
+    /// `DYNAMIC`: what gives it can be the import of a function.
     pub(crate) fn of_plain(&self, call: &CallEdge) -> Vec<ModuleRef> {
         let evidence = call.evidence.as_str();
         let plain = [VALUE_EVIDENCE, "call_expr:", "new_expr:", "jsx:"];
-        if call.call_kind == CallKind::Dynamic
-            || call.callee_name.contains('.')
+        if call.callee_name.contains('.')
             || !plain.iter().any(|start| evidence.starts_with(start))
             || evidence.starts_with(LOADED_CALL)
             || evidence.ends_with(ITSELF_EVIDENCE)
@@ -256,10 +256,17 @@ impl<'c> Receivers<'c> {
         let Some(at) = call.at else {
             return Vec::new();
         };
-        self.read
+        let mut found = self
+            .read
             .get_or_init(|| read(self.path, self.content))
             .as_ref()
-            .map_or_else(Vec::new, |scopes| scopes.find(&call.callee_name, at))
+            .map_or_else(Vec::new, |scopes| scopes.find(&call.callee_name, at));
+        // A module as a whole is followed here for a local only: an import of
+        // the file has its own rules (0814).
+        if call.call_kind != CallKind::Dynamic && found.iter().any(|of| of.member.is_none()) {
+            found.clear();
+        }
+        found
     }
 }
 
@@ -1312,6 +1319,39 @@ mod tests {
             let hidden = scopes.hidden("Kit", at);
             assert_eq!(hidden.import, import, "import: {content}");
             assert_eq!(hidden.class, class_of_file, "class: {content}");
+        }
+    }
+
+    #[test]
+    fn a_local_is_given_only_what_every_binding_of_it_imports() {
+        for (content, expected) in [
+            (
+                "function f() { const { a: i } = require('./m'); @i(); }",
+                &["./m:a"][..],
+            ),
+            (
+                "function f() { const i = require('./m').a; @i(); }",
+                &["./m:a"],
+            ),
+            ("function f() { const i = require('./m'); @i(); }", &["./m"]),
+            (
+                "function f() { let i = require('./m').a; i = null; @i(); }",
+                &[],
+            ),
+            (
+                "function f(c) { let i; if (c) { i = require('./m').a; } @i(); }",
+                &[],
+            ),
+            (
+                "function f(c) { const i = c ? require('./m').a : null; @i(); }",
+                &[],
+            ),
+            (
+                "function f(i) { const { i: j } = require('./m'); @i(); }",
+                &[],
+            ),
+        ] {
+            assert_eq!(module_at("a.js", content, "i"), expected, "{content}");
         }
     }
 

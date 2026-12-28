@@ -200,7 +200,8 @@ impl CallContext {
                 .and_then(|cid| self.symbol_id_to_public.get(&cid).copied())
                 .unwrap_or(false);
 
-            let confidence = call_edge.call_kind.default_confidence();
+            let kind = call_edge.row_kind(resolved.callee_symbol_id.is_some());
+            let confidence = kind.default_confidence();
 
             file_edges.push(EdgeRow {
                 caller_symbol_id,
@@ -208,7 +209,7 @@ impl CallContext {
                 callee_symbol_id: resolved.callee_symbol_id,
                 callee_file_id: resolved.callee_file_id,
                 unresolved_callee: resolved.unresolved_callee,
-                call_kind: call_edge.call_kind.as_str().to_string(),
+                call_kind: kind.as_str().to_string(),
                 resolution_status: resolved.status.as_str().to_string(),
                 confidence,
                 evidence: stored_evidence(&call_edge.evidence).to_string(),

@@ -6,7 +6,7 @@
 //! sure target is an answer. In doubt there is none and the call is resolved as
 //! any other.
 
-use super::imports::{Imports, functions};
+use super::imports::{Imports, function_of_module, functions};
 use super::{
     Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
 };
@@ -335,8 +335,8 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
 
 /// The target of a plain name of a script that an import gives (0817): the
 /// function that the other file gives out under the imported name, whatever the
-/// name is here. `None` unless that is one sure function, and for `default` of a
-/// file that is one function or class, which other rules know (0814).
+/// name is here; the module itself, or `default` of a file that is one function,
+/// is that function (0814). `None` unless that is one sure function.
 pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
     let given = input.reach?.given;
     if given.is_empty() {
@@ -351,15 +351,17 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
     };
     let mut answer = Answer::Nothing;
     for of in given {
-        let member = of.member.as_deref()?;
         let file = imports
             .index
             .only_script_file(input.caller_file_id, &of.module)?;
-        if member == "default" && search.row(file, GIVEN_ITSELF).is_some() {
-            return None;
-        }
-        search.asked.clear();
-        answer = answer.and(search.name(file, member, 0));
+        let next = match of.member.as_deref() {
+            Some(member) if member != "default" || search.row(file, GIVEN_ITSELF).is_none() => {
+                search.asked.clear();
+                search.name(file, member, 0)
+            }
+            _ => Answer::One(function_of_module(input, file)?),
+        };
+        answer = answer.and(next);
     }
     match answer {
         Answer::One(target) => Some(resolved(target)),

@@ -1441,7 +1441,10 @@ fn only(found: Vec<&ResolveCandidate>) -> Option<&ResolveCandidate> {
 
 /// The function that the file `file_id` gives out as itself, by its row
 /// [`GIVEN_ITSELF`].
-fn function_of_module<'a>(input: &ResolveInput<'a>, file_id: i64) -> Option<&'a ResolveCandidate> {
+pub(super) fn function_of_module<'a>(
+    input: &ResolveInput<'a>,
+    file_id: i64,
+) -> Option<&'a ResolveCandidate> {
     let row = input.imports?.bindings.get(&file_id)?.get(GIVEN_ITSELF)?;
     let in_file = |name: &str| {
         let mut found = functions(input, name);

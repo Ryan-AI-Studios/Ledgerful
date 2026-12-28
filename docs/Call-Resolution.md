@@ -442,7 +442,8 @@ gives no link this way, while an alias such as `@/lib/load` means the file. Ther
 either when `module.exports` can be something else in a branch.
 `const { x } = require(..)` never means the module, and `x.name()`, also `x.default()`,
 keeps the rules of [A call through a module](#a-call-through-a-module-0803). A `require` inside a function is
-a local value there and is not followed, as before.
+a local value there, followed as under
+[An import under another name](#an-import-under-another-name-0817).
 
 `watch` does not read the callers again. When a file is another function now, the links
 that went to the old one are dropped and come back with the next `index`.
@@ -595,7 +596,9 @@ In scripts also (0788):
 **A value of the name (rule 1).** When the name of a plain Rust, TypeScript or
 Python call is a parameter or a local variable there, the call goes to that
 value. The row is stored as `DYNAMIC` and `UNRESOLVED` and is never linked,
-also without an import; `dead-code` still counts the name as a possible use.
+also without an import; `dead-code` still counts the name as a possible use. The one
+exception is a script local that a `require` gives, see
+[An import under another name](#an-import-under-another-name-0817).
 Rust: a parameter of the function or of a closure around the call, or a `let`,
 `if let`, `while let`, `match` or `for` pattern in scope; a nested `fn` sees
 none of its outer function's. TypeScript: a parameter, or a `const`, `let` or
@@ -754,6 +757,14 @@ out as `default`. This holds for a call, `new run()`, a tag `<Run />` and a hand
 - `import { load as run } from ..`, also without `as`;
 - `const { load: run } = require(..)`, also without the new name, and
   `const run = require(..).load`, inside a function too.
+
+A `require` or `await import(..)` inside a function or a block gives a local, and a call of a local is otherwise
+[never linked](#a-plain-call-and-its-import-0760). It is linked when every binding of the
+name there takes it from a `require` and the file assigns to the name nowhere. The row is
+then stored as that of an import of the file, not as `DYNAMIC`. This also holds for
+`const run = require(..)` of a module that is
+[one function](#a-module-that-is-one-function-0814). Not linked: a `let` that is assigned
+later, and `const run = x ? require(..).load : null`.
 
 The function is found by what the other file writes, as for
 [a call through a module](#a-call-through-a-module-0803):
