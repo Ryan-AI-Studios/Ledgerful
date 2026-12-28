@@ -203,8 +203,12 @@ fn rust_module(name: &str, attributes: &[&str]) -> Option<Import> {
     let mut import = Import::RustMod(name.to_string());
     for attribute in attributes {
         let bare = without_spaces(attribute);
-        if let Some(value) = bare.strip_prefix("#[path=") {
-            let relative = value.strip_prefix('"')?.strip_suffix("\"]")?;
+        if bare.starts_with("#[path=") {
+            // As written: a path can hold spaces.
+            let (_, value) = attribute.split_once('=')?;
+            let value = value.trim_end().strip_suffix(']')?.trim();
+            let value = value.strip_prefix('r').unwrap_or(value);
+            let relative = value.strip_prefix('"')?.strip_suffix('"')?;
             import = Import::RustPath {
                 name: name.to_string(),
                 relative: relative.to_string(),
@@ -262,7 +266,7 @@ mod tests {
     #[test]
     fn rust_modules_of_the_file_itself() {
         let text = "mod a;\n#[path = \"other.rs\"]\nmod b;\nmod c { mod d; }\n\
-            #[cfg_attr(unix, path = \"u.rs\")]\nmod e;\n";
+            #[cfg_attr(unix, path = \"u.rs\")]\nmod e;\n#[path = r\"my dir/f.rs\"]\nmod f;\n";
         let found: Vec<Import> = import_sites("src/lib.rs", text)
             .into_iter()
             .map(|site| site.import)
@@ -274,6 +278,10 @@ mod tests {
                 Import::RustPath {
                     name: "b".into(),
                     relative: "other.rs".into()
+                },
+                Import::RustPath {
+                    name: "f".into(),
+                    relative: "my dir/f.rs".into()
                 },
             ]
         );

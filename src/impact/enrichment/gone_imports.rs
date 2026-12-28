@@ -517,6 +517,13 @@ impl<'a> Check<'a> {
         if !relative && !module.contains('.') && self.python_dependency(module) {
             return None;
         }
+        let gone_path = self
+            .ids
+            .iter()
+            .find(|(_, id)| **id == first)
+            .map(|(path, _)| path.as_str())?;
+        // The folder of a package is one without `__init__.py` too.
+        let was_package = gone_path.ends_with("/__init__.py");
         for base in python_bases(importer, module) {
             let compiled = [".py", ".pyi", ".pyx", ".so", ".pyd", ".pyc"]
                 .iter()
@@ -528,15 +535,12 @@ impl<'a> Check<'a> {
                 .files
                 .range(below.clone()..)
                 .take_while(|path| path.starts_with(&below))
-                .any(|path| path.ends_with(".py"));
+                .any(|path| path.ends_with(".py") || was_package);
             if compiled || folder || self.side.exists(&join_below(&base, "__init__.py")) {
                 return None;
             }
         }
-        self.ids
-            .iter()
-            .find(|(_, id)| **id == first)
-            .map(|(path, _)| path.as_str())
+        Some(gone_path)
     }
 
     /// Whether a manifest names `module`: a package from outside can answer to
@@ -559,6 +563,7 @@ impl<'a> Check<'a> {
 
     /// Whether the package of the gone module can give `name` by itself.
     fn package_gives(&self, gone: &str, name: &str) -> bool {
+        // `pkg` of `pkg/a.py` and of `pkg/a/__init__.py`.
         let module = gone.strip_suffix("/__init__.py").unwrap_or(gone);
         let package = module.rsplit_once('/').map_or("", |(folder, _)| folder);
         ["__init__.py", "__init__.pyi"].iter().any(|file| {

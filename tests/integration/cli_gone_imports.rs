@@ -245,6 +245,26 @@ fn an_import_that_still_leads_somewhere_says_nothing__slow() {
             expected: &[],
         },
         Case {
+            name: "the package has the name itself",
+            base: &[
+                ("pkg/__init__.py", "a = 1\n"),
+                ("pkg/a.py", PY_A),
+                ("b.py", "from pkg import a\n"),
+            ],
+            edits: &[("pkg/a.py", None)],
+            expected: &[],
+        },
+        Case {
+            name: "a folder imports without its __init__",
+            base: &[
+                ("data/__init__.py", ""),
+                ("data/py.typed", "x\n"),
+                ("b.py", "import data\n"),
+            ],
+            edits: &[("data/__init__.py", None)],
+            expected: &[],
+        },
+        Case {
             name: "standard library",
             base: &[
                 ("pkg/__init__.py", ""),
