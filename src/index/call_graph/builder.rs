@@ -486,7 +486,7 @@ pub(crate) fn around_call<'w>(
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let constructor = || resolve_constructor(&input, &call.evidence);
     if init_mark(&call.evidence).is_some()
-        && (call.callee_name == "super" || call.evidence.starts_with("method_call:super("))
+        && (call.callee_name == "super" || call.evidence.starts_with("method_call:"))
     {
         return constructor().unwrap_or_else(|| unlinked_call(&call.callee_name));
     }

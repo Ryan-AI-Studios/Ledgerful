@@ -272,7 +272,7 @@ impl<'c> Receivers<'c> {
             return nothing;
         };
         match mark {
-            Some(InitMark::Base(base)) => (scopes.find_top(base), false),
+            Some(InitMark::Base(base)) => (scopes.find_base(base, at), false),
             Some(InitMark::Own(_)) => {
                 let shadowed =
                     evidence.starts_with("new_expr:") && scopes.hidden(&call.callee_name, at).class;
@@ -321,6 +321,18 @@ impl<'c> Receivers<'c> {
 }
 
 impl Scopes<'_> {
+    /// The modules that the base class `name` is for a construction at `at`. The
+    /// class can stand elsewhere than the call: when the name is something else
+    /// here than outside the functions, nothing is sure.
+    fn find_base(&self, name: &str, at: usize) -> Vec<ModuleRef> {
+        let here = self.find(name, at);
+        let outside = self.find_top(name);
+        if outside.is_empty() || here == outside {
+            return here;
+        }
+        Vec::new()
+    }
+
     /// The modules that the name is outside any function and class.
     fn find_top(&self, name: &str) -> Vec<ModuleRef> {
         if !self.python && self.reassigned.contains(name) {

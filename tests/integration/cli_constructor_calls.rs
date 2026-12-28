@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::{TempDir, tempdir};
 
-const SCRIPTS: [(&str, &str); 6] = [
+const SCRIPTS: [(&str, &str); 8] = [
     (
         "lib/kit.js",
         "export class Kit { constructor(a) {} }\n\
@@ -28,6 +28,17 @@ const SCRIPTS: [(&str, &str); 6] = [
         "import { Kit } from './kit';\n\
          export class Sub extends Kit {}\n\
          export class Over extends Kit { constructor() { super(1); } }\n",
+    ),
+    (
+        "lib/other.js",
+        "class Other { constructor() {} }\nmodule.exports = Other;\n",
+    ),
+    // A base class that is something else where the class stands.
+    (
+        "shade.js",
+        "const Base = require('./lib/list');\n\
+         function shaded() { const Base = require('./lib/other'); class In extends Base {} new In(); }\n\
+         function only() { const Low = require('./lib/other'); class Sole extends Low {} new Sole(); }\n",
     ),
     ("barrel.js", "export { Kit as Box } from './lib/kit';\n"),
     (
@@ -66,7 +77,7 @@ const SCRIPTS: [(&str, &str); 6] = [
     ),
 ];
 
-const SCRIPT_LINKS: [&str; 11] = [
+const SCRIPT_LINKS: [&str; 12] = [
     "app.js:inner -> lib/list.js:List.constructor",
     "app.js:loaded -> lib/list.js:List.constructor",
     "app.js:main -> lib/kit.js:Main.constructor",
@@ -78,6 +89,7 @@ const SCRIPT_LINKS: [&str; 11] = [
     "own.js:Own.make -> own.js:Own.constructor",
     "own.js:loading -> own.js:load",
     "own.js:mid -> own.js:Own.constructor",
+    "shade.js:only -> lib/other.js:Other.constructor",
 ];
 
 const PYTHON: [(&str, &str); 3] = [
@@ -279,6 +291,11 @@ fn a_constructor_comes_and_goes_with_an_incremental_index__slow() {
 
     ledgerful(&root, &["index", "--incremental"]);
     assert_eq!(links(&root), Vec::<String>::new());
+
+    // A constructor that `watch` has read is linked with the next `index`.
+    change(with);
+    ledgerful(&root, &["index", "--incremental"]);
+    assert_eq!(links(&root), linked);
 }
 
 /// What `change-context` says of the risk after `from` became `to` in `path`.

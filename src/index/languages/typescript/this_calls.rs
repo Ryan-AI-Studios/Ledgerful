@@ -149,17 +149,22 @@ impl<'c> Classes<'c> {
                         read.functions.insert((scope, text(name, content)));
                     }
                     read.open(node.id(), &mut scope);
+                    read.own_name(node, scope, content);
                     read.parameters(node, scope, content);
                 }
                 "class_declaration" | "abstract_class_declaration" => {
                     read.class(node, scope, content);
                 }
+                "class" => {
+                    read.open(node.id(), &mut scope);
+                    read.own_name(node, scope, content);
+                }
                 "variable_declarator" => read.variable(node, scope, content),
                 "assignment_expression" | "augmented_assignment_expression" => {
-                    if let Some(left) = node.child_by_field_name("left")
-                        && left.kind() == "identifier"
-                    {
-                        read.assigned.insert(text(left, content));
+                    if let Some(left) = node.child_by_field_name("left") {
+                        let mut names = Vec::new();
+                        pattern_names(left, content, &mut names);
+                        read.assigned.extend(names);
                     }
                 }
                 _ => {}
@@ -199,6 +204,18 @@ impl<'c> Classes<'c> {
         }
         for name in names {
             self.declared.insert((scope, name), None);
+        }
+    }
+
+    /// The own name of a function or class expression, which only its inside
+    /// sees, is none of the classes that the file declares.
+    fn own_name(&mut self, node: Node, scope: usize, content: &'c str) {
+        if matches!(
+            node.kind(),
+            "function_expression" | "generator_function" | "class"
+        ) && let Some(name) = node.child_by_field_name("name")
+        {
+            self.declared.insert((scope, text(name, content)), None);
         }
     }
 
@@ -693,7 +710,10 @@ mod tests {
              class C extends A { constructor() { super(); } } \
              import D from './d'; class E extends D { constructor() { super(); } } \
              class F {} function f() { new A(); new B(); new F(); new G(); } \
-             function g(A) { new A(); }";
+             function g(A) { new A(); } \
+             class H { make = function A() { return new A(); }; } \
+             const I = class A { make() { return new A(); } }; \
+             class J { constructor() {} } [J] = f; new J();";
         let found: Vec<String> = extract_calls(Path::new("a.ts"), content, &[])
             .unwrap()
             .into_iter()
