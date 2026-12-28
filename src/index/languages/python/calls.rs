@@ -627,7 +627,7 @@ fn class_of_object(
         match node.kind() {
             "function_definition" if body => {
                 let scope = scopes.of(node, name);
-                if scope.value || scope.function || scope.imported {
+                if scope.value || scope.function || scope.imported || scope.global {
                     return None;
                 }
                 if let Some(method) = scopes.selves.method(node.id()) {
@@ -637,7 +637,12 @@ fn class_of_object(
                     return None;
                 }
             }
-            "lambda" if body && scopes.of(node, name).parameter => return None,
+            "lambda" if body => {
+                let scope = scopes.of(node, name);
+                if scope.parameter || scope.value {
+                    return None;
+                }
+            }
             "list_comprehension"
             | "set_comprehension"
             | "dictionary_comprehension"
@@ -1266,19 +1271,23 @@ class A:\n    def __init__(self):\n        pass\n\
 class B(A):\n    pass\n\
 class C(D):\n    def __init__(self):\n        super().__init__()\n\
 class E(A, D):\n    def __init__(self):\n        super().__init__()\n\
-def f():\n    A()\n    B()\n    D()\n";
+class F(A[int]):\n    pass\n\
+def f():\n    A()\n    B()\n    D()\n    F()\n";
         let found: Vec<String> = extract_calls(Path::new("a.py"), content, &[])
             .unwrap()
             .into_iter()
-            .filter(|e| e.evidence.contains(" #init"))
+            .filter(|e| e.evidence.contains(" #"))
             .map(|e| e.evidence)
             .collect();
         assert_eq!(
             found,
             [
                 "method_call:super().__init__() #initbase:D",
+                // Of several bases the first, as for every method (0823).
+                "method_call:super().__init__() #this:A.__init__",
                 "call_expr:A() #init:A.__init__",
                 "call_expr:B() #init:A.__init__",
+                "call_expr:F() #init:A.__init__",
             ]
         );
     }

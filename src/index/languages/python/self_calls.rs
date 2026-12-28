@@ -500,13 +500,14 @@ impl<'c> SelfClasses<'c> {
         let line = self.lines.get(start)?;
         // `self.__name` is changed to hold the class name, so no other class has it.
         let private = name.starts_with("__") && !name.ends_with("__");
-        let held = |step: &Step<'c>| {
-            let Step::File(index) = *step else {
-                return false;
-            };
-            let class = &self.classes[index];
-            (!above && class.attributes.contains(name))
-                || self.patched.contains(&(class.name, name))
+        let held = |step: &Step<'c>| match *step {
+            Step::File(index) => {
+                let class = &self.classes[index];
+                (!above && class.attributes.contains(name))
+                    || self.patched.contains(&(class.name, name))
+            }
+            Step::Imported(base) => self.patched.contains(&(base, name)),
+            Step::Unknown => false,
         };
         if (!above && line.closed) || line.steps.iter().any(held) {
             return None;
@@ -631,6 +632,8 @@ mod tests {
             " def f(self):\n  for self in y: self.x()\n",
             " def f(self):\n  def g(self): self.x()\n",
             " def f(self):\n  return lambda self: self.x()\n",
+            " def f(self):\n  return lambda: (self := y) and self.x()\n",
+            " def f(self):\n  def g():\n   global self\n   self.x()\n",
             " def f(self):\n  return [self.x() for self in y]\n",
             " def f(self):\n  class B:\n   self.x()\n",
             " def f(self):\n  class B:\n   def g(me): self.x()\n",
@@ -783,6 +786,7 @@ mod tests {
         for (content, expected) in [
             (format!("{base}{kit}"), &["this:B.x"][..]),
             (format!("from m import B\n{kit}"), &["super:B"]),
+            (format!("from m import B\nB.x = 1\n{kit}"), &[]),
             (format!("{base}def g(B): pass\n{kit}"), &[]),
             (format!("{base}def g():\n from m import B\n{kit}"), &[]),
             (format!("from m import B\ndef g(B): pass\n{kit}"), &[]),
@@ -876,6 +880,6 @@ mod tests {
         for _ in 0..10_000 {
             content.push_str("  self.x()\n");
         }
-        assert_eq!(marks(&content).len(), 10_000);
+        assert_eq!(marks(&content), vec!["this:A.x"; 10_000]);
     }
 }

@@ -430,7 +430,8 @@ default value, a decorator or a class body is not.
 `super().name(..)` starts above the class. Without arguments it has to stand in the method
 itself. `super(Kit, self).name(..)` of the class around the code can also stand in a function
 inside the method. `super().__init__(..)` follows the rules of
-[constructors](#constructors-0822). A call on `super()` is never linked by its name alone, so
+[constructors](#constructors-0822) first, and where they name no class those of this section:
+of several bases the first, and also a base of the file with a decorator. A call on `super()` is never linked by its name alone, so
 it no longer goes to the method that makes it.
 
 A method that is read and not called, inside a method, is a
@@ -482,7 +483,8 @@ Not linked:
 - a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
   `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
   test class therefore has no target;
-- `super(Other, self)` with another class than the one around the code.
+- `super(Other, self)` with another class than the one around the code;
+- the `self` of a method that a method of a class written inside it uses.
 
 Not seen: `setattr`, `self.__dict__`, an assignment to the object from outside the class, and a
 metaclass that only an imported base has. In an imported base only the entry `Base.name` of its
@@ -514,8 +516,9 @@ A class of the calling file that has no constructor of its own uses the one of t
 it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
 classes, and of an imported base only its own constructor. An imported class without its own
 constructor is not linked. `super(..)` in a constructor of a script is a call of the
-constructor above. `super().__init__(..)` and `super(Kit, self).__init__(..)` of Python are
-too, when the class has one base beside `object`.
+constructor above, and so are `super().__init__(..)` and `super(Kit, self).__init__(..)` of
+Python. With several bases beside `object` the first one is asked, as for
+[`super().name()`](#selfname-clsname-and-supername-in-python-0823).
 
 For a class of the calling file, and for the base class of every `super` call, the file may
 bind the name only once, in any scope and in any way, and in Python not inside a function: a second class, a variable, a
@@ -537,8 +540,8 @@ A metaclass that a base class has is not seen, and neither is a constructor that
 another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,
 C and C++, `cls(..)`, `type(self)(..)`, and classes without a written `__init__`, such as
 dataclasses and named tuples. A link that a call already had stays: `new load()` of a function
-is a call of the function. A `super().__init__()` whose base is not known, or in a class with
-several bases, is not linked (0823).
+is a call of the function. A `super().__init__()` whose base is not known is not linked
+(0823).
 
 `index` and `index --incremental` build the call graph anew, also when a class gains or loses
 its constructor or its base. `watch` does not read the callers again: it drops the link of a
