@@ -387,7 +387,8 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Found> {
         importers.truncate(MAX_CANDIDATES);
     }
 
-    let check = Check::new(&side, &gone);
+    let manifest_changed = changed.iter().any(|path| is_python_manifest(path));
+    let check = Check::new(&side, &gone, manifest_changed);
     let mut found = BTreeMap::new();
     let mut found_names = BTreeMap::new();
     let mut unread = 0;
@@ -471,10 +472,12 @@ struct Check<'a> {
     ids: BTreeMap<String, i64>,
     before: ImportIndex,
     now: ImportIndex,
+    /// A Python manifest is part of the change.
+    manifest_changed: bool,
 }
 
 impl<'a> Check<'a> {
-    fn new(side: &'a Side<'a>, gone_paths: &'a BTreeSet<String>) -> Self {
+    fn new(side: &'a Side<'a>, gone_paths: &'a BTreeSet<String>, manifest_changed: bool) -> Self {
         let ids: BTreeMap<String, i64> = side
             .files
             .iter()
@@ -504,6 +507,7 @@ impl<'a> Check<'a> {
             ids,
             before,
             now,
+            manifest_changed,
         }
     }
 
@@ -718,14 +722,14 @@ impl<'a> Check<'a> {
         {
             return None;
         }
-        if !relative && !module.contains('.') && self.python_dependency(module) {
-            return None;
-        }
         let gone_path = self
             .ids
             .iter()
             .find(|(_, id)| **id == first)
             .map(|(path, _)| path.as_str())?;
+        if !relative && self.python_dependency(gone_path, module) {
+            return None;
+        }
         // The folder of a package is one without `__init__.py` too.
         let was_package = gone_path.ends_with("/__init__.py");
         for base in python_bases(importer, module) {
@@ -734,12 +738,8 @@ impl<'a> Check<'a> {
                 .any(|end| self.side.exists(&format!("{base}{end}")));
             // A folder of modules imports as a package without `__init__.py`.
             let below = format!("{base}/");
-            let folder = self
-                .side
-                .files
-                .range(below.clone()..)
-                .take_while(|path| path.starts_with(&below))
-                .any(|path| path.ends_with(".py") || was_package);
+            let folder =
+                self.has_modules(&below) || (was_package && self.below(&below).next().is_some());
             if compiled || folder || self.side.exists(&join_below(&base, "__init__.py")) {
                 return None;
             }
@@ -747,22 +747,47 @@ impl<'a> Check<'a> {
         Some(gone_path)
     }
 
-    /// Whether a manifest names `module`: a package from outside can answer to
-    /// it now.
-    fn python_dependency(&self, module: &str) -> bool {
-        let names = |path: &&String| {
-            let file = path.rsplit('/').next().unwrap_or(path);
-            matches!(
-                file,
-                "pyproject.toml" | "setup.py" | "setup.cfg" | "Pipfile"
-            ) || (file.contains("requirements") && file.ends_with(".txt"))
-        };
-        self.side.files.iter().filter(names).any(|path| {
-            self.side.read(path).is_none_or(|text| {
-                text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
-                    .any(|word| word.replace('-', "_").eq_ignore_ascii_case(module))
-            })
-        })
+    /// Whether a package from outside can answer to `module` now: nothing of its
+    /// first part is left here, and a manifest names a package like it or is
+    /// part of the change. `PyYAML` gives `yaml`, and `Pillow` gives `PIL`.
+    fn python_dependency(&self, gone: &str, module: &str) -> bool {
+        let top = module.split('.').next().unwrap_or(module);
+        // `src/shop` of `src/shop/a.py` and `shop.a`.
+        let stem = gone.rsplit_once('.').map_or(gone, |(stem, _)| stem);
+        let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
+        let root = stem
+            .strip_suffix(&module.replace('.', "/"))
+            .unwrap_or_default();
+        let base = format!("{root}{top}");
+        if self.side.exists(&format!("{base}.py")) || self.has_modules(&format!("{base}/")) {
+            return false;
+        }
+        let top = top.to_lowercase();
+        self.manifest_changed
+            || self
+                .side
+                .files
+                .iter()
+                .filter(|path| is_python_manifest(path))
+                .any(|path| {
+                    self.side.read(path).is_none_or(|text| {
+                        text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+                            .map(|word| word.replace('-', "_").to_lowercase())
+                            .any(|word| word == top || (top.len() > 2 && word.contains(&top)))
+                    })
+                })
+    }
+
+    /// Whether a Python file is below `folder`, which ends with `/`.
+    fn has_modules(&self, folder: &str) -> bool {
+        self.below(folder).any(|path| path.ends_with(".py"))
+    }
+
+    fn below<'p>(&'p self, folder: &'p str) -> impl Iterator<Item = &'p String> {
+        self.side
+            .files
+            .range(folder.to_string()..)
+            .take_while(move |path| path.starts_with(folder))
     }
 
     /// Whether the package of the gone module can give `name` by itself.
@@ -782,6 +807,15 @@ impl<'a> Check<'a> {
                 })
         })
     }
+}
+
+/// A file that declares Python packages from outside.
+fn is_python_manifest(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        file,
+        "pyproject.toml" | "setup.py" | "setup.cfg" | "Pipfile"
+    ) || (file.contains("requirements") && file.ends_with(".txt"))
 }
 
 fn join_below(folder: &str, name: &str) -> String {

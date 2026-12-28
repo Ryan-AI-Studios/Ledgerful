@@ -175,6 +175,28 @@ fn a_broken_import_is_high_in_every_language__slow() {
             expected: &["pkg/b.py imports .a"],
         },
         Case {
+            name: "py module of a package that a manifest names",
+            base: &[
+                ("pyproject.toml", "[project]\nname = \"shop\"\n"),
+                ("shop/__init__.py", ""),
+                ("shop/a.py", PY_A),
+                ("run.py", "from shop.a import load\nload(1)\n"),
+            ],
+            edits: &[("shop/a.py", None)],
+            expected: &["run.py imports shop.a"],
+        },
+        Case {
+            name: "py module below src",
+            base: &[
+                ("pyproject.toml", "[project]\nname = \"shop\"\n"),
+                ("src/shop/__init__.py", ""),
+                ("src/shop/a.py", PY_A),
+                ("tests/test_a.py", "from shop.a import load\nload(1)\n"),
+            ],
+            edits: &[("src/shop/a.py", None)],
+            expected: &["tests/test_a.py imports shop.a"],
+        },
+        Case {
             name: "export from and require",
             base: &[
                 ("a.ts", "export const a = 1;\n"),
@@ -252,6 +274,30 @@ fn an_import_that_still_leads_somewhere_says_nothing__slow() {
                 ("requirements.txt", "yaml==6.0\n"),
             ],
             edits: &[("yaml.py", None)],
+            expected: &[],
+        },
+        Case {
+            name: "a package of another name took over",
+            base: &[
+                ("yaml/__init__.py", ""),
+                ("yaml/loader.py", PY_A),
+                ("b.py", "import yaml.loader\n"),
+                ("requirements.txt", "PyYAML==6.0\n"),
+            ],
+            edits: &[("yaml/__init__.py", None), ("yaml/loader.py", None)],
+            expected: &[],
+        },
+        Case {
+            name: "a package was added with the change",
+            base: &[
+                ("PIL/__init__.py", PY_A),
+                ("b.py", "from PIL import load\n"),
+                ("requirements.txt", "flask==3.0\n"),
+            ],
+            edits: &[
+                ("PIL/__init__.py", None),
+                ("requirements.txt", Some("flask==3.0\npillow==11.0\n")),
+            ],
             expected: &[],
         },
         Case {
