@@ -281,14 +281,17 @@ fn a_constructor_comes_and_goes_with_an_incremental_index__slow() {
     assert_eq!(links(&root), Vec::<String>::new());
 }
 
-/// The first line of `change-context` after `from` became `to` in `path`.
+/// What `change-context` says of the risk after `from` became `to` in `path`.
 fn told(files: &[(&str, &str)], path: &str, from: &str, to: &str) -> String {
     let (_tmp, root) = project(files);
     let content = files.iter().find(|file| file.0 == path).unwrap().1;
     write(&root, path, &content.replacen(from, to, 1));
     let stdout = ledgerful(&root, &["change-context", "--json"]);
     let answer: Value = serde_json::from_str(stdout.trim()).unwrap();
-    answer["summary"].as_str().unwrap().to_string()
+    answer["agentSummary"]["riskOneLiner"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[test]

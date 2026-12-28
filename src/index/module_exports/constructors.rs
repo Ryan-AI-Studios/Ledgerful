@@ -165,7 +165,7 @@ pub(crate) fn python_classes<'c>(root: Node, content: &'c str) -> PythonClasses<
 
 /// What the body of a class says, or `None` when it binds `__init__` in a way
 /// that is not read.
-fn python_body<'c>(class: Node, content: &'c str) -> Option<(bool, bool)> {
+fn python_body(class: Node, content: &str) -> Option<(bool, bool)> {
     let body = class.child_by_field_name("body")?;
     let (mut init, mut new) = (false, false);
     let mut nodes: Vec<(Node, bool)> = parts(body).into_iter().map(|part| (part, true)).collect();
