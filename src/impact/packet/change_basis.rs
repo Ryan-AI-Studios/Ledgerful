@@ -31,6 +31,18 @@ pub struct ChangeBasis {
     /// Changed paths with no file on disk to read, such as a planned path or a
     /// directory. Not reading them says nothing about the code.
     pub nothing_to_read: BTreeSet<PathBuf>,
+    /// The changed or removed functions whose callers were looked for, keyed by
+    /// `BlastEdge::callee_id`.
+    pub callees: BTreeMap<i64, Callee>,
+    /// Files that use one of `callees` outside any function.
+    pub file_users: BTreeSet<(PathBuf, i64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Callee {
+    pub file: String,
+    /// The qualified name, or the bare one when there is no other.
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

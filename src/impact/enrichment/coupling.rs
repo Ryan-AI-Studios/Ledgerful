@@ -11,7 +11,7 @@ use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_
 use crate::impact::enrichment::{
     EnrichmentContext, EnrichmentProvider, previous_version, removed_callers,
 };
-use crate::impact::packet::ImpactPacket;
+use crate::impact::packet::{Callee, ImpactPacket};
 use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
 use crate::index::call_graph::{CallGraphState, call_graph_state};
 use miette::Result;
@@ -149,6 +149,18 @@ impl CouplingProvider {
         // (DoD-7: unbound seeds must not be silent when structural_edges exists).
         // On Err: warn and continue — do not early-return before attach_affected_flows
         // (kinds 1–3 still run without blast edges).
+        packet.change_basis.callees = seeds
+            .iter()
+            .map(|seed| {
+                let name = seed.qualified_name.as_ref().unwrap_or(&seed.name);
+                let callee = Callee {
+                    file: seed.file_path.clone(),
+                    name: name.clone(),
+                };
+                (seed.symbol_id, callee)
+            })
+            .chain(removed.callees.clone())
+            .collect();
         match compute_blast_with_removed(
             conn,
             &seeds,
@@ -189,7 +201,11 @@ impl CouplingProvider {
                     &mut blast.honesty_notes,
                 ) {
                     Ok(uses) => {
-                        callers.extend(uses);
+                        for (callee, user) in uses {
+                            let file = user.caller_file_path.clone();
+                            packet.change_basis.file_users.insert((file, callee));
+                            callers.push(user);
+                        }
                         blast.honesty_notes.sort_unstable();
                     }
                     Err(e) => {

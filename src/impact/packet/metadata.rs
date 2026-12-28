@@ -621,11 +621,19 @@ impl ImpactPacket {
     }
 
     /// List a reason with its level. Of two reasons with one text the stronger
-    /// level counts.
+    /// level counts, and at one level the one about code.
     pub fn add_risk_reason(&mut self, reason: super::RiskReason) {
         self.risk_reasons.push(reason.text.clone());
         match self.reason_grades.get_mut(&reason.text) {
-            Some(known) if known.level >= reason.level => {}
+            Some(known) if known.level > reason.level => {}
+            Some(known) if known.level == reason.level => {
+                if reason.role == super::ReasonRole::Code {
+                    known.role = reason.role;
+                }
+                if known.plain.is_none() {
+                    known.plain = reason.plain;
+                }
+            }
             _ => {
                 self.reason_grades.insert(reason.text.clone(), reason);
             }
