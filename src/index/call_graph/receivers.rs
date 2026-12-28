@@ -4,7 +4,7 @@
 //! A name that anything else than an import binds there, such as a parameter, a
 //! local, a class or a later assignment, is no module.
 
-use super::types::{CallEdge, VALUE_EVIDENCE, constructed};
+use super::types::{CallEdge, ThisMark, VALUE_EVIDENCE, constructed, this_mark};
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
 use crate::index::languages::typescript::select_ts_language;
@@ -178,9 +178,14 @@ impl<'c> Receivers<'c> {
         if !handed && !call.evidence.starts_with("method_call:") {
             return Vec::new();
         }
-        let receiver = match call.callee_name.rsplit_once('.') {
-            Some((receiver, _)) => Some(receiver),
-            None => constructed(&call.evidence),
+        let receiver = match this_mark(&call.evidence) {
+            // `this.name` of an imported base class (0816).
+            Some(ThisMark::Base(base)) => Some(base),
+            Some(ThisMark::Own(_)) => None,
+            None => match call.callee_name.rsplit_once('.') {
+                Some((receiver, _)) => Some(receiver),
+                None => constructed(&call.evidence),
+            },
         };
         let (Some(receiver), Some(at)) = (receiver, call.at) else {
             return Vec::new();

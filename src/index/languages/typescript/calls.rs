@@ -13,6 +13,7 @@ use super::common::{
     ScriptMethods, extract_ts_member_qualified, function_value, hosted_function, is_function,
     is_wrapper, script_methods,
 };
+use super::this_calls::{Classes, is_bound, private_callee};
 use crate::index::module_exports::module_function;
 
 pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<Vec<CallEdge>> {
@@ -31,6 +32,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     let root = tree.root_node();
     scopes.modules = modules_anywhere(root, content);
     scopes.written = script_methods(root, content);
+    scopes.classes = Classes::read(root, content, &scopes.written);
     scopes.itself = module_function(root, content).map(|function| {
         let name = function.child_by_field_name("name");
         let name = name.and_then(|name| name.utf8_text(content.as_bytes()).ok());
@@ -183,7 +185,13 @@ fn collect_ts_call_edges<'t>(
                 "member_expression" => {
                     // e.g. obj.method() / axios.get() — store dotted receiver.field
                     // so external members do not false-resolve to bare local names.
-                    let callee_name = extract_ts_member_qualified(callee, content);
+                    let mut callee_name = private_callee(callee, content)
+                        .unwrap_or_else(|| extract_ts_member_qualified(callee, content));
+                    // `this.name()` and `super.name()` of a known method (0816).
+                    let this_mark = scopes.marked(callee, node, above);
+                    if let Some((written, _)) = &this_mark {
+                        callee_name.clone_from(written);
+                    }
                     if !callee_name.is_empty() {
                         let full_text =
                             node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
@@ -195,6 +203,9 @@ fn collect_ts_call_edges<'t>(
                         {
                             evidence.push_str(NEW_EVIDENCE);
                             evidence.push_str(class);
+                        }
+                        if let Some((_, mark)) = this_mark {
+                            evidence.push_str(&mark);
                         }
                         edges.push(CallEdge {
                             caller_name,
@@ -437,6 +448,26 @@ fn collect_ts_value_edges<'t>(
         });
     }
 
+    // `on(this.name)` and `this.name.bind(this)` use the method (0816).
+    if node.kind() == "member_expression"
+        && (is_value_position(node, above) || is_bound(node, above, content))
+        && let Some((callee, mark)) = scopes.marked(node, node, above)
+    {
+        edges.push(CallEdge {
+            caller_name: find_ts_enclosing_function(node, above, content, scopes),
+            caller_file: path.to_path_buf(),
+            evidence: format!("{VALUE_EVIDENCE}{callee}{mark}"),
+            callee_name: callee,
+            callee_file: None,
+            call_kind: CallKind::Direct,
+            resolution_status: ResolutionStatus::Resolved,
+            confidence: CallKind::Direct.default_confidence(),
+            self_type: None,
+            args: None,
+            at: Some(node.start_byte()),
+        });
+    }
+
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -546,6 +577,8 @@ struct Scopes<'c> {
     itself: Option<(usize, Option<&'c str>)>,
     /// See [`script_methods`].
     written: ScriptMethods<'c>,
+    /// The classes of the file, for `this.name` (0816).
+    classes: Classes<'c>,
 }
 
 impl<'c> Scopes<'c> {
@@ -556,7 +589,19 @@ impl<'c> Scopes<'c> {
             modules: HashSet::new(),
             itself: None,
             written: ScriptMethods::default(),
+            classes: Classes::default(),
         }
+    }
+
+    /// See [`Classes::marked`].
+    fn marked<'t>(
+        &self,
+        member: tree_sitter::Node<'t>,
+        at: tree_sitter::Node<'t>,
+        above: &[tree_sitter::Node<'t>],
+    ) -> Option<(String, String)> {
+        self.classes
+            .marked(member, at, above, &self.written, self.content)
     }
 
     fn bound(&mut self, scope: tree_sitter::Node, name: &str) -> Bound {
@@ -821,7 +866,11 @@ fn var_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c 
     }
 }
 
-fn pattern_names<'c>(node: tree_sitter::Node, content: &'c str, names: &mut Vec<&'c str>) {
+pub(super) fn pattern_names<'c>(
+    node: tree_sitter::Node,
+    content: &'c str,
+    names: &mut Vec<&'c str>,
+) {
     match node.kind() {
         "identifier" | "shorthand_property_identifier_pattern" => {
             names.extend(node.utf8_text(content.as_bytes()).ok());
@@ -888,7 +937,10 @@ fn find_ts_enclosing_function(
                 // Find the name identifier
                 let mut cursor = parent.walk();
                 for child in parent.children(&mut cursor) {
-                    if child.kind() == "identifier" || child.kind() == "property_identifier" {
+                    if matches!(
+                        child.kind(),
+                        "identifier" | "property_identifier" | "private_property_identifier"
+                    ) {
                         return child
                             .utf8_text(content.as_bytes())
                             .unwrap_or("")

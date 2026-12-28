@@ -23,7 +23,7 @@ const TYPESCRIPT_SYMBOLS_SOURCE: &str = r#"
         (interface_declaration name: (type_identifier) @name) @symbol
         (type_alias_declaration name: (type_identifier) @name) @symbol
         (enum_declaration name: (identifier) @name) @symbol
-        (method_definition name: (property_identifier) @name) @symbol
+        (method_definition name: [(property_identifier) (private_property_identifier)] @name) @symbol
         (method_signature name: (property_identifier) @name) @symbol
         (abstract_method_signature name: (property_identifier) @name) @symbol
         (function_signature name: (identifier) @name) @symbol

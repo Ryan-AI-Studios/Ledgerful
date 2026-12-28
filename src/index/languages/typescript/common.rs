@@ -79,7 +79,10 @@ pub(crate) fn hosted_function<'t, 'c>(
     };
     let (name, field) = match host.kind() {
         "variable_declarator" => (named("identifier")?, "value"),
-        "public_field_definition" => (named("property_identifier")?, "value"),
+        "public_field_definition" => (
+            named("property_identifier").or_else(|| named("private_property_identifier"))?,
+            "value",
+        ),
         "export_statement" => ("default", "value"),
         "assignment_expression" => {
             let target = host.child_by_field_name("left")?;
@@ -96,6 +99,8 @@ pub(crate) struct Method<'c> {
     pub(crate) name: &'c str,
     /// The owner is declared with `export`, as for a class.
     pub(crate) public: bool,
+    /// Written on the owner itself, not on its prototype (0816).
+    pub(crate) is_static: bool,
 }
 
 /// What a script writes outside any function about its own names (0815).
@@ -343,7 +348,7 @@ impl<'t, 'c> Declarations<'t, 'c> {
         &self,
         found: &mut ScriptMethods<'c>,
         function: Node,
-        (owner, name): (&'c str, &'c str),
+        (owner, name, is_static): (&'c str, &'c str, bool),
         content: &'c str,
     ) {
         if self.taken.contains(&(owner, name)) {
@@ -360,6 +365,7 @@ impl<'t, 'c> Declarations<'t, 'c> {
                 owner,
                 name,
                 public,
+                is_static,
             },
         );
     }
@@ -384,7 +390,7 @@ impl<'t, 'c> Declarations<'t, 'c> {
             if let (Some(key), Some(function)) = (key, function)
                 && key.kind() == "property_identifier"
             {
-                let method = (owner, text_of(key, content));
+                let method = (owner, text_of(key, content), false);
                 self.add(found, function, method, content);
             }
         }
@@ -424,16 +430,19 @@ impl<'t, 'c> Declarations<'t, 'c> {
         let Some(function) = function_value(value) else {
             return;
         };
-        let owner = if object.kind() == "identifier" {
+        let (owner, is_static) = if object.kind() == "identifier" {
             let written = text_of(object, content);
-            Some(self.alias(written).unwrap_or(written))
+            match self.alias(written) {
+                Some(owner) => (Some(owner), false),
+                None => (Some(written), true),
+            }
         } else {
-            prototype_of(object, content)
+            (prototype_of(object, content), false)
         };
         if let Some(owner) = owner
             && self.is_owner(owner)
         {
-            self.add(found, function, (owner, name), content);
+            self.add(found, function, (owner, name, is_static), content);
         }
     }
 }

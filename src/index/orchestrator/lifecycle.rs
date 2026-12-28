@@ -1163,7 +1163,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// to a file that imports them as a module (0803), and with the function that
 /// `module.exports = ..` gives out (0814).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "8";
+const SCRIPT_FACTS: &str = "9";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

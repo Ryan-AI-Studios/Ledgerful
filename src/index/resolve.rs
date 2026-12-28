@@ -9,7 +9,7 @@
 
 use crate::index::bindings::BindingInfo;
 use crate::index::call_facts::{ASSIGNED, BROUGHT_IN, FILE_READ, OPEN_NAMES, SCRIPT_MODULE};
-use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
+use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus, ThisMark, this_mark};
 use crate::index::languages::typescript::has_minified_name;
 use crate::index::module_exports::{GIVEN_ITSELF, GIVEN_NAME};
 use crate::index::module_path::{expand_rooted_callee, module_symbol_lookups};
@@ -26,7 +26,7 @@ pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
 };
 pub use module_calls::ModuleRef;
-pub(crate) use module_calls::{resolve_constructed, resolve_module_call};
+pub(crate) use module_calls::{resolve_constructed, resolve_module_call, resolve_super};
 mod reach;
 pub use reach::{Around, Reach, RustFacts};
 pub(crate) use reach::{
@@ -627,6 +627,30 @@ pub(crate) fn resolve_own_name(input: &ResolveInput<'_>) -> ResolveResult {
     match (here.next(), here.next()) {
         (Some(one), None) => resolved(one),
         _ => unresolved(name),
+    }
+}
+
+/// `this.name` or `super.name` with a mark (0816): the method of that qualified
+/// name in the caller's own file, or that of an imported base class. Never
+/// another one.
+pub(crate) fn resolve_this(input: &ResolveInput<'_>, evidence: &str) -> ResolveResult {
+    let callee = input.callee_name;
+    match this_mark(evidence) {
+        Some(ThisMark::Own(name)) => {
+            let named = input.candidates_by_qualified.get(name);
+            let mut found = named.map(|all| input.callable(all)).unwrap_or_default();
+            found.retain(|c| c.file_id == input.caller_file_id);
+            match found.as_slice() {
+                [] => unresolved(callee),
+                [one] => resolved(one),
+                _ => ambiguous(callee),
+            }
+        }
+        Some(ThisMark::Base(_)) => callee
+            .rsplit_once('.')
+            .and_then(|(_, method)| resolve_super(input, method))
+            .unwrap_or_else(|| unresolved(callee)),
+        None => unresolved(callee),
     }
 }
 

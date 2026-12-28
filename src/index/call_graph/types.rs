@@ -76,6 +76,50 @@ pub(crate) fn constructed(evidence: &str) -> Option<&str> {
         .then_some(class)
 }
 
+/// Before `Owner.name` at the end of the evidence of `this.name` or `super.name`
+/// in a script, when the file says which method that is (0816).
+pub(crate) const THIS_EVIDENCE: &str = " #this:";
+/// Before the imported base class at the end of that evidence, when the method
+/// can only be one of it.
+pub(crate) const SUPER_EVIDENCE: &str = " #super:";
+
+/// What the mark of `this.name` or `super.name` says (0816).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ThisMark<'e> {
+    /// The qualified name of a method of the caller's file.
+    Own(&'e str),
+    /// The name under which the file imports a base class.
+    Base(&'e str),
+}
+
+/// The mark of [`THIS_EVIDENCE`] or [`SUPER_EVIDENCE`].
+pub(crate) fn this_mark(evidence: &str) -> Option<ThisMark<'_>> {
+    let named = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '.'))
+    };
+    if let Some((_, own)) = evidence.rsplit_once(THIS_EVIDENCE)
+        && named(own)
+    {
+        return Some(ThisMark::Own(own));
+    }
+    let (_, base) = evidence.rsplit_once(SUPER_EVIDENCE)?;
+    named(base).then_some(ThisMark::Base(base))
+}
+
+/// The evidence as it is stored and shown: without the mark of [`this_mark`].
+/// Calls are never resolved again from stored rows.
+pub(crate) fn stored_evidence(evidence: &str) -> &str {
+    if this_mark(evidence).is_none() {
+        return evidence;
+    }
+    evidence
+        .rsplit_once(" #")
+        .map_or(evidence, |(text, _)| text)
+}
+
 /// Before the module in the evidence of `require('./a')(..)` (0814).
 pub(crate) const LOADED_CALL: &str = "call_expr:require:";
 
@@ -256,4 +300,24 @@ pub struct CallGraphStats {
     pub ambiguous_edges: usize,
     pub files_processed: usize,
     pub files_skipped: usize,
+}
+
+#[cfg(test)]
+mod this_mark_tests {
+    use super::*;
+
+    #[test]
+    fn the_mark_of_this_is_read_and_not_stored() {
+        let own = "method_call:this.a() #this:A.#a";
+        assert_eq!(this_mark(own), Some(ThisMark::Own("A.#a")));
+        assert_eq!(stored_evidence(own), "method_call:this.a()");
+        let base = "value:this.a #super:B";
+        assert_eq!(this_mark(base), Some(ThisMark::Base("B")));
+        assert_eq!(stored_evidence(base), "value:this.a");
+        // A text of a call that only looks like a mark.
+        for plain in ["method_call:a(' #this:A.b')", "call_expr:a() #own"] {
+            assert_eq!(this_mark(plain), None, "{plain}");
+            assert_eq!(stored_evidence(plain), plain);
+        }
+    }
 }

@@ -319,6 +319,30 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
     }
 }
 
+/// `this.name` or `super.name` in a script whose class extends an imported one
+/// (0816): the method of that class. Never a function of a module.
+pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<ResolveResult> {
+    let receiver = input.reach?.receiver;
+    if input.family(input.caller_file_id)? != Family::Script {
+        return None;
+    }
+    let mut search = Search {
+        input,
+        imports: input.imports?,
+        python: false,
+        asked: HashSet::new(),
+    };
+    let mut answer = Answer::Nothing;
+    for of in receiver {
+        search.asked.clear();
+        answer = answer.and(search.method_of(input.caller_file_id, of, method));
+    }
+    match answer {
+        Answer::One(target) => Some(resolved(target)),
+        _ => None,
+    }
+}
+
 /// `new Owner(..).name()` in a script, where the file declares `Owner` (0818):
 /// its method. `None` when the file has none, as for one that a base class has.
 pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Option<ResolveResult> {
