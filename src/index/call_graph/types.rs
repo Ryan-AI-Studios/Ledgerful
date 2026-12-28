@@ -109,10 +109,46 @@ pub(crate) fn this_mark(evidence: &str) -> Option<ThisMark<'_>> {
     named(base).then_some(ThisMark::Base(base))
 }
 
+/// Before `Owner.constructor` or `Owner.__init__` at the end of the evidence of
+/// a construction whose class stands in the calling file (0822).
+pub(crate) const INIT_EVIDENCE: &str = " #init:";
+/// Before the imported base class at the end of that evidence, when only it can
+/// have the constructor.
+pub(crate) const INIT_BASE_EVIDENCE: &str = " #initbase:";
+
+/// What the mark of a construction says (0822).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitMark<'e> {
+    /// The qualified name of a constructor of the caller's file.
+    Own(&'e str),
+    /// The name under which the file imports a base class.
+    Base(&'e str),
+}
+
+/// The mark of [`INIT_EVIDENCE`] or [`INIT_BASE_EVIDENCE`].
+pub(crate) fn init_mark(evidence: &str) -> Option<InitMark<'_>> {
+    let named = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+    };
+    if let Some((_, own)) = evidence.rsplit_once(INIT_EVIDENCE)
+        && named(own)
+    {
+        return Some(InitMark::Own(own));
+    }
+    let (_, base) = evidence.rsplit_once(INIT_BASE_EVIDENCE)?;
+    named(base).then_some(InitMark::Base(base))
+}
+
 /// The evidence as it is stored and shown, without a mark at its end that only
 /// the resolver reads. Calls are never resolved again from stored rows.
 pub(crate) fn stored_evidence(evidence: &str) -> &str {
-    if this_mark(evidence).is_some() || constructed(evidence).is_some() {
+    if this_mark(evidence).is_some()
+        || constructed(evidence).is_some()
+        || init_mark(evidence).is_some()
+    {
         return evidence
             .rsplit_once(" #")
             .map_or(evidence, |(text, _)| text);

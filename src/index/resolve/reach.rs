@@ -79,6 +79,9 @@ pub struct Reach<'a> {
     pub receiver: &'a [ModuleRef],
     /// The imports that a plain name of a script can be where it stands (0817).
     pub given: &'a [ModuleRef],
+    /// The imports that the class of a construction can be, see
+    /// `resolve_constructor` (0822).
+    pub class_from: &'a [ModuleRef],
     /// What the name of the receiver surely is not (0818).
     pub hidden: Hidden,
 }
@@ -106,6 +109,7 @@ impl<'a> Reach<'a> {
             unseen: None,
             receiver: &[],
             given: &[],
+            class_from: &[],
             hidden: Hidden::default(),
         }
     }

@@ -5,7 +5,7 @@
 //! [`SUPER_EVIDENCE`]. Without a mark the call stays as it was.
 
 use crate::index::call_facts::loaded;
-use crate::index::call_graph::{SUPER_EVIDENCE, THIS_EVIDENCE};
+use crate::index::call_graph::{INIT_BASE_EVIDENCE, INIT_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -26,6 +26,10 @@ struct Class<'c> {
     functions: HashSet<(&'c str, bool)>,
     /// Fields without a function: the name is taken, also from a base class.
     values: HashSet<(&'c str, bool)>,
+    /// It declares a `constructor` with a body (0822).
+    constructor: bool,
+    /// `declare class`, which runs no code of the project.
+    ambient: bool,
 }
 
 /// The classes of a file, read once.
@@ -42,6 +46,12 @@ pub(super) struct Classes<'c> {
     outer: HashMap<usize, usize>,
     /// What 0815 writes on an owner: owner, name and whether it is static.
     written: HashSet<(&'c str, &'c str, bool)>,
+    /// How many classes have each name.
+    named: HashMap<&'c str, usize>,
+    /// The functions that a scope declares.
+    functions: HashSet<(usize, &'c str)>,
+    /// Names that the file assigns to somewhere.
+    assigned: HashSet<&'c str>,
 }
 
 /// What `this` is in some code.
@@ -118,7 +128,10 @@ impl<'c> Classes<'c> {
             root: root.id(),
             ..Self::default()
         };
-        if !content.contains("this") && !content.contains("super") {
+        if !["this", "super", "new"]
+            .iter()
+            .any(|word| content.contains(word))
+        {
             return read;
         }
         // Without recursion: a generated file can nest deeper than the stack.
@@ -128,6 +141,13 @@ impl<'c> Classes<'c> {
             match node.kind() {
                 "statement_block" | "switch_body" => read.open(node.id(), &mut scope),
                 kind if is_function(kind) => {
+                    if matches!(
+                        kind,
+                        "function_declaration" | "generator_function_declaration"
+                    ) && let Some(name) = node.child_by_field_name("name")
+                    {
+                        read.functions.insert((scope, text(name, content)));
+                    }
                     read.open(node.id(), &mut scope);
                     read.parameters(node, scope, content);
                 }
@@ -135,6 +155,13 @@ impl<'c> Classes<'c> {
                     read.class(node, scope, content);
                 }
                 "variable_declarator" => read.variable(node, scope, content),
+                "assignment_expression" | "augmented_assignment_expression" => {
+                    if let Some(left) = node.child_by_field_name("left")
+                        && left.kind() == "identifier"
+                    {
+                        read.assigned.insert(text(left, content));
+                    }
+                }
                 _ => {}
             }
             nodes.extend(node.named_children(&mut cursor).map(|child| (child, scope)));
@@ -204,7 +231,12 @@ impl<'c> Classes<'c> {
             base: None,
             functions: HashSet::new(),
             values: HashSet::new(),
+            constructor: false,
+            ambient: node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "ambient_declaration"),
         };
+        *self.named.entry(class.name).or_default() += 1;
         let mut cursor = node.walk();
         for heritage in node.named_children(&mut cursor) {
             if heritage.kind() != "class_heritage" {
@@ -228,6 +260,7 @@ impl<'c> Classes<'c> {
             let statics = has_child(member, &["static"]);
             match member.kind() {
                 "method_definition" if name == "constructor" => {
+                    class.constructor = true;
                     // `constructor(private save: F)` makes a field.
                     let Some(list) = member.child_by_field_name("parameters") else {
                         continue;
@@ -270,6 +303,66 @@ impl<'c> Classes<'c> {
                 return Some(found);
             }
             scope = *self.outer.get(&scope)?;
+        }
+    }
+
+    /// The mark for the constructor that the class with the id `id` runs, or
+    /// with `above` the one that its `super(..)` runs (0822).
+    fn constructor(&self, mut id: usize, mut above: bool) -> Option<String> {
+        for _ in 0..=MAX_STEPS {
+            let class = self.all.get(&id)?;
+            if !above {
+                if class.ambient {
+                    return None;
+                }
+                if class.constructor {
+                    let only = self.named.get(class.name) == Some(&1)
+                        && !self.assigned.contains(class.name);
+                    return only.then(|| format!("{INIT_EVIDENCE}{}.constructor", class.name));
+                }
+            }
+            above = false;
+            let base = class.base?;
+            match self.local(class.scope, base) {
+                Some(Some(next)) => id = next,
+                Some(None) => return None,
+                None => return Some(format!("{INIT_BASE_EVIDENCE}{base}")),
+            }
+        }
+        None
+    }
+
+    /// The mark of `new name()` below the nodes `above`, when the file declares
+    /// the class `name` there.
+    pub(super) fn constructed(&self, name: &str, above: &[Node]) -> Option<String> {
+        let mut scope = above
+            .iter()
+            .rev()
+            .map(Node::id)
+            .find(|id| self.outer.contains_key(id))
+            .unwrap_or(self.root);
+        loop {
+            // A function of the name is what `new` calls.
+            if self.functions.contains(&(scope, name)) {
+                return None;
+            }
+            if let Some(&found) = self.declared.get(&(scope, name)) {
+                return self.constructor(found?, false);
+            }
+            scope = *self.outer.get(&scope)?;
+        }
+    }
+
+    /// The mark of `super(..)` at `call`.
+    pub(super) fn super_constructed<'t>(
+        &self,
+        call: Node<'t>,
+        above: &[Node<'t>],
+        written: &ScriptMethods<'c>,
+    ) -> Option<String> {
+        match this_of(call, above, written)? {
+            (Owner::Class(id), false) => self.constructor(id, true),
+            _ => None,
         }
     }
 
@@ -592,6 +685,30 @@ mod tests {
              on(this.n); on(this.none); } h() {} }",
             &["m value:this.h #this:A.h", "m value:this.h #this:A.h"],
         )]);
+    }
+
+    #[test]
+    fn a_construction_of_a_class_of_the_file_is_marked() {
+        let content = "class A { constructor() {} } class B extends A {} \
+             class C extends A { constructor() { super(); } } \
+             import D from './d'; class E extends D { constructor() { super(); } } \
+             class F {} function f() { new A(); new B(); new F(); new G(); } \
+             function g(A) { new A(); }";
+        let found: Vec<String> = extract_calls(Path::new("a.ts"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.evidence.contains(" #init"))
+            .map(|e| e.evidence)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "dynamic:super #init:A.constructor",
+                "dynamic:super #initbase:D",
+                "new_expr:new A() #init:A.constructor",
+                "new_expr:new B() #init:A.constructor",
+            ]
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@
 //! local, a class or a later assignment, is no module.
 
 use super::types::{
-    CallEdge, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE, ThisMark, VALUE_EVIDENCE,
-    constructed, this_mark,
+    CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, LOADED_CALL, OWN_EVIDENCE, ThisMark,
+    VALUE_EVIDENCE, constructed, init_mark, this_mark,
 };
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{capture_names, parameter_names, target_names};
@@ -235,6 +235,56 @@ impl<'c> Receivers<'c> {
             })
     }
 
+    /// The imports that the class of a construction can be: `Kit` of `Kit()` in
+    /// Python and of `new Kit()` in a script, `ns` of `new ns.Kit()`, or the
+    /// base class of its mark. With whether a parameter or a local of a script
+    /// has the name of a marked class of the file (0822).
+    pub(crate) fn of_class(&self, call: &CallEdge) -> (Vec<ModuleRef>, bool) {
+        let evidence = call.evidence.as_str();
+        let mark = init_mark(evidence);
+        let python = file_family(self.path) == Some(Family::Python);
+        let plain = !call.callee_name.contains('.');
+        let constructs = if python {
+            plain && evidence.starts_with("call_expr:") && !evidence.starts_with(LOADED_CALL)
+        } else {
+            // `new a.b.Kit()` is not followed.
+            evidence.starts_with("new_expr:")
+                && call.callee_name.matches('.').count() <= 1
+                && !evidence.ends_with(ITSELF_EVIDENCE)
+                && !evidence.ends_with(OWN_EVIDENCE)
+        };
+        let nothing = (Vec::new(), false);
+        let Some(at) = call.at.filter(|_| constructs || mark.is_some()) else {
+            return nothing;
+        };
+        if mark.is_none()
+            && !*self
+                .imports
+                .get_or_init(|| imports_something(self.path, self.content))
+        {
+            return nothing;
+        }
+        let Some(scopes) = self
+            .read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()
+        else {
+            return nothing;
+        };
+        match mark {
+            Some(InitMark::Base(base)) => (scopes.find_top(base), false),
+            Some(InitMark::Own(_)) => {
+                let shadowed =
+                    evidence.starts_with("new_expr:") && scopes.hidden(&call.callee_name, at).class;
+                (Vec::new(), shadowed)
+            }
+            None => {
+                let name = call.callee_name.split('.').next().unwrap_or_default();
+                (scopes.find(name, at), false)
+            }
+        }
+    }
+
     /// What imports give the plain name that `call` of a script calls or hands
     /// over, where it stands (0817). Also that of a local, whose call is
     /// `DYNAMIC`: what gives it can be the import of a function.
@@ -271,6 +321,19 @@ impl<'c> Receivers<'c> {
 }
 
 impl Scopes<'_> {
+    /// The modules that the name is outside any function and class.
+    fn find_top(&self, name: &str) -> Vec<ModuleRef> {
+        if !self.python && self.reassigned.contains(name) {
+            return Vec::new();
+        }
+        self.scopes[0]
+            .names
+            .get(name)
+            .map_or_else(Vec::new, |found| {
+                self.modules_of(&self.scopes[0], found, name, usize::MAX, false)
+            })
+    }
+
     fn innermost(&self, at: usize) -> Option<usize> {
         let after = self.order.partition_point(|&i| self.scopes[i].start <= at);
         let mut open = self.order[..after].last().copied();

@@ -8,9 +8,10 @@ use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, ResolveResult,
     RustFacts, build_resolve_maps, file_facts, is_callable_kind, resolve_callee,
-    resolve_candidate_from_row, resolve_constructed, resolve_given, resolve_itself, resolve_loaded,
-    resolve_module_call, resolve_own_name, resolve_required, resolve_script_method, resolve_tag,
-    resolve_this, resolve_value, rust_method_call, unlinked_call,
+    resolve_candidate_from_row, resolve_constructed, resolve_constructor, resolve_given,
+    resolve_itself, resolve_loaded, resolve_module_call, resolve_own_name, resolve_required,
+    resolve_script_method, resolve_tag, resolve_this, resolve_value, rust_method_call,
+    unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -32,7 +33,7 @@ use super::sight::Sight;
 use super::state;
 use super::types::{
     CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
-    ResolutionStatus, VALUE_EVIDENCE, constructed, stored_evidence, this_mark,
+    ResolutionStatus, VALUE_EVIDENCE, constructed, init_mark, stored_evidence, this_mark,
 };
 
 /// The columns of a `project_symbols` row that the edges of its file need.
@@ -156,10 +157,13 @@ impl CallContext {
             });
             let (receiver, hidden) = receivers.of(call_edge);
             let given = receivers.of_plain(call_edge);
+            let (class_from, shadowed) = receivers.of_class(call_edge);
             let mut reach = Reach::of(&self.rust_facts, call_edge, &around);
             reach.receiver = &receiver;
             reach.hidden = hidden;
             reach.given = &given;
+            reach.class_from = &class_from;
+            reach.hidden.class |= shadowed;
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))
             }) {
@@ -476,10 +480,27 @@ pub(crate) fn around_call<'w>(
         .around(at)
 }
 
-/// The target of a call: none for a value of the name, for a JSX tag only a
+/// The target of a call. A construction that has none as it is written goes to
+/// the constructor of its class (0822). `super(..)` and `super().__init__()`
+/// with a mark go only there.
+pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    let constructor = || resolve_constructor(&input, &call.evidence);
+    if init_mark(&call.evidence).is_some()
+        && (call.callee_name == "super" || call.evidence.starts_with("method_call:super("))
+    {
+        return constructor().unwrap_or_else(|| unlinked_call(&call.callee_name));
+    }
+    let found = resolve_written(call, input);
+    if found.callee_symbol_id.is_some() {
+        return found;
+    }
+    constructor().unwrap_or(found)
+}
+
+/// The target of a call as it is written: none for a value of the name, for a JSX tag only a
 /// function that the file declares or imports, or that of `ns.Row()` for
 /// `<ns.Row />`, and for `x().name()` in a script only a method.
-pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+fn resolve_written(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     // What an import gives goes before what the name says (0817).
     if let Some(found) = resolve_given(&input) {
         return found;

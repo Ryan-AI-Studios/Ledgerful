@@ -75,6 +75,7 @@ fn call(text: &str, functions: &[&str], place: &str, name: &str) -> String {
             unseen: None,
             receiver: &[],
             given: &[],
+            class_from: &[],
             hidden: Hidden::default(),
         }),
     });
