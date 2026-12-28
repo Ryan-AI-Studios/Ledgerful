@@ -326,8 +326,9 @@ Calls from elsewhere follow the rules for methods of a class, with one limit. Wh
 is one that arrays, strings, maps, promises or other built-ins have too, such as `push`,
 `get`, `forEach` or `toString` (the list is in `src/index/std_methods.rs`), an
 `expression.name()` such as `[].push()` does not go to this method, and `X.name()` reaches
-it only in its own file or in a file that takes `X` from that file by `require` or
-`import`. `require('./file').name()` still goes to a method of that file. In its own file
+it only in its own file or in a file that takes `X` from that file by `require`. After an
+`import` of `X`, `X.name()` is not linked, for a class neither. `require('./file').name()` still goes to a method of that file. `X.name()` in a file with an `X.name` goes to that
+one, also when another file has the same pair. In its own file
 a parameter or local variable with the name of `X` is not told apart from `X`.
 
 The own name of a function expression means that function inside it when the expression

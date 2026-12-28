@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 
-const FILES: [(&str, &str); 3] = [
+const FILES: [(&str, &str); 5] = [
     (
         "lib/list.js",
         "function List() {}\n\
@@ -42,14 +42,25 @@ const FILES: [(&str, &str); 3] = [
         "function loose() { List.of(); List.map(); }\n\
          function named() { List.only(); }\n",
     ),
+    // Two files with one `Kit.open`: each means its own.
+    (
+        "k1.js",
+        "class Kit { static open() {} }\nfunction one() { Kit.open(); }\n",
+    ),
+    (
+        "k2.js",
+        "function Kit() {}\nKit.open = () => {};\nfunction two() { Kit.open(); }\n",
+    ),
 ];
 
-const LINKS: [&str; 9] = [
+const LINKS: [&str; 11] = [
     "app.js:chained -> lib/list.js:List.only:4",
     "app.js:go -> app.js:go:5",
     "app.js:made -> lib/list.js:List.of:5",
     "app.js:made -> lib/list.js:List.only:4",
     "c.js:named -> lib/list.js:List.only:4",
+    "k1.js:one -> k1.js:Kit.open:1",
+    "k2.js:two -> k2.js:Kit.open:2",
     "lib/list.js:List.each -> lib/list.js:List.each:3",
     "lib/list.js:List.push -> lib/list.js:note:9",
     "lib/list.js:fill -> lib/list.js:List.map:8",
@@ -120,7 +131,10 @@ fn a_method_written_on_a_prototype_is_in_the_graph__slow() {
     let indexer = ProjectIndexer::new(storage, utf8.clone(), Config::default());
     let mut engine = IncrementalSyncEngine::new(indexer, utf8.clone());
     // The methods alone, then with their callers.
-    for paths in [&["lib/list.js"][..], &["app.js", "c.js", "lib/list.js"]] {
+    for paths in [
+        &["lib/list.js"][..],
+        &["app.js", "c.js", "k1.js", "k2.js", "lib/list.js"],
+    ] {
         for (path, content) in FILES {
             if paths.contains(&path) {
                 write(path, content);

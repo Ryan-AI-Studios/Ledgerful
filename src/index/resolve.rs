@@ -763,6 +763,11 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
             qn_matches.retain(|c| !input.is_only_the_module(c));
             // Nor is `list.push()` of any `list` the `push` of a `list` (0815).
             qn_matches.retain(|c| !input.has_builtin_name(c) || input.knows_owner(c));
+            // The `X.name` of the calling file is the one its `X.name()` means.
+            let own = |c: &&ResolveCandidate| c.file_id == input.caller_file_id;
+            if multi_segment && qn_matches.iter().any(own) {
+                qn_matches.retain(own);
+            }
         }
         match qn_matches.len() {
             1 if !multi_segment => return imports::settled(input, qn_matches[0]),
