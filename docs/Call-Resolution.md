@@ -457,10 +457,13 @@ also through files that pass it on, with the same limit of 8 files, so a circle 
 `Card` is a module to the calling file, as after `const Card = require('./card')`.
 
 **Never a guess.** A namesake `Header` in another file is never chosen. Not read:
-`Object.assign(Card, { Header })`, `Card.x = other.y`, `Card['Header'] = Header`,
-`static Header = Header`, an assignment inside a function or a block with a condition, a
-`Card` that a call makes (`memo(..)`, `forwardRef(..)`), a `Card` that the assigning file
-imports, an alias of `Card`, and `ns.Card.Header` through a namespace.
+`Object.assign(Card, { Header })`, `Card.x = other.y`, `Card['Header'] = Header`, `static
+Header = Header`, an assignment inside a function or a block with a condition, a `Card` that
+a call makes (`memo(..)`, `forwardRef(..)`), a `Card` that the assigning file imports, an
+alias of `Card`, `ns.Card.Header` through a namespace, and a `Header` that is a variable
+with a class, `const Header = class {}`. In the file of `Card` itself a call of
+`Card.Header` stays unlinked when any function of that file declares or assigns the name
+`Card` again; other files keep their link.
 
 ### `this.name()` and `super.name()` (0816)
 

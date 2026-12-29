@@ -213,14 +213,21 @@ fn an_incremental_index_links_as_a_full_one_after_the_assignment_changed__slow()
         format!(
             "import {{ Header }} from './header';\n\
              function Body() {{ return null; }}\n\
-             export function Card() {{ return null; }}\n{line}\n"
+             export function Card() {{ return null; }}\n{line}\n\
+             export function Frame() {{ return <Card.Header />; }}\n"
         )
     };
     let header = card("Card.Header = Header;");
     let body = card("Card.Header = Body;");
     let none = card("");
-    let to_header = ["app.tsx:page -> header.tsx:Header"];
-    let to_body = ["app.tsx:page -> card.tsx:Body"];
+    let to_header = [
+        "app.tsx:page -> header.tsx:Header",
+        "card.tsx:Frame -> header.tsx:Header",
+    ];
+    let to_body = [
+        "app.tsx:page -> card.tsx:Body",
+        "card.tsx:Frame -> card.tsx:Body",
+    ];
     let (_tmp, root) = project(&[
         ("header.tsx", HEADER),
         ("card.tsx", &none),
