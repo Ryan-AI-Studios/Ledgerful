@@ -249,16 +249,12 @@ mod tests {
             "NOTICE",
             "docs/guide.md",
             "docs/logo.png",
+            ".gitignore",
+            "sub/dir/.gitignore",
         ] {
             assert!(node::is_cheap_document(Path::new(path)), "{path}");
         }
-        for path in [
-            "src/app.js",
-            "src/a.mts",
-            ".gitignore",
-            "docs/notes.txt",
-            "package.json",
-        ] {
+        for path in ["src/app.js", "src/a.mts", "docs/notes.txt", "package.json"] {
             assert!(!node::is_cheap_document(Path::new(path)), "{path}");
         }
         let packet_of = |paths: &[(&str, Option<&str>)]| ImpactPacket {

@@ -427,3 +427,15 @@ fn jest_fast_refuses_linked_installs_and_backslash_names() {
     );
     drop(tmp);
 }
+
+/// 0840: a changed `.gitignore` changes neither the files nor the command.
+#[test]
+fn jest_fast_git_ignore_beside_a_source_changes_nothing() {
+    let (_tmp, root) = jest_fixture(JEST_PKG, "30.5.2", &["src/a.js", ".gitignore"]);
+    let source = jest_on_linux(&root, vec![node_change("src/a.js")]).expect("source alone");
+    let both = jest_on_linux(
+        &root,
+        vec![node_change("src/a.js"), node_change(".gitignore")],
+    );
+    assert_eq!(both, Ok(source));
+}

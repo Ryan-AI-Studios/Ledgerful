@@ -18,6 +18,12 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A changed `.gitignore` no longer stops the fast check on Go, Python, Node and Deno projects (0840)
+
+- `verify --scope fast` takes a `.gitignore` in any folder as a document, like `README.md`. Beside a changed source file it no longer stops the check, and the tests chosen are those of the source file.
+- A lone `.gitignore` change now exits 0 and says `No checks ran: the changes the fast check examines are documents or images (.gitignore). It has no check for them.` Before, it exited 1. A script that read that exit code as "look at this" no longer gets it. No test or lint step reads the file.
+- A `.gitignore` under `packaging/` is still refused, as every file there is. Rust projects and projects with no fast planner behave as before.
+
 ### Options beside `index --docs`, `--semantic` and `--check` are no longer dropped (0839)
 
 - `--check` runs before `--docs` and `--semantic`. It writes nothing, gives the exit code and JSON that it gives alone, and names the options that did not run on stderr. A CI step with `--check --strict --docs` can now fail where it passed without a check.
