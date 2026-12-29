@@ -23,7 +23,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `scan --impact` and `change-context` now read an edit of test code as `low`, not `medium`. A test helper that was removed or got a new signature is `high` while other code still uses it and `medium` while only tests do. It is `low` only when its users were looked for and none was found, which needs a complete call graph, and a function removed from a `conftest.py` never is. `tests.py`, `conftest.py` and C and C++ test files are now known as test files. Details in `docs/breaking.md` (0824).
+- `scan --impact` and `change-context` now read an edit of test code as `low`, not `medium`. A test helper that was removed or got a new signature is `high` while other code still uses it and `medium` while only tests do. It is `low` only when nothing else can need it; where a user can be missed, it stays `medium`. `tests.py`, `conftest.py` and C and C++ test files are now known as test files. Details in `docs/breaking.md` (0824).
 - `ledgerful index` keeps the last parsed files in memory for the steps that follow, instead of parsing a file again for most of them, so indexing takes less time. The results are the same
 - A Rust file with thousands of types, methods or functions, such as generated bindings, is indexed much faster: 2 instead of 23 seconds for 3,000 small types. The time to read its symbols, models and routes grew with the square of their number and now grows with the size of the file. The results are the same
 

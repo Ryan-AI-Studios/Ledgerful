@@ -146,7 +146,7 @@ fn is_source_like(path: &str) -> bool {
     let Some(ext) = Path::new(&norm).extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    SOURCE_EXTS.contains(&ext)
+    SOURCE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
 /// Package-ish directory prefix for a pure-added path.

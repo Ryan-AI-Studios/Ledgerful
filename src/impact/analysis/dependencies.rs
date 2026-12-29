@@ -8,7 +8,8 @@ use crate::impact::packet::{
 use crate::impact::path_class::normalize_path;
 use crate::impact::temporal::TouchedPaths;
 use crate::index::call_graph::VALUE_EVIDENCE;
-use crate::index::resolve::file_family;
+use crate::index::resolve::{Family, file_family};
+use crate::index::symbols::SymbolKind;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
@@ -46,12 +47,60 @@ fn is_function(callee: &Callee, file: &ChangedFile, qualified: &str) -> bool {
             .any(|path| normalize_path(&path.to_string_lossy()) == to_file)
 }
 
-/// Whether the users of that function were searched for in a whole call graph,
-/// so that none found says there is none (0824).
-pub(crate) fn users_searched(packet: &ImpactPacket, file: &ChangedFile, qualified: &str) -> bool {
+/// Whether a test runner calls `name` of `path` by its name, so that no code has
+/// to. A `conftest.py` holds fixtures, which can have such a name too.
+fn run_by_name(path: &str, name: &str, kind: &SymbolKind) -> bool {
+    let function = matches!(kind, SymbolKind::Function | SymbolKind::Method);
+    match file_family(path) {
+        Some(Family::Python) => {
+            !is_conftest(path) && name.starts_with(if function { "test" } else { "Test" })
+        }
+        Some(Family::Go) => {
+            function
+                && path.ends_with("_test.go")
+                && ["Test", "Benchmark", "Fuzz", "Example"]
+                    .iter()
+                    .filter_map(|prefix| name.strip_prefix(prefix))
+                    .any(|rest| !rest.starts_with(char::is_lowercase))
+        }
+        _ => false,
+    }
+}
+
+fn is_conftest(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.eq_ignore_ascii_case("conftest.py")
+}
+
+/// Whether nothing outside `file` can still need `qualified` of its tests, which
+/// the change removed, or gave a new signature, when no user of it was found
+/// (0824). A user of a type, of a method, and of a function in another language
+/// can be missed: then this is `false`.
+pub(crate) fn surely_unused(
+    packet: &ImpactPacket,
+    file: &ChangedFile,
+    qualified: &str,
+    kind: &SymbolKind,
+    removed: bool,
+) -> bool {
+    let path = file.old_path.as_ref().unwrap_or(&file.path);
+    let path = path.to_string_lossy();
+    let name = qualified.rsplit([':', '.']).next().unwrap_or(qualified);
+    if run_by_name(&path, name, kind) {
+        return true;
+    }
+    let found_by_search = match file_family(&path) {
+        Some(Family::Rust) => true,
+        // pytest hands a fixture to a test by its name.
+        Some(Family::Python) => !(removed && is_conftest(&path)),
+        // A removed one is not found behind `h.make()` outside a function.
+        Some(Family::Script) => !removed,
+        Some(Family::C | Family::Go | Family::Java) | None => false,
+    };
     let basis = &packet.change_basis;
-    basis.callers_searched
-        && file_family(&file.path.to_string_lossy()).is_some()
+    found_by_search
+        && *kind == SymbolKind::Function
+        && basis.callers_searched
         && basis
             .callees
             .values()
