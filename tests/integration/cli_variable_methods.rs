@@ -441,7 +441,8 @@ fn the_edges_of_a_python_class_that_is_or_is_not_followed__slow() {
     assert_eq!(links(&root), EDGE_LINKS);
 }
 
-/// A name that a class has as `static` only is no method of its objects.
+/// A name that a class has as `static` only is no method of its objects. Where
+/// the file assigns `Assigned.run`, no call of it is linked.
 const STATICS_TS: &str = r#"export class Base {
   run() {}
 }
@@ -527,12 +528,11 @@ export function aliased() { const one = new Aliased(); one.run(); }
 export function old() { const two = new Old(); two.run(); }
 "#;
 
-const STATIC_LINKS: [&str; 7] = [
+const STATIC_LINKS: [&str; 6] = [
     "local.ts:inBlock -> local.ts:Base.run",
     "local.ts:inFunction -> local.ts:Base.run",
     "local.ts:shadowed -> local.ts:Top.run",
     "proto.ts:old -> proto.ts:Old.run",
-    "statics.ts:assigned -> statics.ts:Base.run",
     "statics.ts:both -> statics.ts:Both.run",
     "statics.ts:kit -> statics.ts:Base.run",
 ];
