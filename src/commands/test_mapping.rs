@@ -6,6 +6,7 @@ use crate::state::storage::StorageManager;
 use clap::Args;
 use miette::{IntoDiagnostic, Result};
 use owo_colors::{OwoColorize, Stream};
+use std::collections::BTreeMap;
 
 #[derive(Args, Debug)]
 pub struct TestsForEntityArgs {
@@ -233,6 +234,14 @@ pub fn execute_tests_for_entity(args: TestsForEntityArgs) -> Result<()> {
 }
 
 fn mapped_test_json(mapped: &MappedTest, runner_nextest: bool) -> serde_json::Value {
+    // A link that names no test has nothing to select.
+    let Some(symbol) = mapped.symbol.as_deref() else {
+        return serde_json::json!({
+            "test": mapped.test,
+            "kind": mapped.kind,
+            "location": { "file": mapped.file },
+        });
+    };
     let runner = if runner_nextest {
         "nextest"
     } else {
@@ -246,7 +255,7 @@ fn mapped_test_json(mapped: &MappedTest, runner_nextest: bool) -> serde_json::Va
     let mut selector = serde_json::json!({
         "runner": runner,
         "testFile": mapped.file,
-        "testName": mapped.symbol,
+        "testName": symbol,
     });
     if let Some(stem) = stem.filter(|s| !s.is_empty())
         && let Some(obj) = selector.as_object_mut()
@@ -258,7 +267,7 @@ fn mapped_test_json(mapped: &MappedTest, runner_nextest: bool) -> serde_json::Va
         "kind": mapped.kind,
         "location": {
             "file": mapped.file,
-            "symbol": mapped.symbol,
+            "symbol": symbol,
         },
         "selector": selector,
     })
@@ -373,6 +382,13 @@ fn format_mapped_product_picker(conn: &rusqlite::Connection) -> Result<String> {
         .collect::<rusqlite::Result<Vec<_>>>()
         .into_diagnostic()?;
 
+    let mut counts: BTreeMap<String, i64> = rows.into_iter().collect();
+    for link in crate::index::script_tests::all(conn).into_diagnostic()? {
+        *counts.entry(link.tested_file).or_default() += 1;
+    }
+    let mut rows: Vec<(String, i64)> = counts.into_iter().collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
     let survivors: Vec<(String, i64)> = rows
         .into_iter()
         .filter(|(path, _)| is_mapped_product_picker_path(path))
@@ -458,7 +474,7 @@ mod tests {
             test: "src/index/test_mapping.rs::is_test".into(),
             kind: "SAME_FILE".into(),
             file: "src/index/test_mapping.rs".into(),
-            symbol: "is_test".into(),
+            symbol: Some("is_test".into()),
         };
         let json = mapped_test_json(&mapped, true);
         let text = serde_json::to_string(&json).unwrap();
@@ -482,13 +498,31 @@ mod tests {
             test: "src/lib.rs::foo".into(),
             kind: "IMPORT".into(),
             file: "src/lib.rs".into(),
-            symbol: "foo".into(),
+            symbol: Some("foo".into()),
         };
         let json = mapped_test_json(&mapped, false);
         assert_eq!(json["selector"]["runner"], "cargoTest");
         assert!(json["selector"].get("stem").is_none());
         let text = serde_json::to_string(&json).unwrap();
         assert!(!text.contains('+') && !text.contains("-E"));
+    }
+
+    #[test]
+    fn mapped_json_without_a_test_name_has_no_selector() {
+        let mapped = MappedTest {
+            test: "tests/a.test.ts".into(),
+            kind: "FILE_USE".into(),
+            file: "tests/a.test.ts".into(),
+            symbol: None,
+        };
+        assert_eq!(
+            mapped_test_json(&mapped, true),
+            serde_json::json!({
+                "test": "tests/a.test.ts",
+                "kind": "FILE_USE",
+                "location": { "file": "tests/a.test.ts" },
+            })
+        );
     }
 
     #[test]

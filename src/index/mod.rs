@@ -47,6 +47,7 @@ pub mod resolve;
 pub mod routes;
 pub mod rows;
 pub mod runtime_usage;
+pub(crate) mod script_tests;
 /// Function/method signature extraction (not Ed25519 ledger crypto — see module docs).
 pub mod signature;
 pub mod staleness;

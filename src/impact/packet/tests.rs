@@ -190,7 +190,7 @@ fn test_schema_stability_golden() {
             changed_file: "f.rs".to_string(),
             covering_tests: vec![CoveringTest {
                 test_file: "t.rs".to_string(),
-                test_symbol: "test".to_string(),
+                test_symbol: Some("test".to_string()),
                 confidence: 0.8,
                 mapping_kind: "direct".to_string(),
             }],
@@ -2917,7 +2917,7 @@ fn test_public_facade_imports_work() {
     };
     let _ = CoveringTest {
         test_file: "t.rs".to_string(),
-        test_symbol: "test".to_string(),
+        test_symbol: Some("test".to_string()),
         confidence: 0.8,
         mapping_kind: "direct".to_string(),
     };

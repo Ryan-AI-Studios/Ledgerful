@@ -91,6 +91,7 @@ mod cli_reset;
 mod cli_review_symbols;
 mod cli_scan;
 mod cli_scannability;
+mod cli_script_tests;
 mod cli_search;
 mod cli_search_trigrams;
 mod cli_semantic_honesty;

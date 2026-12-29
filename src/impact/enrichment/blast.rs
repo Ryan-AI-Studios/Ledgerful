@@ -13,6 +13,7 @@ use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
     SymbolChange, TestCoverage, primary_changes,
 };
+use crate::index::script_tests;
 use crate::index::symbols::{META_IN_TESTS, Symbol};
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
 use miette::{IntoDiagnostic, Result};
@@ -989,7 +990,8 @@ pub fn derive_structural_couplings(
     out
 }
 
-/// First production writer for `test_coverage` / test hints from `test_mapping`.
+/// First production writer for `test_coverage` / test hints from `test_mapping`
+/// and the script tests of `file_uses`.
 pub fn populate_test_coverage(
     conn: &Connection,
     seeds: &[Seed],
@@ -1063,9 +1065,28 @@ pub fn populate_test_coverage(
             .or_default()
             .push(CoveringTest {
                 test_file,
-                test_symbol: test_sym,
+                test_symbol: Some(test_sym),
                 confidence: conf,
                 mapping_kind: kind,
+            });
+    }
+
+    // Script tests that use a seed outside any function (0833). A failed read
+    // leaves them out, as above; the gap report then disagrees and says so.
+    for link in script_tests::by_symbols(conn, &seed_ids).unwrap_or_default() {
+        hints.insert(link.test_file.clone());
+        // Only functions have covering tests; see `test_gaps`.
+        if link.symbol_kind != "Function" {
+            continue;
+        }
+        grouped
+            .entry((link.symbol, link.tested_file))
+            .or_default()
+            .push(CoveringTest {
+                test_file: link.test_file,
+                test_symbol: None,
+                confidence: 1.0,
+                mapping_kind: script_tests::KIND.to_string(),
             });
     }
 
@@ -1913,7 +1934,10 @@ mod tests {
         assert_eq!(coverage.len(), 1);
         assert_eq!(coverage[0].changed_symbol, "seed_fn");
         assert_eq!(coverage[0].covering_tests.len(), 1);
-        assert_eq!(coverage[0].covering_tests[0].test_symbol, "test_seed");
+        assert_eq!(
+            coverage[0].covering_tests[0].test_symbol.as_deref(),
+            Some("test_seed")
+        );
         assert!(hints.iter().any(|h| h.contains("test_seed")));
     }
 

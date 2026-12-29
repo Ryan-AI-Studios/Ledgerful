@@ -1,6 +1,7 @@
 use super::*;
 use crate::index::call_facts::LOOSE_CALLS;
 use crate::index::resolve::{Family, file_family};
+use crate::index::script_tests;
 
 impl<'a> ConfidenceScorer<'a> {
     // ------------------------------------------------------------------
@@ -909,6 +910,15 @@ impl<'a> ConfidenceScorer<'a> {
             return Ok(Some(0.0));
         }
 
+        match script_tests::by_symbols(conn, &[symbol_id]) {
+            Ok(links) if !links.is_empty() => return Ok(Some(0.0)),
+            Ok(_) => {}
+            Err(e) => {
+                warn!("file_uses query failed for {}: {}", symbol.name, e);
+                return Ok(None);
+            }
+        }
+
         let fallback_count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM test_outcome_history toh\n                 JOIN embeddings e ON toh.diff_embedding_id = e.id\n                 WHERE e.entity_id = ?1",
@@ -937,6 +947,9 @@ impl<'a> ConfidenceScorer<'a> {
             .into_diagnostic()?;
         for row in rows {
             tested.insert(row.into_diagnostic()?);
+        }
+        for link in script_tests::all(conn).into_diagnostic()? {
+            tested.insert(link.symbol_id);
         }
 
         let mut stmt = conn
@@ -992,6 +1005,10 @@ impl<'a> ConfidenceScorer<'a> {
             for row in rows {
                 tested.insert(row.into_diagnostic()?);
             }
+        }
+
+        for link in script_tests::by_symbols(conn, symbol_ids).into_diagnostic()? {
+            tested.insert(link.symbol_id);
         }
 
         for chunk in symbol_ids.chunks(CHUNK_SIZE) {
@@ -1108,7 +1125,7 @@ impl<'a> ConfidenceScorer<'a> {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM test_mapping", [], |row| row.get(0))
             .into_diagnostic()?;
-        let nonempty = count > 0;
+        let nonempty = count > 0 || script_tests::any(conn).into_diagnostic()?;
         *self.test_mapping_nonempty.borrow_mut() = Some(nonempty);
         Ok(nonempty)
     }

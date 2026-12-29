@@ -1137,9 +1137,14 @@ fn mapped_coverage(
         ))
     })?;
 
+    let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let tested_paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    for link in crate::index::script_tests::by_tested_files(conn, &tested_paths)? {
+        rows.push((link.test_file, Some(link.symbol_id), link.tested_file));
+    }
+
     let mut by_test: BTreeMap<String, Links> = BTreeMap::new();
-    for row in rows {
-        let (test_file, symbol_id, tested_file) = row?;
+    for (test_file, symbol_id, tested_file) in rows {
         let test_file = normalize_path_str(&test_file);
         match symbol_id {
             None => {

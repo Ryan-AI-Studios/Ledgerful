@@ -66,7 +66,7 @@ ledgerful scan --pr main...HEAD --format text
     "unmapped": [],
     "mappedSample": [],
     "notes": [
-      "Structural test_mapping only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE); not line coverage",
+      "Structural test_mapping and script FILE_USE links only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE/FILE_USE); not line coverage",
       "LCOV COVERAGE mapping kind does not currently persist (DDL NOT NULL on test_symbol_id)"
     ]
   },
@@ -124,6 +124,8 @@ ledgerful scan --pr main...HEAD --format text
 | `unmapped` | array | Capped unmapped entries (`file`, optional `symbol`/`qualifiedName`, `mappingKind: "none"`). |
 | `mappedSample` | array | Up to **5** mapped samples by covering count (`mappingKind: "symbol"` \| `"file"`). |
 | `notes` | array of strings | Always includes structural-only + LCOV COVERAGE ceiling honesty. |
+
+Since 0833 a JavaScript or TypeScript test file that uses a file's code outside any named function also counts as a test of that file (`FILE_USE`), also when `test_mapping` is empty.
 
 **Honesty:** this is **not** line coverage. LCOV `COVERAGE` mapping kind does not currently persist (DDL `test_symbol_id NOT NULL`). Do not invent coverage percentages or treat `unavailable` as a merge block. Empty mapped lists / `unavailable` / `empty_mapping` are **not** “fully covered.”
 

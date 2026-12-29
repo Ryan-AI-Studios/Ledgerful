@@ -435,7 +435,7 @@ fn pr_scan_golden_output_matches_fixture() {
             "mappedSample": [],
             "notes": [
                 "LCOV COVERAGE mapping kind does not currently persist (DDL NOT NULL on test_symbol_id)",
-                "Structural test_mapping only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE); not line coverage"
+                "Structural test_mapping and script FILE_USE links only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE/FILE_USE); not line coverage"
             ]
         },
         "affectedFlows": {
