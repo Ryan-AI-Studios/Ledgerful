@@ -13,7 +13,7 @@ use crate::index::languages::python::{
     SelfClasses, capture_names, parameter_names, read_self_classes, target_names,
 };
 use crate::index::languages::typescript::{ScriptClasses, select_ts_language};
-use crate::index::module_exports::suppresses;
+use crate::index::module_exports::{GIVEN_MEMBER, suppresses};
 use crate::index::resolve::{Family, Hidden, Made, ModuleRef, file_family};
 use std::cell::OnceCell;
 use std::cmp::Reverse;
@@ -375,6 +375,25 @@ impl<'c> Receivers<'c> {
             })
     }
 
+    /// Whether `X` of `X.name` in a script surely means the function or class
+    /// `X` that the file declares (0846). `has` says whether the file has a row
+    /// of that name, so that no other file is read for this.
+    pub(crate) fn declares(&self, call: &CallEdge, has: impl FnOnce(&str) -> bool) -> bool {
+        let Some((name, _)) = call.callee_name.split_once('.') else {
+            return false;
+        };
+        if !has(&format!("{GIVEN_MEMBER}{}", call.callee_name)) {
+            return false;
+        }
+        let Some(at) = call.at else {
+            return false;
+        };
+        self.read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()
+            .is_some_and(|scopes| !scopes.python && scopes.declares(name, at))
+    }
+
     /// The imports that the class of a construction can be: `Kit` of `Kit()` in
     /// Python and of `new Kit()` in a script, `ns` of `new ns.Kit()`, or the
     /// base class of its mark. With whether a parameter or a local of a script
@@ -584,6 +603,22 @@ impl<'c> Scopes<'c> {
         Vec::new()
     }
 
+    /// Whether the nearest `name` around `at` is the one function or class of
+    /// the file.
+    fn declares(&self, name: &str, at: usize) -> bool {
+        if self.reassigned.contains(name) || self.twice.contains(name) {
+            return false;
+        }
+        let mut open = self.innermost(at);
+        while let Some(i) = open {
+            if let Some(bound) = self.scopes[i].names.get(name) {
+                return i == 0 && bound.own && bound.modules.is_empty() && bound.places.len() == 1;
+            }
+            open = self.scopes[i].parent;
+        }
+        false
+    }
+
     /// What `name` at `at` of a script surely is not (0818).
     fn hidden(&self, name: &str, at: usize) -> Hidden {
         let mut open = self.innermost(at);
@@ -598,6 +633,7 @@ impl<'c> Scopes<'c> {
                     // `Kit.prototype.name = ..` can add to an imported class.
                     class: !bound.own && (local || (bound.loaded && self.own.contains(name))),
                     loaded: bound.loaded,
+                    declared: false,
                 };
             }
             open = self.scopes[i].parent;

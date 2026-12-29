@@ -18,6 +18,17 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A folder `spec` alone does not make a test (0846)
+
+Before, every file below any folder `spec` was a test. So product code such as `spec/pricing.js` read `low`, was suggested as a test to run and could not be linked from code outside tests. Now a file below `spec` is a test only by its name or by a folder of test helpers, and for Rust, Go, Python, C and C++ files the folder says nothing. The rule is in `docs/Features.md`, "A `spec` folder".
+
+- **Known loss:** a test such as `spec/foo.js`, whose name does not say that it is one, is product code now. Its changes are judged as product code, it is no test to run, and its calls no longer count as those of a test. Name it `foo.spec.js` or `fooSpec.js`.
+- `ledgerful index --incremental` makes the stored rows of an older index again. The new `RESOLVE_RULES` marks its call graph `incomplete` until then, and the links to tests are built again by every such run.
+
+### `X.name = Y` links the calls of `X.name` to `Y` (0846)
+
+In JavaScript and TypeScript, after `Card.Header = Header;` a `<Card.Header />`, `Card.Header()` or `new Card.Header()` that had no target is now a call of `Header`. A changed `Header` names more users, so `riskLevel` can be higher and `dead-code` can name fewer functions. `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). No migration and no `schemaVersion` change. What is linked and what is not: `docs/Call-Resolution.md`, "A name written on a function or class".
+
 ### A method called on a variable names its class (0845)
 
 In TypeScript, JavaScript and Python, `kit.run()` after `kit = new Kit()` or `kit = Kit()` is now linked to `Kit.run`, and so is Python's `Kit().run()`. Before, such a call was stored as `kit.run` `UNRESOLVED`, and a change of `Kit.run` named no caller.

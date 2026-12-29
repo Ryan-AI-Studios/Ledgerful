@@ -28,8 +28,8 @@ pub(crate) use imports::{
 pub(crate) use imports::{join as join_path, python_bases, script_paths};
 pub use module_calls::{Made, ModuleRef};
 pub(crate) use module_calls::{
-    resolve_constructed, resolve_constructor, resolve_given, resolve_made, resolve_module_call,
-    resolve_super,
+    resolve_constructed, resolve_constructor, resolve_given, resolve_made, resolve_member,
+    resolve_module_call, resolve_super,
 };
 mod reach;
 pub use reach::{Around, Hidden, Reach, RustFacts};

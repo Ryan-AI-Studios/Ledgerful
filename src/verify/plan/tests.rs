@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 mod jest;
 mod mocha;
 mod no_known_test;
+mod node_mirror;
 
 fn empty_packet() -> ImpactPacket {
     ImpactPacket {
@@ -12204,7 +12205,7 @@ fn node_running_full(trigger: &str) -> String {
 
 fn node_no_test_trigger(list: &str) -> String {
     format!(
-        "no test file found beside changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder): {list}"
+        "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder or in the matching folder under test/, where <name>.spec.js and <name>.js count too): {list}"
     )
 }
 
@@ -12410,7 +12411,6 @@ fn node_fast_naming_forms_and_negative_names_table() {
         "src/a.test.jsx",
         "src/a.test.ts",
         "src/a.js.test.js",
-        "test/a.test.js",
     ] {
         let (_tmp, root) = node_fixture(&["src/a.js", sibling]);
         let plan = node_plan(&root, vec![node_change("src/a.js")]);

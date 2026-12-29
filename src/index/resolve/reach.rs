@@ -99,6 +99,9 @@ pub struct Hidden {
     pub class: bool,
     /// A module gives it, in a form that is not followed, as `require('./x') || {}`.
     pub loaded: bool,
+    /// Not a "not": it surely is the function or class that the file declares.
+    /// Read only for an `X.name` that the file has a row of (0846).
+    pub declared: bool,
 }
 
 impl<'a> Reach<'a> {

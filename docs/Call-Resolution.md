@@ -422,6 +422,34 @@ A file is read for this only when the project has a method of the called name. `
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
+### A name written on a function or class (0846)
+
+After `Card.Header = Header;`, the calls `Card.Header()`, `<Card.Header />` and
+`new Card.Header()` are calls of `Header`. `Card` can be the function or class of the calling
+file, or one that it imports, also through files that pass it on. No symbol is made for
+`Card.Header`: the symbols of a project and their counts stay, and `Header` has more callers.
+Only a call that was `UNRESOLVED` can change.
+
+**The assignment.** It stands by itself at the top of its file: not in a function, not in a
+block, and not as a part of another expression. `Card` is a function or a class that the file
+declares, by the rules of [a method written on a prototype](#a-method-written-on-a-prototype-0815).
+`Card.Header` is assigned once in the file, and `Card` has no method or static field `Header`
+of its own. `Header` is a plain name that is declared once, is assigned nowhere, and is one
+function or class of the file, or one import. An imported `Header` is followed as any import,
+also through files that pass it on, with the same limit of 8 files, so a circle of files ends.
+
+**What is linked.** A function is linked from every form above. A class is linked only by
+`new Card.Header()`, to its constructor, when it surely declares one, as for `new Kit()`.
+`<Card.Header />` of a class is not linked, as `<Kit />` of a class is not. A value use such as
+`register(Card.Header)` is linked where it is for `Card.Header = function () {}`: only when
+`Card` is a module to the calling file, as after `const Card = require('./card')`.
+
+**Never a guess.** A namesake `Header` in another file is never chosen. Not read:
+`Object.assign(Card, { Header })`, `Card.x = other.y`, `Card['Header'] = Header`,
+`static Header = Header`, an assignment inside a function or a block with a condition, a
+`Card` that a call makes (`memo(..)`, `forwardRef(..)`), a `Card` that the assigning file
+imports, an alias of `Card`, and `ns.Card.Header` through a namespace.
+
 ### `this.name()` and `super.name()` (0816)
 
 In TypeScript and JavaScript `this.name(..)` and `this.#name(..)` go to the method `name` of

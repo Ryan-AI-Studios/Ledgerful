@@ -3,9 +3,10 @@
 //! under `test/`. Selection reads names, never file content.
 
 use super::{
-    Host, NodePath, REMEDY, SCRIPT_EXTS, TEST_TIMEOUT_SECS, backslash_name, classify_path,
-    directory_of, file_name, folder_arg, folder_files, in_nested_package, join_dir, listed,
-    normalize_utf8_path, real_directory, script_stem,
+    Host, Listings, NodePath, REMEDY, SCRIPT_EXTS, TEST_TIMEOUT_SECS, UNLISTABLE_MIRRORS,
+    backslash_name, classify_path, directory_of, file_name, in_nested_package, join_dir,
+    list_sources_and_mirrors, listed, mirror_directory, normalize_utf8_path, real_directory,
+    script_stem,
 };
 use crate::impact::packet::ImpactPacket;
 use crate::util::spelling::spelled_on_disk;
@@ -14,7 +15,7 @@ use crate::verify::plan::deno::{
     MAX_ARG_BYTES, has_only_normal_components, is_regular_file_within,
 };
 use crate::verify::runner_evidence::{MOCHA_ENTRY, MOCHA_FLAGS, is_safe_path, mocha_project_gate};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -108,42 +109,6 @@ fn mocha_sibling_names(stem: &str) -> Vec<String> {
     names
 }
 
-/// `test/<dir>`, with one leading `src` or `lib` folder left out.
-fn mirror_directory(dir: &str) -> String {
-    let rest = match dir.split_once('/') {
-        Some(("src" | "lib", rest)) => rest,
-        None if matches!(dir, "src" | "lib") => "",
-        _ => dir,
-    };
-    if rest.is_empty() {
-        "test".to_string()
-    } else {
-        format!("test/{rest}")
-    }
-}
-
-/// The files of a mirror folder whose every segment is spelled as on disk: a
-/// lookup alone would take `Test` for `test` on Windows. A missing folder or a
-/// link has none; `None` when a folder cannot be listed.
-fn mirror_files(root: &Path, dir: &str) -> Option<BTreeSet<String>> {
-    let mut current = root.to_path_buf();
-    for segment in dir.split('/') {
-        let mut is_folder = false;
-        for entry in std::fs::read_dir(&current).ok()? {
-            let entry = entry.ok()?;
-            if entry.file_name() == *segment {
-                is_folder = entry.file_type().ok()?.is_dir();
-                break;
-            }
-        }
-        if !is_folder {
-            return Some(BTreeSet::new());
-        }
-        current.push(segment);
-    }
-    folder_files(root, dir)
-}
-
 /// `path` spelled as on disk. After a rename that only changes letter case, Git
 /// on Windows still reports the old spelling, and the same file must not be
 /// selected twice. For a deleted file only the folder is looked up. The path
@@ -212,42 +177,16 @@ pub(super) fn plan_mocha_steps(
         "changed file(s) in a folder named test that are not named like a Mocha test file (<name>.test.js, <name>.spec.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs), so fast scope cannot tell a test from a helper or fixture",
     )?;
 
-    let mut listings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut unreadable: BTreeSet<String> = BTreeSet::new();
-    let mut unreadable_mirrors: BTreeSet<String> = BTreeSet::new();
-    for source in &collected.sources {
-        let dir = directory_of(source.as_str());
-        match folder_files(&root, dir) {
-            Some(names) => {
-                listings.insert(dir.to_string(), names);
-            }
-            None => {
-                unreadable.insert(folder_arg(dir));
-            }
-        }
-        let mirror = mirror_directory(dir);
-        if listings.contains_key(&mirror) {
-            continue;
-        }
-        match mirror_files(&root, &mirror) {
-            Some(names) => {
-                if !in_nested_package(&root, &mirror) {
-                    listings.insert(mirror, names);
-                }
-            }
-            None => {
-                unreadable_mirrors.insert(folder_arg(&mirror));
-            }
-        }
-    }
+    let Listings {
+        folders: listings,
+        unreadable,
+        unreadable_mirrors,
+    } = list_sources_and_mirrors(&root, &collected.sources);
     refuse_listed(
         &unreadable,
         "changed Node folder(s) not found or not readable on disk",
     )?;
-    refuse_listed(
-        &unreadable_mirrors,
-        "matching test folder(s) that could not be listed",
-    )?;
+    refuse_listed(&unreadable_mirrors, UNLISTABLE_MIRRORS)?;
 
     let mut selected: BTreeSet<String> = collected
         .tests

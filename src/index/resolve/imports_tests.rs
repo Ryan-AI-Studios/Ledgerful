@@ -543,7 +543,7 @@ fn a_file_goes_before_a_folder_only_beside_it() {
 
 #[test]
 fn a_file_of_the_tests_is_no_target_of_other_code() {
-    for helper in ["__tests__/helpers.ts", "spec/helpers.ts", "src/a.test.ts"] {
+    for helper in ["__tests__/helpers.ts", "spec/support/a.ts", "src/a.test.ts"] {
         let project: [File; 2] = [(helper, "", &["get"]), ("src/page.ts", "", &[])];
         assert_eq!(
             call(&project, "src/page.ts", "get"),
