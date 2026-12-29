@@ -403,11 +403,16 @@ goes to the only method `run` of the project. Not linked:
   (`self.run = ..`); a class with a written `metaclass=`, or with a decorator other than
   `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final`
   or `typing.final`;
-- a `Kit` that is a function, a parameter or a local;
+- a `Kit` that is a function, a parameter or a local, or a Python class whose name the module
+  binds again;
 - `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories;
 - a parameter or field with a type (`kit: Kit`, `this.kit.run()`, `self.kit.run()`);
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
+
+Not seen: `setattr`, `Object.assign`, `Object.defineProperty`, a Python `type Kit = ..`
+alias, and a `__new__` that returns another object. A class with `__new__` keeps its link, as
+most of them, such as singletons, return their own.
 
 `Kit().run()` in Python keeps the answer that it had before when its class or method is not
 sure; that rule goes by the name `run` alone.

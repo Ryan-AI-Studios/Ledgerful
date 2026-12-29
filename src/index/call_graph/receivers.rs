@@ -260,7 +260,12 @@ impl<'c> Receivers<'c> {
             None if python => (None, call.callee_name.as_str()),
             _ => return None,
         };
-        if (!python && !self.content.contains("new ")) || !has_method(method) {
+        let constructs = || {
+            ["new ", "new\n", "new\r", "new\t"]
+                .iter()
+                .any(|word| self.content.contains(word))
+        };
+        if (!python && !constructs()) || !has_method(method) {
             return None;
         }
         let scopes = self
@@ -296,10 +301,7 @@ impl<'c> Receivers<'c> {
     /// The class above `class` of the file that `this.name` or `self.name` in it
     /// would reach (0816, 0823), by the same rules.
     fn above(&self, made: &mut Made, scopes: &Scopes<'c>, class: &str, made_at: usize) {
-        // A private name is of its own class only.
-        if made.method.starts_with('#') || made.method.starts_with("__") {
-            return;
-        }
+        // The marks know which names are private, to the class only.
         let mark = if scopes.python {
             self.python_classes
                 .get_or_init(|| read_self_classes(self.content))
@@ -515,9 +517,10 @@ impl<'c> Scopes<'c> {
                     let from = self.find(name, at);
                     return (!from.is_empty()).then_some((None, from));
                 }
-                // Python's rows of the file say whether it is a plain class.
+                // Python's rows of the file say whether it is a plain class. They
+                // do not see `:=` or `except .. as` of the name.
                 let own = if self.python {
-                    i == 0
+                    i == 0 && bound.places.len() == 1
                 } else {
                     bound.own
                         && !bound.loaded
@@ -948,6 +951,8 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     let mut names = Vec::new();
                     target_names(alias, content, &mut names);
                     walk.others(scope, names, at);
+                    // `with .. as kit.run`
+                    patched_python(walk, alias);
                 }
             }
             "case_clause" => {
@@ -1133,46 +1138,59 @@ fn patched_python(walk: &mut Walk<'_>, target: Node) {
     let content = walk.content;
     let mut nodes = vec![target];
     while let Some(node) = nodes.pop() {
-        match node.kind() {
-            "attribute" => {
-                if let Some(object) = node.child_by_field_name("object")
-                    && let Some(attribute) = node.child_by_field_name("attribute")
-                    && object.kind() == "identifier"
-                {
-                    let patched = (text(object, content), text(attribute, content));
-                    walk.objects.patched.insert(patched);
-                }
+        // By the fields, as the target of `as` can have another kind.
+        if let Some(object) = node.child_by_field_name("object")
+            && let Some(attribute) = node.child_by_field_name("attribute")
+        {
+            if object.kind() == "identifier" {
+                let patched = (text(object, content), text(attribute, content));
+                walk.objects.patched.insert(patched);
             }
-            "identifier" | "subscript" => {}
-            _ => nodes.extend(parts(node)),
+        } else if !matches!(node.kind(), "identifier" | "subscript") {
+            nodes.extend(parts(node));
         }
     }
 }
 
-/// The `name.member` or `name['member']` that a script assigns, and a name that
-/// it assigns as `(name as T)` (0845).
+/// The `name.member` or `name['member']` that a script assigns, also in a
+/// destructuring pattern, and a name that it assigns as `(name as T)` (0845).
 fn patched_script(walk: &mut Walk<'_>, target: Node) {
     let content = walk.content;
-    let target = unwrapped(target);
-    if target.kind() == "identifier" {
-        walk.objects.dropped.insert(text(target, content));
-        return;
-    }
-    let member = match target.kind() {
-        "member_expression" => target
-            .child_by_field_name("property")
-            .map(|property| text(property, content)),
-        "subscript_expression" => target
-            .child_by_field_name("index")
-            .and_then(|index| string_of(index, content)),
-        _ => None,
-    };
-    if let Some(member) = member
-        && let Some(object) = target.child_by_field_name("object")
-    {
-        let object = unwrapped(object);
-        if object.kind() == "identifier" {
-            walk.objects.patched.insert((text(object, content), member));
+    let mut nodes = vec![target];
+    while let Some(node) = nodes.pop() {
+        let node = unwrapped(node);
+        let member = match node.kind() {
+            "identifier" => {
+                walk.objects.dropped.insert(text(node, content));
+                None
+            }
+            "member_expression" => node
+                .child_by_field_name("property")
+                .map(|property| text(property, content)),
+            "subscript_expression" => node
+                .child_by_field_name("index")
+                .and_then(|index| string_of(index, content)),
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
+                nodes.extend(parts(node));
+                None
+            }
+            "pair_pattern" => {
+                nodes.extend(node.child_by_field_name("value"));
+                None
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                nodes.extend(node.child_by_field_name("left"));
+                None
+            }
+            _ => None,
+        };
+        if let Some(member) = member
+            && let Some(object) = node.child_by_field_name("object")
+        {
+            let object = unwrapped(object);
+            if object.kind() == "identifier" {
+                walk.objects.patched.insert((text(object, content), member));
+            }
         }
     }
 }
@@ -1233,7 +1251,11 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                             walk.others(function, names, at);
                         }
                         Some(_) => walk.others(inside.0, names, at),
-                        None => walk.reassigned.extend(names),
+                        // `for (kit.run of xs)` (0845).
+                        None => {
+                            walk.reassigned.extend(names);
+                            patched_script(walk, left);
+                        }
                     }
                 }
             }
@@ -1888,6 +1910,8 @@ mod tests {
             "def g():\n    global kit\n",
             "kit.run = other\n",
             "kit.run, a = x\n",
+            "try:\n    pass\nexcept* E as kit:\n    pass\n",
+            "with ctx() as kit.run:\n    pass\n",
         ] {
             let content = top(more);
             assert_eq!(held("a.py", &content), "-", "{content}");
@@ -1943,6 +1967,10 @@ mod tests {
             "var kit = x;",
             "kit.run = other;",
             "kit['run'] = other;",
+            "({ run: kit.run } = obj);",
+            "[kit.run] = xs;",
+            "[a, ...kit.run] = xs;",
+            "for (kit.run of xs) {}",
         ] {
             let content = top(more);
             assert_eq!(held("a.ts", &content), "-", "{content}");
@@ -1961,6 +1989,30 @@ mod tests {
             "{ const kit = new Kit(); }\n@kit.run();\n",
         ] {
             assert_eq!(held("a.ts", content), "-", "{content}");
+        }
+    }
+
+    /// Whether `Kit` at `@` is surely a class that the file declares (0845).
+    fn own_class(content: &str) -> bool {
+        let at = content.find('@').unwrap();
+        let content = content.replacen('@', "", 1);
+        read("a.py", &content).is_some_and(|scopes| {
+            scopes
+                .class_at("Kit", at)
+                .is_some_and(|(own, _)| own.is_some())
+        })
+    }
+
+    #[test]
+    fn a_python_class_whose_name_the_module_binds_again() {
+        let class = "class Kit:\n    pass\n";
+        assert!(own_class(&format!("{class}@Kit()\n")));
+        for more in [
+            "(Kit := make())\n",
+            "try:\n    pass\nexcept E as Kit:\n    pass\n",
+        ] {
+            let content = format!("{class}{more}@Kit()\n");
+            assert!(!own_class(&content), "{content}");
         }
     }
 }

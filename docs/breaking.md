@@ -23,7 +23,7 @@ This document tracks dependency and project-level compatibility concerns for the
 In TypeScript, JavaScript and Python, `kit.run()` after `kit = new Kit()` or `kit = Kit()` is now linked to `Kit.run`, and so is Python's `Kit().run()`. Before, such a call was stored as `kit.run` `UNRESOLVED`, and a change of `Kit.run` named no caller.
 
 - A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
-- A Python `Kit().run()` that was `AMBIGUOUS`, or linked to another `run` of the calling file, now goes to the `run` of `Kit`.
+- A Python `Kit().run()` that was `AMBIGUOUS`, or linked to another `run`, now goes to the `run` of `Kit`.
 - `ledgerful index --incremental` reads the script and Python files of an older index once more. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
 
 What is linked and what is not: `docs/Call-Resolution.md`, "A method called on a variable".

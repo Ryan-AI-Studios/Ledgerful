@@ -161,19 +161,192 @@ const APP_TS: &str = "import { Kit, Getter } from './kit';\n\
     export function based() { const kit = new Based(); kit.run(); }\n\
     export function getter() { const kit = new Getter(); kit.run(); }\n\
     export function shadow(Shade: any) { const kit = new Shade(); kit.run(); }\n\
-    export function external() { const kit = new External(); kit.run(); }\n";
+    export function external() { const kit = new External(); kit.run(); }\n\
+    export function typed(kit: Kit) { kit.run(); }\n\
+    export class Holder { kit: Kit = new Kit(); go() { this.kit.run(); } }\n";
+
+/// The only `new` of the file is followed by a line break.
+const NEWLINE_JS: &str =
+    "class Line { run() {} }\nfunction line() { const kit = new\n\tLine(); kit.run(); }\n";
 
 /// A file that imports nothing.
 const ALONE_JS: &str = "class Alone { run() {} }\n\
     function alone() { const kit = new Alone(); kit.run(); }\n";
 
-const TS_LINKS: [&str; 6] = [
+const TS_LINKS: [&str; 7] = [
     "alone.js:alone -> alone.js:Alone.run",
     "app.ts:based -> kit.ts:Kit.run",
     "app.ts:child -> app.ts:Own.run",
     "app.ts:own -> app.ts:Own.run",
     "app.ts:plain -> kit.ts:Kit.run",
     "app.ts:renamed -> kit.ts:Kit.run",
+    "newline.js:line -> newline.js:Line.run",
+];
+
+/// A file without any import.
+const ALONE_PY: &str = r#"class Alone:
+    def run(self):
+        pass
+
+
+def alone():
+    item = Alone()
+    item.run()
+"#;
+
+/// The decorators that keep the methods, and a dunder of the class above.
+const ALLOWED_PY: &str = r#"import dataclasses
+import functools
+import typing
+from functools import total_ordering
+from typing import final
+
+
+@dataclasses.dataclass(frozen=True)
+class Frozen:
+    def run(self):
+        pass
+
+
+@total_ordering
+class Ordered:
+    def run(self):
+        pass
+
+
+@functools.total_ordering
+class Sorting:
+    def run(self):
+        pass
+
+
+@final
+class Last:
+    def run(self):
+        pass
+
+
+@typing.final
+class Sealed:
+    def run(self):
+        pass
+
+
+class Base:
+    def __enter__(self):
+        return self
+
+
+class Child(Base):
+    pass
+
+
+def frozen():
+    item = Frozen()
+    item.run()
+
+
+def ordered():
+    item = Ordered()
+    item.run()
+
+
+def sorting():
+    item = Sorting()
+    item.run()
+
+
+def last():
+    item = Last()
+    item.run()
+
+
+def sealed():
+    item = Sealed()
+    item.run()
+
+
+def enter():
+    item = Child()
+    item.__enter__()
+"#;
+
+/// Nothing here is linked.
+const REFUSED_PY: &str = r#"from bare import Bare
+
+
+class Registered(metaclass=Registry):
+    def run(self):
+        pass
+
+
+class Nest:
+    class run:
+        pass
+
+
+class Assigned:
+    run = print
+
+
+class Real:
+    def run(self):
+        pass
+
+
+def meta():
+    item = Registered()
+    item.run()
+
+
+def nest():
+    item = Nest()
+    item.run()
+
+
+def assigned():
+    item = Assigned()
+    item.run()
+
+
+def build():
+    pass
+
+
+def function():
+    item = build()
+    item.run()
+
+
+def parameter(Real):
+    item = Real()
+    item.run()
+
+
+def local():
+    Real = make()
+    item = Real()
+    item.run()
+
+
+def bare():
+    item = Bare()
+    item.run()
+
+
+class Holder:
+    def go(self):
+        self.kit.run()
+"#;
+
+const EDGE_LINKS: [&str; 7] = [
+    "allowed.py:enter -> allowed.py:Base.__enter__",
+    "allowed.py:frozen -> allowed.py:Frozen.run",
+    "allowed.py:last -> allowed.py:Last.run",
+    "allowed.py:ordered -> allowed.py:Ordered.run",
+    "allowed.py:sealed -> allowed.py:Sealed.run",
+    "allowed.py:sorting -> allowed.py:Sorting.run",
+    "alone.py:alone -> alone.py:Alone.run",
 ];
 
 fn write(root: &Path, path: &str, content: &str) {
@@ -214,7 +387,7 @@ fn rows(root: &Path, sql: &str) -> Vec<String> {
     rows
 }
 
-/// `file:caller -> file:callee` of every link to a `run`.
+/// `file:caller -> file:callee` of every link to a `run` or `__enter__`.
 fn links(root: &Path) -> Vec<String> {
     rows(
         root,
@@ -225,7 +398,7 @@ fn links(root: &Path) -> Vec<String> {
          JOIN project_files f ON f.id = e.caller_file_id \
          JOIN project_symbols c ON c.id = e.callee_symbol_id \
          JOIN project_files g ON g.id = e.callee_file_id \
-         WHERE c.symbol_name = 'run'",
+         WHERE c.symbol_name IN ('run', '__enter__')",
     )
 }
 
@@ -251,8 +424,21 @@ fn a_variable_of_a_script_calls_the_method_of_its_class__slow() {
         ("kit.ts", KIT_TS),
         ("app.ts", APP_TS),
         ("alone.js", ALONE_JS),
+        ("newline.js", NEWLINE_JS),
     ]);
     assert_eq!(links(&root), TS_LINKS);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn the_edges_of_a_python_class_that_is_or_is_not_followed__slow() {
+    let (_tmp, root) = project(&[
+        ("alone.py", ALONE_PY),
+        ("allowed.py", ALLOWED_PY),
+        ("refused.py", REFUSED_PY),
+        ("bare.py", "class Bare:\n    pass\n"),
+    ]);
+    assert_eq!(links(&root), EDGE_LINKS);
 }
 
 #[test]
@@ -273,11 +459,22 @@ fn an_incremental_index_links_as_a_full_one_after_the_class_changed__slow() {
     let app = "from kit import Kit\n\ndef go():\n    kit = Kit()\n    kit.run()\n";
     let plain = "class Kit:\n    def run(self):\n        pass\n";
     let wrapped = format!("@register\n{plain}");
+    let without = "class Kit:\n    def stop(self):\n        pass\n";
     let linked = ["app.py:go -> kit.py:Kit.run"];
-    let (_tmp, root) = project(&[("kit.py", &wrapped), ("app.py", app)]);
+    let (_tmp, root) = project(&[
+        ("kit.py", &wrapped),
+        ("app.py", app),
+        ("other.py", OTHER_PY),
+    ]);
     assert_eq!(links(&root), Vec::<String>::new());
 
-    for (content, expected) in [(plain, &linked[..]), (wrapped.as_str(), &[][..])] {
+    for (content, expected) in [
+        (plain, &linked[..]),
+        (wrapped.as_str(), &[][..]),
+        (plain, &linked[..]),
+        (without, &[][..]),
+        (plain, &linked[..]),
+    ] {
         write(&root, "kit.py", content);
         ledgerful(&root, &["index", "--incremental"]);
         assert_eq!(links(&root), expected, "incremental: {content}");
