@@ -173,13 +173,15 @@ const TAB_JS: &str =
 const ALONE_JS: &str = "class Alone { run() {} }\n\
     function alone() { const kit = new Alone(); kit.run(); }\n";
 
-const TS_LINKS: [&str; 7] = [
+const TS_LINKS: [&str; 9] = [
     "alone.js:alone -> alone.js:Alone.run",
+    "app.ts:Holder.go -> kit.ts:Kit.run",
     "app.ts:based -> kit.ts:Kit.run",
     "app.ts:child -> app.ts:Own.run",
     "app.ts:own -> app.ts:Own.run",
     "app.ts:plain -> kit.ts:Kit.run",
     "app.ts:renamed -> kit.ts:Kit.run",
+    "app.ts:typed -> kit.ts:Kit.run",
     "tab.js:line -> tab.js:Line.run",
 ];
 

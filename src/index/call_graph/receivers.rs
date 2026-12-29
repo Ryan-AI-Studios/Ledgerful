@@ -21,6 +21,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
+mod fields;
+
 /// What a binding gives its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Imported {
@@ -67,14 +69,32 @@ enum Left {
     Nothing,
 }
 
-/// `name = Class(..)` of Python or `name = new Class(..)` of a script (0845).
+/// What says the class of a variable (0847).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A construction.
+    Made,
+    /// The written type of a variable.
+    Typed,
+    /// The written type of a parameter.
+    Parameter,
+}
+
+/// `name = Class(..)` of Python or `name = new Class(..)` of a script (0845),
+/// or a name with a written type (0847).
 #[derive(Debug, Clone, Copy)]
 struct Construction<'c> {
     class: &'c str,
     /// Where the binding stands.
     at: usize,
-    /// Where the object is made.
+    /// Where the object is made, or the type written.
     made_at: usize,
+    /// Only code from here on has it: the body of the function of a parameter.
+    after: usize,
+    source: Source,
+    /// The written type and where, for `name: Kit = make()` of Python, whose
+    /// call can be that of a function.
+    or_type: Option<(&'c str, usize)>,
 }
 
 /// What a file says of the objects that it makes (0845).
@@ -92,6 +112,16 @@ struct Objects<'c> {
     /// Python's names under `global`, `nonlocal` or `del`, and a script's
     /// `(name as T) = ..`: no variable of theirs is followed.
     dropped: HashSet<&'c str>,
+    /// What says the class of a field, by where the class starts (0847).
+    fields: HashMap<(usize, &'c str), fields::Field<'c>>,
+    /// The classes of Python, by where they start.
+    classes: HashMap<usize, fields::ClassBody<'c>>,
+    /// `self.field.method = ..` and `this.field.method = ..`.
+    replaced: HashSet<(&'c str, &'c str)>,
+    /// The object of a call of a script that the callee does not keep, by where
+    /// the call starts and ends.
+    receivers: HashMap<(usize, usize), fields::Receiver<'c>>,
+    types: fields::TypeNames<'c>,
 }
 
 /// What one scope says of a name.
@@ -188,6 +218,8 @@ struct Scope<'c> {
     nonlocals: HashSet<&'c str>,
     /// `a` and `a.b` of `import a.b`.
     dotted: HashSet<&'c str>,
+    /// The first parameter of a method of Python (0847).
+    method: Option<fields::Method<'c>>,
 }
 
 impl Scope<'_> {
@@ -249,9 +281,11 @@ impl<'c> Receivers<'c> {
 
     /// The method that `call` calls on an object of a class that the code
     /// surely names: `kit.run()` after `kit = Kit()` or `const kit = new
-    /// Kit()`, and Python's `Kit().run()` (0845). The class is looked up where
-    /// the object is made. `has_method` says whether the project has a method
-    /// of the name; else the file is not read for this.
+    /// Kit()`, and Python's `Kit().run()` (0845), also `self.db.run()`,
+    /// `this.repo.run()` and a typed parameter (0847). The class is looked up
+    /// where the object is made or the type written. `has_method` says whether
+    /// the project has a method of the name; else the file is not read for
+    /// this.
     pub(crate) fn made(
         &self,
         call: &CallEdge,
@@ -270,12 +304,23 @@ impl<'c> Receivers<'c> {
             Family::Script => false,
             _ => return None,
         };
-        let (variable, method) = match call.callee_name.split_once('.') {
-            Some((variable, method)) if !method.contains('.') => (Some(variable), method),
-            // Python keeps `Kit().run()` as `run`.
-            None if python => (None, call.callee_name.as_str()),
-            _ => return None,
-        };
+        let callee = call.callee_name.as_str();
+        let bare = !callee.contains('.');
+        let method = callee.rsplit_once('.').map_or(callee, |(_, method)| method);
+        let variable = callee
+            .split_once('.')
+            .filter(|(_, rest)| !rest.contains('.'))
+            .map(|(variable, _)| variable);
+        let self_field = callee
+            .strip_prefix("self.")
+            .filter(|_| python)
+            .and_then(|rest| rest.split_once('.'))
+            .filter(|(_, rest)| !rest.contains('.'))
+            .map(|(field, _)| field);
+        // `this.repo.run()`, `client!.run()` and `this.repo?.run()`.
+        let kept_elsewhere = !python && ["this.", "!.", "?."].iter().any(|of| text.contains(of));
+        // Python keeps `Kit().run()` as `run`.
+        let may = variable.is_some() || self_field.is_some() || kept_elsewhere || (python && bare);
         // The grammar does not read a line break after `new`. Looked for once, as
         // a long file has many calls.
         let constructs = || {
@@ -283,27 +328,86 @@ impl<'c> Receivers<'c> {
                 .constructs
                 .get_or_init(|| self.content.contains("new ") || self.content.contains("new\t"))
         };
-        if !has_method(method) || (!python && !constructs()) {
+        let typed_script = || {
+            [".ts", ".tsx", ".mts", ".cts"]
+                .iter()
+                .any(|end| self.path.ends_with(end))
+        };
+        if !may || !has_method(method) || (!python && !typed_script() && !constructs()) {
             return None;
         }
         let scopes = self
             .read
             .get_or_init(|| read(self.path, self.content))
             .as_ref()?;
-        let (class, made_at) = match variable {
-            Some(variable) => {
-                let found = scopes.variable(variable, at)?;
-                if scopes.objects.patched.contains(&(variable, method)) {
-                    return None;
-                }
-                found
+        let span = (at, at + text.len());
+        let receiver = scopes.objects.receivers.get(&span).copied();
+        let mut made = match receiver {
+            Some(fields::Receiver::Field { class, name }) => {
+                self.on_field(scopes, class, name, method)?
             }
-            None => *scopes.objects.calls.get(&(at, at + text.len()))?,
+            Some(fields::Receiver::Name(name)) => self.on_variable(scopes, name, at, method)?,
+            None => match (self_field, variable) {
+                (Some(field), _) => self.on_self_field(scopes, at, field, method)?,
+                (None, Some(variable)) => self.on_variable(scopes, variable, at, method)?,
+                (None, None) if python && bare => {
+                    let &(class, made_at) = scopes.objects.calls.get(&span)?;
+                    let found = scopes.class_at(class, made_at)?;
+                    return self.method_on(scopes, class, found, made_at, method);
+                }
+                (None, None) => return None,
+            },
         };
+        // A callee of one name can already be linked by it.
+        made.late = bare;
+        Some(made)
+    }
+
+    /// The call of `method` on the object that the variable `name` holds at `at`.
+    fn on_variable(
+        &self,
+        scopes: &Scopes<'c>,
+        name: &str,
+        at: usize,
+        method: &str,
+    ) -> Option<Made> {
+        let held = scopes.variable(name, at)?;
+        if scopes.objects.patched.contains(&(name, method)) {
+            return None;
+        }
+        if held.source != Source::Made {
+            return self.on_type(scopes, held.class, held.made_at, method);
+        }
+        let made = scopes
+            .class_at(held.class, held.made_at)
+            .and_then(|found| self.method_on(scopes, held.class, found, held.made_at, method));
+        let Some((class, written)) = held.or_type else {
+            return made;
+        };
+        let typed = self.on_type(scopes, class, written, method);
+        match made {
+            Some(mut made) => {
+                made.otherwise = typed.map(Box::new);
+                Some(made)
+            }
+            None => typed,
+        }
+    }
+
+    /// The call of `method` on an object of the class `class`, of which
+    /// [`Scopes::class_at`] says `found` at `made_at`.
+    fn method_on(
+        &self,
+        scopes: &Scopes<'c>,
+        class: &str,
+        found: (Option<usize>, Vec<ModuleRef>),
+        made_at: usize,
+        method: &str,
+    ) -> Option<Made> {
         if scopes.objects.patched.contains(&(class, method)) {
             return None;
         }
-        let (declared_at, from) = scopes.class_at(class, made_at)?;
+        let (declared_at, from) = found;
         // The file replaces a method of a class from elsewhere. For one of its
         // own, the row of the file says it.
         if declared_at.is_none() && scopes.objects.prototyped.contains(&(class, method)) {
@@ -314,6 +418,9 @@ impl<'c> Receivers<'c> {
             own: declared_at.map(|_| class.to_string()),
             above: None,
             from,
+            typed: false,
+            late: false,
+            otherwise: None,
         };
         if let Some(declared_at) = declared_at {
             self.above(&mut made, scopes, class, (declared_at, made_at))?;
@@ -536,10 +643,7 @@ impl<'c> Scopes<'c> {
     /// surely holds at `at`: its nearest binding is that construction and the
     /// only binding of its scope (0845). A class body of Python is not read, and
     /// for code that runs there a name of it hides the ones around it.
-    fn variable(&self, name: &str, at: usize) -> Option<(&'c str, usize)> {
-        if self.objects.dropped.contains(name) || (!self.python && self.reassigned.contains(name)) {
-            return None;
-        }
+    fn variable(&self, name: &str, at: usize) -> Option<Construction<'c>> {
         let mut open = self.innermost(at);
         let mut in_function = false;
         while let Some(i) = open {
@@ -550,13 +654,20 @@ impl<'c> Scopes<'c> {
                 }
             } else if let Some((&key, bound)) = scope.names.get_key_value(name) {
                 let made = self.objects.variables.get(&(i, key))?;
+                // TypeScript checks what is assigned to a typed parameter.
+                let checked = !self.python && made.source == Source::Parameter;
+                let again = !self.python && self.reassigned.contains(name);
+                if !checked && (self.objects.dropped.contains(name) || again) {
+                    return None;
+                }
                 let only = bound.places.len() == 1
                     && bound.places[0].0 == made.at
                     && bound.modules.is_empty()
                     && bound.lifted_other.is_none();
                 // In the same run of the code, the object is made first.
                 let before = in_function || made.at < at;
-                return (only && before).then_some((made.class, made.made_at));
+                // A default value of a parameter does not see it.
+                return (only && before && at >= made.after).then_some(*made);
             }
             in_function |= scope.runs_later(at);
             open = scope.parent;
@@ -755,6 +866,11 @@ struct Walk<'c> {
     found: Vec<Found<'c>>,
     reassigned: HashSet<&'c str>,
     objects: Objects<'c>,
+    /// The `def`s of Python under `staticmethod` (`true`) or `classmethod`,
+    /// by where they start.
+    unbound: HashMap<usize, bool>,
+    /// The places of fields, given to their classes at the end.
+    raw: Vec<fields::Raw<'c>>,
 }
 
 impl<'c> Walk<'c> {
@@ -769,6 +885,7 @@ impl<'c> Walk<'c> {
             globals: HashSet::new(),
             nonlocals: HashSet::new(),
             dotted: HashSet::new(),
+            method: None,
         });
         self.scopes.len() - 1
     }
@@ -918,7 +1035,8 @@ impl<'c> Walk<'c> {
         }
         let mut order: Vec<usize> = (0..self.scopes.len()).collect();
         order.sort_unstable_by_key(|&i| (self.scopes[i].start, Reverse(self.scopes[i].end), i));
-        Scopes {
+        self.objects.types.finish();
+        let mut scopes = Scopes {
             scopes: self.scopes,
             order,
             reassigned: self.reassigned,
@@ -926,7 +1044,9 @@ impl<'c> Walk<'c> {
             twice,
             objects: self.objects,
             python,
-        }
+        };
+        fields::attribute(&mut scopes, self.raw);
+        scopes
     }
 }
 
@@ -956,6 +1076,8 @@ fn read<'c>(path: &str, content: &'c str) -> Option<Scopes<'c>> {
         found: Vec::new(),
         reassigned: HashSet::new(),
         objects: Objects::default(),
+        unbound: HashMap::new(),
+        raw: Vec::new(),
     };
     let root = tree.root_node();
     let module = walk.open(root, None, Kind::Module);
@@ -991,12 +1113,14 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     let names = parameter_names(parameters, content);
                     walk.others(inside, names, at);
                 }
+                fields::python_function(walk, node, scope, inside);
             }
             "class_definition" => {
                 if let Some(name) = node.child_by_field_name("name") {
                     walk.bind(scope, text(name, content), To::Other, at);
                 }
                 inside = walk.open(node, Some(scope), Kind::Class);
+                fields::python_class(walk, node, inside);
             }
             "list_comprehension"
             | "set_comprehension"
@@ -1004,10 +1128,12 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
             | "generator_expression" => {
                 inside = walk.open(node, Some(scope), Kind::Block);
             }
+            "decorated_definition" => fields::python_decorated(walk, node),
             "import_statement" => import_python(walk, node, scope, until),
             "import_from_statement" => from_python(walk, node, scope, until),
             "assignment" => {
                 assignment_python(walk, node, scope, until == usize::MAX);
+                fields::python_assignment(walk, node, scope);
                 if let Some(left) = node.child_by_field_name("left") {
                     patched_python(walk, left);
                 }
@@ -1019,11 +1145,13 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     target_names(target, content, &mut names);
                     walk.objects.dropped.extend(names);
                     patched_python(walk, target);
+                    fields::python_unsure(walk, target, scope);
                 }
             }
             "augmented_assignment" | "for_statement" | "for_in_clause" => {
                 if let Some(left) = node.child_by_field_name("left") {
                     patched_python(walk, left);
+                    fields::python_unsure(walk, left, scope);
                     let mut names = Vec::new();
                     target_names(left, content, &mut names);
                     walk.others(scope, names, at);
@@ -1048,6 +1176,7 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     walk.others(scope, names, at);
                     // `with .. as kit.run`
                     patched_python(walk, alias);
+                    fields::python_unsure(walk, alias, scope);
                 }
             }
             "case_clause" => {
@@ -1192,6 +1321,9 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
             class: text(class, content),
             at: node.start_byte(),
             made_at: value.start_byte(),
+            after: 0,
+            source: Source::Made,
+            or_type: None,
         };
         walk.objects
             .variables
@@ -1301,8 +1433,8 @@ fn patched_script(walk: &mut Walk<'_>, target: Node) {
 /// Without recursion. With each node, its block and its function.
 fn walk_script(walk: &mut Walk<'_>, root: Node) {
     let content = walk.content;
-    let mut nodes = vec![(root, 0usize, 0usize)];
-    while let Some((node, block, function)) = nodes.pop() {
+    let mut nodes = vec![(root, 0usize, 0usize, fields::This::Other)];
+    while let Some((node, block, function, this)) = nodes.pop() {
         let at = node.start_byte();
         let mut inside = (block, function);
         let name = node.child_by_field_name("name");
@@ -1334,6 +1466,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                         walk.others(scope, names, at);
                     }
                 }
+                fields::script_parameters(walk, node, scope);
             }
             "statement_block" | "switch_body" | "for_statement" => {
                 inside.0 = walk.open(node, Some(block), Kind::Block);
@@ -1399,11 +1532,12 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
             }
             _ => {}
         }
+        fields::script_node(walk, node, this, block);
         let mut cursor = node.walk();
-        nodes.extend(
-            node.named_children(&mut cursor)
-                .map(|child| (child, inside.0, inside.1)),
-        );
+        nodes.extend(node.named_children(&mut cursor).map(|child| {
+            let this = fields::this_inside(node, child, this);
+            (child, inside.0, inside.1, this)
+        }));
     }
 }
 
@@ -1443,11 +1577,19 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                 if name.kind() == "identifier"
                     && let Some((class, made_at)) = value.and_then(|value| new_of(value, content))
                 {
-                    let made = Construction { class, at, made_at };
+                    let made = Construction {
+                        class,
+                        at,
+                        made_at,
+                        after: 0,
+                        source: Source::Made,
+                        or_type: None,
+                    };
                     walk.objects
                         .variables
                         .insert((scope, text(name, content)), made);
                 }
+                fields::script_variable(walk, declarator, scope);
                 let given = given(value, content);
                 for name in pattern_names(name, content) {
                     walk.bind(scope, name, To::Value(given.clone()), at);
@@ -1967,7 +2109,7 @@ mod tests {
                 }
                 scopes
                     .variable("kit", at)
-                    .map(|(class, _)| class.to_string())
+                    .map(|made| made.class.to_string())
             })
             .unwrap_or_else(|| "-".to_string())
     }

@@ -55,6 +55,7 @@ mod cli_dx7_config_hints;
 mod cli_env_reasons;
 mod cli_export_provenance;
 mod cli_federate;
+mod cli_field_methods;
 mod cli_file_uses;
 mod cli_function_forms;
 mod cli_gate;

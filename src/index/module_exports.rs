@@ -14,6 +14,9 @@
 //! - `class <name>`: also a class of Python (0822);
 //! - `other`: a value that is no function.
 //!
+//! A row [`GIVEN_TYPE`] with an exported name gives the name of the interface
+//! of the file behind it, which only a written type follows (0847).
+//!
 //! A row [`GIVEN_CTOR`] with a name says that the class of this name surely
 //! declares its constructor, see [`constructors`] (0822).
 //!
@@ -56,6 +59,9 @@ pub(crate) const GIVEN_ITSELF: &str = "#itself";
 pub(crate) const GIVEN_CTOR: &str = "#ctor:";
 pub(crate) const GIVEN_OBJECT: &str = "#obj:";
 pub(crate) const GIVEN_MEMBER: &str = "#member:";
+/// An exported interface of a script that declares a method, with its own name
+/// (0847).
+pub(crate) const GIVEN_TYPE: &str = "#type:";
 /// The kind of these rows.
 const KIND: &str = "given_out";
 
@@ -109,6 +115,13 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         row(format!("{GIVEN_NAME}{name}"), lines.join("\n"))
     }));
     rows.extend(itself.map(|line| row(GIVEN_ITSELF.to_string(), line)));
+    if !python {
+        rows.extend(
+            interfaces(root, content)
+                .into_iter()
+                .map(|(exported, local)| row(format!("{GIVEN_TYPE}{exported}"), local.to_string())),
+        );
+    }
     rows.extend(
         members
             .into_iter()
@@ -139,6 +152,76 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
             .map(|name| row(format!("{GIVEN_CTOR}{name}"), String::new())),
     );
     rows
+}
+
+/// The interfaces with a method that a script exports, each with the name under
+/// which it does and its own name (0847).
+fn interfaces<'c>(root: Node, content: &'c str) -> BTreeMap<&'c str, &'c str> {
+    let mut found = BTreeMap::new();
+    if !content.contains("interface") {
+        return found;
+    }
+    let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or_default();
+    let mut cursor = root.walk();
+    let statements: Vec<Node> = root.named_children(&mut cursor).collect();
+    let mut declared = BTreeSet::new();
+    let mut exported: Vec<(&'c str, &'c str)> = Vec::new();
+    for statement in statements {
+        let exports = statement.kind() == "export_statement";
+        let mut cursor = statement.walk();
+        let default = statement
+            .children(&mut cursor)
+            .any(|child| child.kind() == "default");
+        let declaration = if exports {
+            statement.child_by_field_name("declaration")
+        } else {
+            Some(statement)
+        };
+        if let Some(declaration) = declaration
+            && declaration.kind() == "interface_declaration"
+            && let Some(name) = declaration.child_by_field_name("name")
+            && let Some(body) = declaration.child_by_field_name("body")
+        {
+            let mut cursor = body.walk();
+            if body
+                .named_children(&mut cursor)
+                .any(|member| member.kind() == "method_signature")
+            {
+                let name = text(name);
+                declared.insert(name);
+                if exports {
+                    exported.push((if default { "default" } else { name }, name));
+                }
+            }
+        }
+        if !exports || statement.child_by_field_name("source").is_some() {
+            continue;
+        }
+        // `export default I`.
+        if default && let Some(value) = statement.child_by_field_name("value") {
+            exported.push(("default", text(value)));
+        }
+        let mut cursor = statement.walk();
+        let clauses: Vec<Node> = statement
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "export_clause")
+            .collect();
+        for clause in clauses {
+            let mut cursor = clause.walk();
+            for specifier in clause.named_children(&mut cursor) {
+                if let Some(name) = specifier.child_by_field_name("name") {
+                    let alias = specifier.child_by_field_name("alias").unwrap_or(name);
+                    exported.push((text(alias), text(name)));
+                }
+            }
+        }
+    }
+    for (as_name, name) in exported {
+        if declared.contains(name) {
+            found.insert(as_name, name);
+        }
+    }
+    found
 }
 
 /// The statements that run when the module is imported: none inside a function

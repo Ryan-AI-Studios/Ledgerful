@@ -29,6 +29,17 @@ Before, every file below any folder `spec` was a test. So product code such as `
 
 In JavaScript and TypeScript, after `Card.Header = Header;` a `<Card.Header />`, `Card.Header()` or `new Card.Header()` that had no target is now a call of `Header`. A changed `Header` names more users, so `riskLevel` can be higher and `dead-code` can name fewer functions. `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). No migration and no `schemaVersion` change. What is linked and what is not: `docs/Call-Resolution.md`, "A name written on a function or class".
 
+### A method called on a field or a typed parameter names its class (0847)
+
+In Python, `self.db.fetch()` after `self.db = Database()` is now linked to `Database.fetch`. So is `this.repo.save()` in TypeScript and JavaScript after `private repo: Repo` or `this.repo = new Repo()`, and `client.get()` on a parameter or variable with a written type in Python and TypeScript. Before, these calls were stored `UNRESOLVED`, so a changed method did not name these callers.
+
+- A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
+- A written type of an interface, a `Protocol` or an abstract class links to the method of that type, not to the methods of the classes that implement it.
+- Only calls that were `UNRESOLVED` change. Calls stored by the method name alone, such as `this.repo?.save()` and `client!.get()`, often are linked by that name already and stay as they were.
+- `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method called on a field or a typed name".
+
 ### A method called on a variable names its class (0845)
 
 In TypeScript, JavaScript and Python, `kit.run()` after `kit = new Kit()` or `kit = Kit()` is now linked to `Kit.run`, and so is Python's `Kit().run()`. Before, `kit.run()` was stored as `kit.run` `UNRESOLVED`, and `Kit().run()` as `run`, linked by that name alone, so a change of `Kit.run` could miss its callers.

@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** `self.db.fetch()` in Python, `this.repo.save()` in TypeScript and JavaScript, and `client.get()` on a parameter or variable with a written type (`client: Client`) are now calls of the method of that class. Before, they had no target, so a changed method could miss its callers. More callers can raise `riskLevel`. Only a sure class and method count, and only calls that were unresolved change. Run `ledgerful index --analyze-graph` to read the script and Python files again and rebuild the call graph. Details in `docs/breaking.md` (0847).
+
 **Breaking:** in JavaScript, TypeScript and Python `kit.run()` on a variable that holds `new Kit()` or `Kit()`, and Python's `Kit().run()`, are now calls of the method `run` of `Kit`. Before, `kit.run()` had no target and `Kit().run()` was linked by the name `run` alone, so a changed method could miss its callers. More callers can raise `riskLevel`. Only a sure class and method count. Run `ledgerful index --analyze-graph` to read the script and Python files again and rebuild the call graph. Details in `docs/breaking.md` (0845).
 
 **Breaking:** a folder `spec` alone no longer makes a file a test. Below it a file is a test by its name (`user_spec.rb`, `userSpec.js`), by being `spec_helper.*` or `rails_helper.*`, or by a folder such as `support` or `fixtures`; for Rust, Go, Python, C and C++ files the folder says nothing. A test `spec/foo.js` whose name does not say so is product code now. Run `ledgerful index --incremental` to make the stored rows again. Details in `docs/breaking.md` (0846).

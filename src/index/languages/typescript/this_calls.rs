@@ -372,6 +372,26 @@ impl<'c> Classes<'c> {
         self.mark(Owner::Class(id), false, name, false)
     }
 
+    /// Where the classes of the file start that are above the class declared at
+    /// the byte `at`, the nearest first, up to the first that is not of the file
+    /// (0847).
+    pub(super) fn above(&self, at: usize) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut class = self.starts.get(&at).and_then(|id| self.all.get(id));
+        while let Some(one) = class
+            && found.len() < MAX_STEPS
+        {
+            class = one
+                .base
+                .filter(|base| !self.several(base))
+                .and_then(|base| self.local(one.scope, base).flatten())
+                .and_then(|id| self.all.get(&id))
+                .filter(|base| base.start != at && !found.contains(&base.start));
+            found.extend(class.map(|base| base.start));
+        }
+        found
+    }
+
     /// Whether the class declared at the byte `at` has a function `name` for
     /// itself and none for its objects (0845).
     pub(super) fn static_only(&self, at: usize, name: &str) -> bool {
