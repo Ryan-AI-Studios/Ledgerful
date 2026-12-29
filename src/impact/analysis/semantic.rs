@@ -116,6 +116,9 @@ impl ImpactProvider for SemanticImpactProvider {
                             .for_test_code(unused)
                             .for_path_weight(weight_mult),
                     };
+                    let removed = |text: String| {
+                        removed(text).about(&normalized, &sym.name, sym.qualified_name.as_deref())
+                    };
                     if sym.is_public {
                         let class = symbol_class(sym.is_exported());
                         reasons.push(removed(format!("{class} symbol {suffix}: {}", sym.name)));
@@ -175,7 +178,7 @@ impl ImpactProvider for SemanticImpactProvider {
                             (_, Some(_)) => Some("modified"),
                             (_, None) => None,
                         };
-                        reasons.push(match verb {
+                        let reason = match verb {
                             // Nothing used it before.
                             Some("added") => {
                                 RiskReason::low(format!("{class} symbol added: {}", sym.name))
@@ -187,7 +190,12 @@ impl ImpactProvider for SemanticImpactProvider {
                                 format!("{class} symbol in a changed file: {}", sym.name),
                                 of_test,
                             ),
-                        });
+                        };
+                        reasons.push(reason.about(
+                            &normalized,
+                            &sym.name,
+                            sym.qualified_name.as_deref(),
+                        ));
                     }
                     if let Some(ref kind) = sym.entrypoint_kind {
                         let known = state.is_some() || change.status == "Deleted";
@@ -196,12 +204,17 @@ impl ImpactProvider for SemanticImpactProvider {
                         } else {
                             "in a changed file"
                         };
+                        let about = |text: String| {
+                            medium(text, of_test).about(
+                                &normalized,
+                                &sym.name,
+                                sym.qualified_name.as_deref(),
+                            )
+                        };
                         if kind == "ENTRYPOINT" {
-                            let text = format!("Entry point {suffix}: {}", sym.name);
-                            reasons.push(medium(text, of_test));
+                            reasons.push(about(format!("Entry point {suffix}: {}", sym.name)));
                         } else if kind == "HANDLER" {
-                            reasons
-                                .push(medium(format!("Handler {suffix}: {}", sym.name), of_test));
+                            reasons.push(about(format!("Handler {suffix}: {}", sym.name)));
                         }
                     }
                 }
@@ -310,7 +323,12 @@ impl ImpactProvider for SemanticImpactProvider {
             let weight = _config
                 .impact
                 .get_path_weight(std::path::Path::new(&delta.file_path));
-            reasons.push(reason.for_path_weight(weight));
+            let path = crate::impact::path_class::normalize_path(&delta.file_path);
+            reasons.push(
+                reason
+                    .for_path_weight(weight)
+                    .about(&path, name, Some(qualified)),
+            );
         }
 
         Ok(RiskImpact { reasons })

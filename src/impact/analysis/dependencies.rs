@@ -226,6 +226,7 @@ impl ImpactProvider for DependencyImpactProvider {
         let mut counted = BTreeSet::new();
         for change in &packet.changes {
             let weight = config.impact.get_path_weight(&change.path);
+            let path = normalize_path(&change.path.to_string_lossy());
             match compared.and_then(|files| files.get(&change.path)?.models.as_ref()) {
                 Some(models) => {
                     if counted.insert(&change.path) {
@@ -243,7 +244,8 @@ impl ImpactProvider for DependencyImpactProvider {
                                 reason
                                     .with_role(ReasonRole::Code)
                                     .for_test_code(packet.is_test_code(change))
-                                    .for_path_weight(weight),
+                                    .for_path_weight(weight)
+                                    .about(&path, &model.name, None),
                             );
                         }
                     }
@@ -258,7 +260,8 @@ impl ImpactProvider for DependencyImpactProvider {
                             surface_of(change, text)
                                 .with_role(ReasonRole::Code)
                                 .for_test_code(packet.is_test_code(change))
-                                .for_path_weight(weight),
+                                .for_path_weight(weight)
+                                .about(&path, &model.model_name, None),
                         );
                     }
                 }
