@@ -24,7 +24,8 @@ This document tracks dependency and project-level compatibility concerns for the
 
 - In Python, a bare `environ` or `getenv` counts only when the file imports it from `os` or has `environ = os.environ`, and `request.environ.get("X")` or `config.getenv("X")` no longer count.
 - `os.environ["X"] = "1"` and `del os.environ["X"]` are `WRITE`, not `READ`.
-- `setdefault` is a read, a read with a default and a write; `pop` is a read and a write.
+- `setdefault` is a read, a read with a default and a write; `pop` is a read and a write, and with a second argument also a read with a default.
+- Library callers: the patterns `RUST_*ENV*` and `PY_ENV*` of `index::env_patterns` are gone; call `rust_env_vars` and `python_env_vars`. `ScriptEnvUse` is now `EnvUse`.
 
 References that are already stored stay until the next `ledgerful index` (with or without `--incremental`). No migration is needed and `schemaVersion` is unchanged.
 
