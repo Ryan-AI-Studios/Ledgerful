@@ -726,7 +726,8 @@ impl EnvSchemaExtractor {
     }
 
     /// The references with their place in the returned text, which is the
-    /// content without its inline test modules.
+    /// content without its inline test modules. A name in a comment or in the
+    /// text of a string is none.
     fn find_references<'c>(path: &Path, content: &'c str) -> (Cow<'c, str>, Vec<FoundReference>) {
         let mut text = Cow::Borrowed(content);
         let mut result = Vec::new();
@@ -813,6 +814,7 @@ impl EnvSchemaExtractor {
             }
             _ => {}
         }
+        let result = in_code(path, &text, result);
         (text, result)
     }
 
@@ -1406,5 +1408,102 @@ pub fn load() {
             !names.contains(&"DATABASE_URL"),
             "cfg(test) module DATABASE_URL must not appear, got {names:?}"
         );
+    }
+
+    fn names_of(path: &str, content: &str) -> Vec<String> {
+        let mut names: Vec<String> =
+            EnvSchemaExtractor::extract_references_from_source(Path::new(path), content)
+                .into_iter()
+                .map(|reference| reference.var_name)
+                .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn a_name_in_a_comment_or_a_text_is_no_reference() {
+        for (path, content) in [
+            (
+                "a.ts",
+                r#"// process.env.LINE
+/* process.env.BLOCK */
+/** process.env.DOC */
+const help = "use process.env.STRING here";
+const more = `process.env.TEMPLATE ${process.env.REAL}`;
+const re = /= process.env.REGEX/;
+"#,
+            ),
+            (
+                "a.tsx",
+                r#"const a = <p title="process.env.ATTRIBUTE">
+  process.env.JSX {process.env.REAL}
+</p>;
+"#,
+            ),
+            (
+                "a.js",
+                "// const { COMMENTED } = process.env;\nf(process.env.REAL);\n",
+            ),
+            (
+                "a.py",
+                r#"def h():
+    """Reads os.environ["DOC"]."""
+    # os.getenv("COMMENT")
+    help = 'os.getenv("STRING")'
+    return f'os.getenv("FSTRING") {os.environ["REAL"]}'
+"#,
+            ),
+            (
+                "a.rs",
+                r##"/// env::var("DOC")
+//! env!("INNER")
+// std::env::var("LINE")
+/* env::var("BLOCK") */
+fn f() {
+    let help = r#"env::var("RAW")"#;
+    println!("{:?}", env::var("REAL"));
+}
+"##,
+            ),
+        ] {
+            assert_eq!(names_of(path, content), ["REAL"], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_name_of_a_list_is_still_read() {
+        let content = "const { 'QUOTED': a } = process.env;\n";
+        assert_eq!(names_of("a.ts", content), ["QUOTED"]);
+    }
+
+    #[test]
+    fn a_file_with_a_syntax_error_keeps_its_references() {
+        for (path, content) in [
+            (
+                "a.ts",
+                "// process.env.COMMENT\nconst = (process.env.REAL;\n",
+            ),
+            (
+                "a.py",
+                "# os.getenv(\"COMMENT\")\ndef (:\n    os.getenv(\"REAL\")\n",
+            ),
+            (
+                "a.rs",
+                "// env::var(\"COMMENT\")\nfn f( { env::var(\"REAL\")\n",
+            ),
+        ] {
+            assert_eq!(names_of(path, content), ["REAL"], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_comment_gives_no_line_of_a_reference() {
+        let lines = EnvSchemaExtractor::reference_lines(
+            Path::new("a.ts"),
+            "// was process.env.A || b\nf(process.env.A);\n",
+            false,
+        );
+        assert_eq!(lines["A"], ["f(process.env.A);"]);
     }
 }

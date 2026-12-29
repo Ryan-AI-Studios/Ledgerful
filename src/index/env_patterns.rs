@@ -1,6 +1,76 @@
+use crate::index::languages::typescript::select_ts_language;
+use crate::index::syntax_tree;
 use regex::Regex;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::LazyLock;
+use tree_sitter::{Language, Node, Parser};
+
+/// The entries of `found` whose place in `text` is code (0837). A place in a
+/// comment, or in the text of a string, template, regular expression or JSX, is
+/// dropped. Code inside such a text, as in `${..}`, counts.
+///
+/// Every place stays when `text` has no tree. A text with nothing found is not
+/// parsed.
+pub(crate) fn in_code<T>(
+    path: &Path,
+    text: &str,
+    mut found: Vec<(T, Range<usize>)>,
+) -> Vec<(T, Range<usize>)> {
+    if found.is_empty() {
+        return found;
+    }
+    let Some(language) = language(path) else {
+        return found;
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&language).is_err() {
+        return found;
+    }
+    let Ok(tree) = syntax_tree::parse(&mut parser, text) else {
+        return found;
+    };
+    found.retain(|(_, at)| !in_text(tree.root_node(), at.start));
+    found
+}
+
+fn language(path: &Path) -> Option<Language> {
+    match path.extension()?.to_str()? {
+        "rs" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "py" => Some(tree_sitter_python::LANGUAGE.into()),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            Some(select_ts_language(Some(path)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether byte `at` is in a comment or in the text of a string. The nodes from
+/// the root down to it decide, the innermost last.
+fn in_text(root: Node<'_>, at: usize) -> bool {
+    let mut cursor = root.walk();
+    let mut inside = false;
+    loop {
+        let node = cursor.node();
+        match node.kind() {
+            "comment" | "line_comment" | "block_comment" | "html_comment" | "hash_bang_line"
+            | "jsx_text" => return true,
+            // A place at the first byte is a quoted name of a list, as in
+            // `const { 'A': a } = process.env`.
+            "string"
+            | "string_literal"
+            | "raw_string_literal"
+            | "template_string"
+            | "template_literal_type"
+            | "regex" => inside |= node.start_byte() < at,
+            "interpolation" | "template_substitution" | "template_type" => inside = false,
+            _ => {}
+        }
+        if cursor.goto_first_child_for_byte(at).is_none() || cursor.node().start_byte() > at {
+            return inside;
+        }
+    }
+}
 
 // --- Rust Patterns ---
 pub static RUST_ENV_VAR: LazyLock<Regex> =

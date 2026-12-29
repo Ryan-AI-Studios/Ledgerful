@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A name in a comment or a text is no environment variable reference (0837)
+
+A name that stands in a comment, a doc comment, a docstring, the text of a string or template, a regular expression or JSX text now gives no reference, in Rust, JavaScript, TypeScript and Python. So `envVarDeps`, the risk reasons, the runtime usage of a changed file and `config schema` can hold fewer names. Code inside a text still counts, as in `${process.env.X}`, in an f-string and in the arguments of a Rust macro. References that are already stored stay until the next `ledgerful index` (with or without `--incremental`); the commit hook rewrites only those of the files that it indexes. No migration is needed and `schemaVersion` is unchanged.
+
 ### Tests written as methods, and Go tests, count (0835)
 
 A test file in Python, Go, Java, JavaScript, TypeScript, C or C++ also counts as a test of what a function or method in it calls or uses, when the index resolved that call, such as in a method of a `unittest` class or in a Go test of its own package. So the changes of `testCoverage`, `testGaps`, test hints, `tests`, `dead-code` and `index --check` that the entry for 0833 lists can now also come from such a file: the link has the kind `FILE_USE`, names no test, and leaves out `testSymbol`, `location.symbol` and `selector`. A call that the index did not resolve gives no link, and neither does a Rust file. The structural note of the test gaps now reads `test_mapping and FILE_USE links`. `verify` can predict such a test file and can add the commands of a rule that matches its path. It does not select tests by these links. `schemaVersion` is unchanged and no index rebuild is needed.

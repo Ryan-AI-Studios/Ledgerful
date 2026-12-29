@@ -2325,6 +2325,9 @@ Signature deltas and runtime usage deltas compare with the same version.
   is now, also when the index is behind or does not hold the file. The index
   answers only when the file cannot be read, and on prospective runs. A deleted
   file has no names.
+  **0837:** a name in a comment, a docstring, the text of a string or template,
+  a regular expression or JSX text is no reference. Code inside such a text, as
+  in `${process.env.X}`, counts.
   `.env.example` also counts as it is on disk now, and a setting that is switched off
   there (`# NAME=value`) is declared too (0834); without it, and on prospective
   runs, the index says what is declared. A declared name has no `envVarDeps`
