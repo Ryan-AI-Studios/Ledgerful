@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -138,6 +139,7 @@ impl<'a> TestMapper<'a> {
     /// `None` when another writer changed the index meanwhile.
     fn try_extract(&self) -> Result<Option<TestMappingStats>> {
         let conn = self.storage.get_connection();
+        let started = Instant::now();
         // Before the symbols are read.
         let generation = call_graph_generation(conn)?;
 
@@ -358,12 +360,14 @@ impl<'a> TestMapper<'a> {
 
         total_mappings += batch.len();
 
+        let read_time = started.elapsed();
         #[cfg(test)]
         crate::index::call_graph::before_write_lock();
         // IMMEDIATE: no writer can commit between the comparison and the commit.
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
                 .into_diagnostic()?;
+        let locked = Instant::now();
         if call_graph_generation(&tx)? != generation {
             return Ok(None);
         }
@@ -371,6 +375,12 @@ impl<'a> TestMapper<'a> {
             .into_diagnostic()?;
         insert_rows(&tx, &batch)?;
         crate::index::test_links::mark_complete(&tx)?;
+        // Without the wait for the write lock.
+        let build_time = read_time + locked.elapsed();
+        crate::index::test_links::set_build_ms(
+            &tx,
+            u64::try_from(build_time.as_millis()).unwrap_or(u64::MAX),
+        )?;
         tx.commit().into_diagnostic()?;
 
         Ok(Some(TestMappingStats {
@@ -1103,7 +1113,7 @@ end_of_record
 
     #[test]
     fn the_links_and_their_mark_change_together() {
-        use crate::index::test_links::{are_missing, mark_missing};
+        use crate::index::test_links::{are_missing, build_ms, mark_missing, set_build_ms};
         let storage = mapper_storage();
         let conn = storage.get_connection();
         let module = insert_file(conn, "src/plan/mod.rs");
@@ -1115,9 +1125,12 @@ end_of_record
                 .unwrap()
         };
         mark_missing(conn).unwrap();
+        assert_eq!(build_ms(conn).unwrap(), None);
         extract_mapper(&storage);
         assert!(!are_missing(conn));
         assert_eq!(links(), 1);
+        assert!(build_ms(conn).unwrap().is_some());
+        set_build_ms(conn, 987_654).unwrap();
 
         // A build that fails leaves the old links and the mark.
         mark_missing(conn).unwrap();
@@ -1130,6 +1143,7 @@ end_of_record
         let failed = TestMapper::new(&storage, repo.path().to_path_buf()).extract();
         assert!(failed.is_err());
         assert!(are_missing(conn));
+        assert_eq!(build_ms(conn).unwrap(), Some(987_654));
         assert_eq!(links(), 1);
     }
 

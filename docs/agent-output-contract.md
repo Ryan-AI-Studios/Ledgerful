@@ -1389,9 +1389,18 @@ can take a minute or more. A database from an earlier release counts as
 - **After a commit** the post-commit hook indexes the changed files and then
   rebuilds the whole native graph, but only when the last build took at most a
   third of what is left of the hook's 10 s budget. A commit can therefore take
-  about 3 s longer; indexing and rebuilding stop with the 10 s budget. When the hook does
+  about 3 s longer for the graph, and up to a third of what is then left for the
+  links to tests (below); indexing and rebuilding stop with the 10 s budget. When the hook does
   not rebuild, the graph stays `incomplete`. After an attempt that did not
   finish, the hook does not try again until another command has built the graph.
+  **0836:** then, when links to tests are missing, the hook builds them again by
+  the same rule: only when their last build took at most a third of the time
+  that is left. It builds none while the graph is `incomplete`, because some
+  links come from the calls and uses of a test file. When it does not build
+  them, the note that links may be missing stays. After an attempt that did not
+  finish, the hook does not try again until another command has built them. An
+  index from before 0836 has no recorded duration, so the hook builds no links
+  until another command has built them once, for example `ledgerful index`.
 - **Entry points:** every build first restores the entry points of files that
   were indexed again, so `complete` covers both.
 - **Tip:** running `ledgerful index --incremental` just before a commit keeps

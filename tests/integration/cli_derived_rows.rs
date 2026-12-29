@@ -220,6 +220,14 @@ fn rows_after_the_quick_check_repair_equal_a_fresh_index__slow() {
     commit_with_hook(root, "add a test");
     ledgerful(root, &["index", "--incremental"]);
     // The hook marks the links to tests, so the quick check indexes the edit.
+    // Links that took too long to build stay missing after the hook (0836).
+    database(root)
+        .execute(
+            "INSERT OR REPLACE INTO index_metadata (key, value) \
+             VALUES ('test_links_build_ms', '600000')",
+            [],
+        )
+        .unwrap();
     write(root, "src/app.rs", &format!("{APP}// one\n"));
     commit_with_hook(root, "edit app");
     change_files(root);

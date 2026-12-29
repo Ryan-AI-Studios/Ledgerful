@@ -148,6 +148,7 @@ mod federated_discovery;
 mod gate_mode;
 mod hook_commit_msg;
 mod hook_entry_binding;
+mod hook_links;
 mod hook_post_commit;
 mod hook_post_merge;
 mod hotspot_ranking;

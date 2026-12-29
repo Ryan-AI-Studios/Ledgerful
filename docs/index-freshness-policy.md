@@ -21,8 +21,8 @@ index already exists. It does **not** index, does not run SCIP, and is **not** t
 forbidden idle background indexer.
 
 **Note (not a product tier):** the post-commit hook may call `incremental_index`
-when installed, and then rebuilds a call graph that builds quickly. That is not
-user-facing `--auto-index`.
+when installed, and then rebuilds a call graph and links to tests that build
+quickly. That is not user-facing `--auto-index`.
 
 ## Forbidden
 
@@ -114,7 +114,8 @@ Additive `surfaces[]` (0313) reports derived-table provenance. `mapping` /
 `routes` compare against `index_metadata.head_hash`. `mapping` is also `stale`,
 whatever the head and the row count, while links to tests may be missing (0719):
 after a commit, `--auto-index` or `watch` indexed code again, until the next quick check or
-`ledgerful index --incremental`. `index --check --strict` then exits 1.
+`ledgerful index --incremental`. `index --check --strict` then exits 1. After a
+commit the hook builds the links again itself when that fits in its time (0836).
 **embeddings** does
 **not** use that HEAD: it classifies stored `semantic_file_hash` and
 `snippet_embedding` paths against the current semantic walk, and compares each

@@ -79,25 +79,31 @@ pub(crate) fn set_build_ms(conn: &Connection, millis: u64) -> Result<()> {
     write(conn, BUILD_MS_KEY, &millis.to_string())
 }
 
+/// The rule of every rebuild by the post-commit hook: the last build took at
+/// most a third of `remaining`. Gives `remaining` in milliseconds, which the
+/// caller stores as the duration in its own committed write before it starts,
+/// so that an attempt that is killed is not repeated by the next hook.
+pub(crate) fn post_commit_claim(recorded_ms: Option<u64>, remaining: Duration) -> Option<u64> {
+    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+    let fits = recorded_ms.is_some_and(|millis| millis.saturating_mul(3) <= remaining_ms);
+    (remaining_ms > 0 && fits).then_some(remaining_ms)
+}
+
 /// Decide whether the post-commit hook rebuilds the graph: it is incomplete and
-/// the recorded duration is at most a third of `remaining`. Before answering
-/// yes, this stores `remaining` as the duration in its own committed write, so
-/// that an attempt that is killed is not repeated by the next hook.
+/// the build fits (see [`post_commit_claim`]).
 pub(crate) fn claim_post_commit_rebuild(conn: &Connection, remaining: Duration) -> Result<bool> {
     let state = call_graph_state(conn)?;
     let stored = build_ms(conn)?;
-    let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
-    let start = state == CallGraphState::Incomplete
-        && remaining_ms > 0
-        && stored.is_some_and(|millis| millis.saturating_mul(3) <= remaining_ms);
+    let claim =
+        post_commit_claim(stored, remaining).filter(|_| state == CallGraphState::Incomplete);
     debug!(
-        "Post-commit call graph rebuild: start={start} state={state:?} \
-         recorded_ms={stored:?} remaining_ms={remaining_ms}"
+        "Post-commit call graph rebuild: claim={claim:?} state={state:?} \
+         recorded_ms={stored:?} remaining={remaining:?}"
     );
-    if start {
+    if let Some(remaining_ms) = claim {
         set_build_ms(conn, remaining_ms)?;
     }
-    Ok(start)
+    Ok(claim.is_some())
 }
 
 fn has_edges(conn: &Connection) -> Result<bool> {
