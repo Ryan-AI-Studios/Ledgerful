@@ -7,6 +7,7 @@ pub mod path;
 pub mod path_entity;
 pub mod process;
 pub mod query;
+pub(crate) mod spelling;
 pub mod term;
 pub mod text;
 pub mod which;

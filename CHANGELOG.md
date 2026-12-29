@@ -8,6 +8,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Breaking:** `riskLevel` of `scan --impact` and `change-context` is now the level of its strongest reason, not a sum of weights. Many medium reasons stay medium, and far fewer changes read `high`. `riskReasons` lists the strongest first, and the first line of `change-context` names it. The levels are explained in `docs/Features.md`; details in `docs/breaking.md` (0819).
 
+**Breaking:** `--paths` of `change-context`, `impact` and `scan --impact`, also through MCP, now refuses a path outside the repository with an error. Details in `docs/breaking.md` (0829).
+
 ### Added
 
 - `scan --impact` and `change-context` now say when a file still imports a file that the change deleted or moved: `Imports a file that is gone: b.js imports ./a`, with level high (medium inside a `try`). Before, such a change could read `low, Minimal changes detected`. It covers relative imports in JavaScript and TypeScript, `import` and `from` in Python, and `mod name;` in Rust. The importers are listed in `readSet`.
@@ -28,6 +30,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `--paths` now understands a full path to a file in the repository. Before, `change-context --paths C:/repo/a.ts` did not find the file and could answer `low, Minimal changes detected` where `--paths a.ts` named a real risk. On a file system that ignores letter case, a path in other letter case now finds the file too.
 - In JavaScript and TypeScript a call such as `[1, 2].join(', ')` or `rows.map(f).filter(g)` is no longer linked to a class of the project that happens to have the only method `join` or `filter`. So `change-context` and impact no longer list callers that do not exist. A method with the name of a built-in one is linked when the code names its class: `List.from()`, `new List().push(1)`. `dead-code` does not call a script method unused when an unlinked `x.name()` can be a call of it
 - In JavaScript and TypeScript the function of `module.exports = function () {}`, `= (a) => a` or `= function load() {}` is now in the index, so search, `change-context` and the calls in its body see it. It goes by its own name or `default`. A call of the module as a value is now linked, whatever the caller calls it: `const x = require('./lib/load'); x()`, `import x from './lib/load'`, `require('./lib/load')()`, `new x()`, `<X />` and a handed-over `x`, also for `module.exports = load;` with a declared function. Before, such a call was not linked, or only when the names matched. Run `ledgerful index --analyze-graph` to read the script files again and rebuild the call graph
 - A Rust function that only a serde or clap attribute names, such as `#[serde(default = "default_port")]` or `#[arg(value_parser = parse_level)]`, now counts as used. Before, `dead-code` could name it as unused and a change of it listed no one who uses it. Only a sure target of the project counts. Run `ledgerful index --analyze-graph` to rebuild the call graph

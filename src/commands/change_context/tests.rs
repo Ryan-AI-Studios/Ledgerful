@@ -939,6 +939,31 @@ fn change_context_does_not_rewrite_latest_impact() {
     let _ = storage.shutdown();
 }
 
+/// Also the route of MCP `change_context`: no packet, so no answer about risk.
+#[test]
+fn a_path_outside_the_repository_is_not_a_packet() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("repo");
+    fs::create_dir_all(&dir).unwrap();
+    let root = camino::Utf8Path::from_path(&dir).unwrap();
+
+    let layout = Layout::new(root);
+    layout.ensure_state_dir().unwrap();
+    let storage =
+        StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
+    let config = Config::default();
+    let opts = ChangeContextOpts {
+        paths: vec!["../other.rs".into()],
+        ..ChangeContextOpts::default()
+    };
+    let err = build_change_context(&opts, &layout, &storage, &config).unwrap_err();
+    assert!(
+        err.to_string().contains("is outside the repository"),
+        "{err}"
+    );
+    let _ = storage.shutdown();
+}
+
 #[test]
 fn paths_and_base_ref_are_mutually_exclusive() {
     let tmp = tempdir().unwrap();
