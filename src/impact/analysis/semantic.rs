@@ -1,13 +1,14 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::analysis::dependencies::{outside_user, use_verb};
+use crate::impact::analysis::dependencies::{outside_user, use_verb, users_searched};
 use crate::impact::packet::{
     ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason, StructuralCoupling,
     SymbolChange, primary_changes, symbol_id, symbol_match_key,
 };
 use crate::impact::temporal::TouchedPaths;
+use crate::index::resolve::{Family, file_family};
 use crate::index::signature::SignatureChangeClass;
-use crate::index::symbols::Symbol;
+use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::test_mapping::is_test_path;
 use crate::policy::rules::Rules;
 use miette::Result;
@@ -97,6 +98,9 @@ impl ImpactProvider for SemanticImpactProvider {
                             use_verb(packet, user)
                         )
                     };
+                    // Low only when none can be left that uses it (0824).
+                    let unused =
+                        of_test && comparison.removal_proven && removed_unused(packet, change, sym);
                     let removed = |text: String| match (user, test_user) {
                         (Some(user), _) => RiskReason::high(text)
                             .with_plain(still(user))
@@ -106,7 +110,10 @@ impl ImpactProvider for SemanticImpactProvider {
                             .with_plain(still(user))
                             .with_role(role_of(of_test))
                             .for_path_weight(weight_mult),
-                        (None, None) => medium(text, of_test),
+                        (None, None) => RiskReason::medium(text)
+                            .with_role(role_of(of_test))
+                            .for_test_code(unused)
+                            .for_path_weight(weight_mult),
                     };
                     if sym.is_public {
                         let class = symbol_class(sym.is_exported());
@@ -281,10 +288,16 @@ impl ImpactProvider for SemanticImpactProvider {
                         Some(user) => RiskReason::medium(text)
                             .with_plain(still(user))
                             .with_role(role_of(of_test)),
-                        None => RiskReason::medium(text)
-                            .with_plain(changed)
-                            .with_role(ReasonRole::Code)
-                            .for_test_code(of_test),
+                        None => {
+                            let unused = of_test
+                                && file.is_some_and(|change| {
+                                    users_searched(packet, change, qualified)
+                                });
+                            RiskReason::medium(text)
+                                .with_plain(changed)
+                                .with_role(role_of(of_test))
+                                .for_test_code(unused)
+                        }
                     }
                 }
             };
@@ -328,6 +341,26 @@ fn stayed_in_tests(packet: &ImpactPacket, file: &ChangedFile, sym: &Symbol) -> b
         .any(|old| !old.is_in_tests() && symbol_match_key(old) == key)
 }
 
+/// Whether nothing can be left that uses the removed `sym` of the tests of
+/// `file`, when no user of it was found (0824).
+fn removed_unused(packet: &ImpactPacket, file: &ChangedFile, sym: &Symbol) -> bool {
+    let old_path = file.old_path.as_ref().unwrap_or(&file.path);
+    if !matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
+        // Nothing links a type or a constant to its users. In these languages
+        // an import of the name that is gone is a reason of its own.
+        return matches!(
+            file_family(&old_path.to_string_lossy()),
+            Some(Family::Script | Family::Python)
+        );
+    }
+    // pytest hands a fixture to a test by its name, so no call shows it.
+    let conftest = old_path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("conftest.py"));
+    let name = sym.qualified_name.as_deref().unwrap_or(&sym.name);
+    !conftest && users_searched(packet, file, name)
+}
+
 /// A reason about the code of a test does not make a large change high.
 fn role_of(of_test: bool) -> ReasonRole {
     if of_test {
@@ -346,7 +379,6 @@ fn symbol_class(public: bool) -> &'static str {
 mod public_symbol_verb_tests {
     use super::*;
     use crate::impact::packet::CentralityRisk;
-    use crate::index::symbols::SymbolKind;
     use std::path::PathBuf;
 
     fn public_sym(name: &str) -> Symbol {
@@ -835,9 +867,9 @@ mod signature_risk_tests {
 mod test_code_risk_tests {
     use super::*;
     use crate::impact::packet::{
-        FileBasis, PreviousContent, RiskLevel, SignatureDelta, SymbolComparison,
+        Callee, FileBasis, PreviousContent, RiskLevel, SignatureDelta, SymbolComparison,
     };
-    use crate::index::symbols::{META_IN_TESTS, SymbolKind};
+    use crate::index::symbols::META_IN_TESTS;
     use std::path::PathBuf;
 
     fn function(name: &str, in_tests: bool) -> Symbol {
@@ -871,7 +903,8 @@ mod test_code_risk_tests {
         }
     }
 
-    /// `f` of `path` is edited, or removed, and `callers` outside the change use it.
+    /// `f` of `path` is edited, or removed, and `callers` outside the change use
+    /// it. Its callers were searched for in a whole call graph.
     fn packet(path: &str, in_tests: bool, removed: bool, callers: &[&str]) -> ImpactPacket {
         let sym = function("f", in_tests);
         let comparison = SymbolComparison {
@@ -893,6 +926,12 @@ mod test_code_risk_tests {
             structural_couplings: callers.iter().map(|name| coupling(name)).collect(),
             ..ImpactPacket::default()
         };
+        packet.change_basis.callers_searched = true;
+        let callee = Callee {
+            file: path.to_string(),
+            name: "f".to_string(),
+        };
+        packet.change_basis.callees.insert(1, callee);
         packet.change_basis.files = Some(
             [(
                 PathBuf::from(path),
@@ -904,6 +943,20 @@ mod test_code_risk_tests {
             )]
             .into(),
         );
+        packet
+    }
+
+    /// The signature of `f` of `packet` changed shape.
+    fn reshaped(mut packet: ImpactPacket) -> ImpactPacket {
+        let path = packet.changes[0].path.to_string_lossy().to_string();
+        packet.changes[0].symbols = Some(Vec::new());
+        packet.signature_deltas.push(SignatureDelta {
+            file_path: path,
+            symbol_name: "Function:f".to_string(),
+            previous_signature: "def f()".to_string(),
+            current_signature: "def f(a)".to_string(),
+            change_class: "shape".to_string(),
+        });
         packet
     }
 
@@ -941,15 +994,7 @@ mod test_code_risk_tests {
             ("a.py", &["test_b"][..], Medium, None),
             ("a.py", &["load"][..], High, Some("load")),
         ] {
-            let mut signature = packet(path, false, false, callers);
-            signature.changes[0].symbols = Some(Vec::new());
-            signature.signature_deltas.push(SignatureDelta {
-                file_path: path.to_string(),
-                symbol_name: "Function:f".to_string(),
-                previous_signature: "def f()".to_string(),
-                current_signature: "def f(a)".to_string(),
-                change_class: "shape".to_string(),
-            });
+            let signature = reshaped(packet(path, false, false, callers));
             let plain = caller.map_or_else(
                 || "signature of f changed".to_string(),
                 |caller| format!("signature of f changed, {caller} still calls it"),
@@ -966,6 +1011,61 @@ mod test_code_risk_tests {
                 [(level, plain)],
                 "removed {path} {callers:?}"
             );
+        }
+    }
+
+    #[test]
+    fn users_that_were_not_looked_for_are_not_none() {
+        use RiskLevel::{Low, Medium};
+        // Searched in a whole graph, and whether this function was one of them.
+        for (searched, listed, level) in [
+            (true, true, Low),
+            (false, true, Medium),
+            (true, false, Medium),
+        ] {
+            for removed in [false, true] {
+                let mut packet = packet("test_a.py", false, removed, &[]);
+                packet.change_basis.callers_searched = searched;
+                if !listed {
+                    packet.change_basis.callees.clear();
+                }
+                if !removed {
+                    packet = reshaped(packet);
+                }
+                let levels: Vec<_> = told(&packet).into_iter().map(|(level, _)| level).collect();
+                assert_eq!(levels, [level], "{searched} {listed} {removed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixture_that_is_gone_from_a_conftest_is_not_low() {
+        let removed = packet("conftest.py", false, true, &[]);
+        assert_eq!(told(&removed), [(RiskLevel::Medium, None)]);
+        // Nobody calls a fixture, so its parameters can change.
+        let changed = reshaped(packet("conftest.py", false, false, &[]));
+        let plain = Some("signature of f changed".to_string());
+        assert_eq!(told(&changed), [(RiskLevel::Low, plain)]);
+    }
+
+    #[test]
+    fn a_removed_class_is_low_only_where_gone_names_are_checked() {
+        for (path, expected) in [
+            ("test_a.py", RiskLevel::Low),
+            ("web/a.test.ts", RiskLevel::Low),
+            ("tests/a.rs", RiskLevel::Medium),
+            ("a_test.go", RiskLevel::Medium),
+        ] {
+            let mut packet = packet(path, false, true, &[]);
+            // No call graph is asked about a class.
+            packet.change_basis.callers_searched = false;
+            let files = packet.change_basis.files.as_mut().unwrap();
+            for basis in files.values_mut() {
+                for sym in &mut basis.comparison.missing {
+                    sym.kind = SymbolKind::Class;
+                }
+            }
+            assert_eq!(told(&packet), [(expected, None)], "{path}");
         }
     }
 

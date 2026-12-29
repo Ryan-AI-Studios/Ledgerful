@@ -15,6 +15,7 @@ use crate::impact::packet::{Callee, ImpactPacket};
 use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
 use crate::index::call_graph::{CallGraphState, call_graph_state};
 use miette::Result;
+use std::collections::BTreeSet;
 use tracing::{debug, warn};
 
 /// The only honesty note of a blast radius built without any caller data.
@@ -191,6 +192,10 @@ impl CouplingProvider {
                     blast.honesty_notes.dedup();
                 }
 
+                // A list as long as its limit may have been cut.
+                let shown = blast.edges.iter().filter(|edge| edge.hop == 1).count();
+                let all_shown = shown < caps.fanout_per_hop.min(caps.total_edges);
+
                 // Derive structural_couplings from hop-1 (single writer — DoD-10)
                 let mut callers = derive_structural_couplings(&blast, &seeds, packet);
                 match file_use_couplings(
@@ -201,6 +206,15 @@ impl CouplingProvider {
                     &mut blast.honesty_notes,
                 ) {
                     Ok(uses) => {
+                        let files = uses
+                            .iter()
+                            .map(|(_, user)| &user.caller_file_path)
+                            .collect::<BTreeSet<_>>()
+                            .len();
+                        packet.change_basis.callers_searched = graph_state
+                            == CallGraphState::Complete
+                            && all_shown
+                            && files < caps.fanout_per_hop;
                         for (callee, user) in uses {
                             let file = user.caller_file_path.clone();
                             packet.change_basis.file_users.insert((file, callee));

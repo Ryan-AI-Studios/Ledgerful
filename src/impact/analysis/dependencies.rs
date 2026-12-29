@@ -2,12 +2,13 @@ use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::enrichment::removed_callers::REMOVED_EVIDENCE;
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason,
+    BlastEdge, BlastRadius, Callee, ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason,
     StructuralCoupling,
 };
 use crate::impact::path_class::normalize_path;
 use crate::impact::temporal::TouchedPaths;
 use crate::index::call_graph::VALUE_EVIDENCE;
+use crate::index::resolve::file_family;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
@@ -36,10 +37,32 @@ fn by_name(edge: &BlastEdge) -> bool {
         .starts_with(VALUE_EVIDENCE)
 }
 
+/// Whether `callee` is the function `qualified` of `file`.
+fn is_function(callee: &Callee, file: &ChangedFile, qualified: &str) -> bool {
+    let to_file = normalize_path(&callee.file);
+    callee.name == qualified
+        && std::iter::once(&file.path)
+            .chain(&file.old_path)
+            .any(|path| normalize_path(&path.to_string_lossy()) == to_file)
+}
+
+/// Whether the users of that function were searched for in a whole call graph,
+/// so that none found says there is none (0824).
+pub(crate) fn users_searched(packet: &ImpactPacket, file: &ChangedFile, qualified: &str) -> bool {
+    let basis = &packet.change_basis;
+    basis.callers_searched
+        && file_family(&file.path.to_string_lossy()).is_some()
+        && basis
+            .callees
+            .values()
+            .any(|callee| is_function(callee, file, qualified))
+}
+
 /// A caller of the function `qualified` of `file` that is outside the change and
 /// no test, so the change did not update it (0819). A function handed over by
 /// name is no proof, nor is a call of a namesake in this or another file.
-/// With `tests_too` a caller that is a test counts as well (0824).
+/// With `tests_too` a caller that is a test counts as well, and so does one
+/// that only hands the function over by name (0824).
 pub(crate) fn outside_user<'a>(
     packet: &'a ImpactPacket,
     touched: &TouchedPaths,
@@ -47,17 +70,11 @@ pub(crate) fn outside_user<'a>(
     qualified: &str,
     tests_too: bool,
 ) -> Option<&'a StructuralCoupling> {
-    let in_file = |to_file: &str| {
-        let to_file = normalize_path(to_file);
-        std::iter::once(&file.path)
-            .chain(&file.old_path)
-            .any(|path| normalize_path(&path.to_string_lossy()) == to_file)
-    };
     let callees = &packet.change_basis.callees;
     let is_it = |id: i64| {
         callees
             .get(&id)
-            .is_some_and(|callee| callee.name == qualified && in_file(&callee.file))
+            .is_some_and(|callee| is_function(callee, file, qualified))
     };
     let name = qualified.rsplit([':', '.']).next().unwrap_or(qualified);
     packet.structural_couplings.iter().find(|coupling| {
@@ -86,7 +103,7 @@ pub(crate) fn outside_user<'a>(
         });
         // A call without an edge was cut from the list, so nothing proves which
         // function it means.
-        edges.any(|e| e.callee_id.is_some_and(is_it) && !by_name(e))
+        edges.any(|e| e.callee_id.is_some_and(is_it) && (tests_too || !by_name(e)))
     })
 }
 

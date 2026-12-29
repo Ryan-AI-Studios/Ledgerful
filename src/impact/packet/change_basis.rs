@@ -44,6 +44,9 @@ pub struct ChangeBasis {
     /// The changed or removed functions whose callers were looked for, keyed by
     /// `BlastEdge::callee_id`.
     pub callees: BTreeMap<i64, Callee>,
+    /// The call graph is complete and no limit cut the callers of `callees`.
+    /// `false` also when that is not known (0824).
+    pub callers_searched: bool,
     /// Files that use one of `callees` outside any function.
     pub file_users: BTreeSet<(PathBuf, i64)>,
 }
