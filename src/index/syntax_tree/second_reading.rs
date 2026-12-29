@@ -11,7 +11,9 @@
 //!
 //! A replacement is made only where the form is complete and an error of the
 //! tree in hand touches it. The second tree is handed out only when it has no
-//! error at all.
+//! error at all and each replaced byte is what it was meant to be: a `|` of a
+//! union of types, a `[` of a tuple type, or a bare `&` in markup. So an
+//! expression stays the error that it is.
 
 use super::{MAX_DEPTH, MAX_KEPT_TEXT, is_deeper_than};
 use regex::bytes::Regex;
@@ -29,7 +31,7 @@ const MAX_ROUNDS: usize = 3;
 /// How many `&` are looked at in one round.
 const MAX_AMPERSANDS: usize = 4096;
 
-/// How far the closing bracket of a list is searched.
+/// How far the closing parenthesis of a type is searched.
 const MAX_BRACKETS: usize = 2000;
 
 /// The longest JSX tag in which an `&` is searched in an attribute.
@@ -93,8 +95,7 @@ pub(super) fn read(parser: &mut Parser, text: &[u8], first: &Tree) -> Option<Tre
         }
         let second = parser.parse(&next, None)?;
         if !second.root_node().has_error() {
-            let good =
-                !is_deeper_than(&second, MAX_DEPTH) && (!tsx || markup_holds(&second, text, &next));
+            let good = !is_deeper_than(&second, MAX_DEPTH) && holds(&second, text, &next);
             return good.then_some(second);
         }
         current = next;
@@ -183,13 +184,6 @@ fn is_mark(byte: u8) -> bool {
 
 fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || !byte.is_ascii()
-}
-
-/// A bracket and the one that closes it, with the commas directly between.
-struct Pair {
-    open: usize,
-    close: usize,
-    commas: Vec<usize>,
 }
 
 struct Rewrite<'a> {
@@ -285,17 +279,19 @@ impl Rewrite<'_> {
             if matches!(self.byte_before(all.start()), Some(b'.' | b'$')) {
                 continue;
             }
-            self.call_type_argument(all.start(), all.end());
-            if !names.is_empty() {
-                self.suffixes(all.start(), all.end());
+            if !self.call_type_argument(all.start(), all.end()) && !names.is_empty() {
+                self.suffix(all.start(), names.start(), all.end());
                 self.parentheses(all.start());
             }
         }
     }
 
     /// `f<typeof import("./x")>(a)` is read as `f(typeof import("./x"), a)`: the
-    /// same call with the same ends, and the import stays.
-    fn call_type_argument(&mut self, start: usize, end: usize) {
+    /// same call with the same ends, and the import stays. Behind the import a
+    /// list is taken too, as in `f<import("./x").Row[] | null>(a)`: each `[]`
+    /// becomes `|0`, which is read in an argument and covers the same text.
+    /// Says whether it replaced.
+    fn call_type_argument(&mut self, start: usize, end: usize) -> bool {
         let mut before = self.space_before(start);
         if self
             .text
@@ -305,35 +301,48 @@ impl Rewrite<'_> {
             before = self.space_before(before.saturating_sub(b"typeof".len()));
         }
         let Some(open) = before.checked_sub(1) else {
-            return;
+            return false;
         };
         // `f<`, not `a < import(..)`.
         if self.byte(open) != Some(b'<') || !self.byte_before(open).is_some_and(is_word) {
-            return;
+            return false;
         }
-        let close = self.skip_space(end);
+        let mut lists = Vec::new();
+        let mut at = end;
+        while self.byte(at) == Some(b'[') && self.byte(at + 1) == Some(b']') {
+            lists.push(at);
+            at += 2;
+        }
+        let mut close = self.skip_space(at);
+        // `| null` and `| undefined`.
+        while !lists.is_empty() && self.byte(close) == Some(b'|') {
+            let mut word = self.skip_space(close + 1);
+            while self.byte(word).is_some_and(is_word) {
+                word += 1;
+            }
+            close = self.skip_space(word);
+        }
         if self.byte(close) != Some(b'>') {
-            return;
+            return false;
         }
         let call = self.skip_space(close + 1);
         if self.byte(call) != Some(b'(') || !self.touches(open, call + 1) {
-            return;
+            return false;
         }
         self.set(open, b'(');
         self.set(close, b',');
         self.set(call, b' ');
+        for list in lists {
+            self.set(list, b'|');
+            self.set(list + 1, b'0');
+        }
+        true
     }
 
-    /// The bracket that closes the one at `open`.
-    fn pair(&self, open: usize) -> Option<Pair> {
-        let wanted = match self.byte(open)? {
-            b'(' => b')',
-            b'<' => b'>',
-            b'[' => b']',
-            _ => return None,
-        };
+    /// The `)` that closes the `(` at `open`, when no comma stands directly
+    /// between them.
+    fn closing(&self, open: usize) -> Option<usize> {
         let limit = self.text.len().min(open + MAX_BRACKETS);
-        let mut commas = Vec::new();
         let (mut depth, mut braces) = (0_i32, 0_i32);
         let mut at = open;
         while at < limit {
@@ -354,14 +363,10 @@ impl Rewrite<'_> {
                     depth -= 1;
                     braces -= i32::from(byte == b'}');
                     if depth == 0 {
-                        return (byte == wanted).then_some(Pair {
-                            open,
-                            close: at,
-                            commas,
-                        });
+                        return (byte == b')').then_some(at);
                     }
                 }
-                b',' if depth == 1 => commas.push(at),
+                b',' if depth == 1 => return None,
                 b';' if braces == 0 => return None,
                 _ => {}
             }
@@ -370,47 +375,33 @@ impl Rewrite<'_> {
         None
     }
 
-    /// `import("./x").Row[]` and `.Row<A, B>`. An empty `[]` is blanked. Other
-    /// brackets become a union, so the types in them are still read.
-    fn suffixes(&mut self, start: usize, end: usize) {
-        let mut pairs: Vec<Pair> = Vec::new();
+    /// `import("./x").Row[]` and `.Row<A, B>`. The grammar reads `Row[]` and
+    /// `Row<A, B>`, only not behind `import(..).`. That `.` becomes `|`, so the
+    /// type is read as a union of the import and what was behind the dot, and
+    /// every node still covers its whole text.
+    fn suffix(&mut self, start: usize, names: usize, end: usize) {
         let mut at = end;
-        while self.byte(at) == Some(b'[') || (self.byte(at) == Some(b'<') && pairs.is_empty()) {
-            let Some(pair) = self.pair(at) else {
-                break;
-            };
-            if self.byte(at) == Some(b'<') {
-                let mut next = pair.close + 1;
-                while matches!(self.byte(next), Some(b' ' | b'\t')) {
-                    next += 1;
-                }
-                // `a.b<c> d` is a comparison.
-                if self
-                    .byte(next)
-                    .is_some_and(|byte| is_word(byte) || b"(\"'`".contains(&byte))
-                {
-                    break;
-                }
-            }
-            at = pair.close + 1;
-            pairs.push(pair);
+        while matches!(self.byte(at), Some(b' ' | b'\t')) {
+            at += 1;
         }
-        if pairs.is_empty() || !self.touches(start, at) {
-            return;
+        match self.byte(at) {
+            Some(b'[') => {}
+            // `a.b < c` is a comparison.
+            Some(b'<')
+                if at == end
+                    || !self
+                        .byte(at + 1)
+                        .is_some_and(|byte| byte.is_ascii_whitespace()) => {}
+            _ => return,
         }
-        for pair in pairs {
-            let empty_list =
-                self.byte(pair.open) == Some(b'[') && self.skip_space(pair.open + 1) == pair.close;
-            self.set(pair.open, if empty_list { b' ' } else { b'|' });
-            self.set(pair.close, b' ');
-            for comma in pair.commas {
-                let last = self.skip_space(comma + 1) == pair.close;
-                self.set(comma, if last { b' ' } else { b'|' });
-            }
+        if self.touches(start, at + 1) {
+            // The names begin with the dot, behind white space at most.
+            self.set(self.skip_space(names), b'|');
         }
     }
 
-    /// The grammar reads no type in parentheses that begins with `import(`.
+    /// The grammar reads no type in parentheses that begins with `import(`. It
+    /// reads the same type in `[ ]`, as a tuple of it.
     fn parentheses(&mut self, start: usize) {
         let Some(open) = self.space_before(start).checked_sub(1) else {
             return;
@@ -421,24 +412,21 @@ impl Rewrite<'_> {
         {
             return;
         }
-        let Some(pair) = self.pair(open) else {
+        let Some(close) = self.closing(open) else {
             return;
         };
-        let next = self.skip_space(pair.close + 1);
-        if !pair.commas.is_empty()
-            || self.byte(next) == Some(b'=') && self.byte(next + 1) == Some(b'>')
-        {
+        let next = self.skip_space(close + 1);
+        if self.byte(next) == Some(b'=') && self.byte(next + 1) == Some(b'>') {
             return;
         }
-        let mut last = pair.close;
+        let mut last = close;
         while self.byte(last + 1) == Some(b'[') && self.byte(last + 2) == Some(b']') {
             last += 2;
         }
-        if !self.touches(open, last + 1) {
-            return;
+        if self.touches(open, last + 1) {
+            self.set(open, b'[');
+            self.set(close, b']');
         }
-        self.set(open, b' ');
-        self.blank(pair.close, last + 1);
     }
 
     /// `in` and `out` in front of the name of a type parameter.
@@ -478,9 +466,12 @@ impl Rewrite<'_> {
             faults
         };
         let (mut seen, mut done) = (0_usize, 0_usize);
+        // Whether the run behind the mark of that number is JSX text.
+        let mut run: Option<(usize, bool)> = None;
         for fault in faults {
             let from = done.max(fault.start.saturating_sub(1));
-            let mut to = text.len().min(fault.end + 1);
+            // A run that an earlier fault went through is not walked again.
+            let mut to = text.len().min(fault.end + 1).max(done);
             while self.byte(to).is_some_and(|byte| !is_mark(byte)) {
                 to += 1;
             }
@@ -507,13 +498,33 @@ impl Rewrite<'_> {
                             .map(|(at, _)| at)
                             .collect()
                     });
-                    if !self.in_jsx_text(marks, at) && !self.in_attribute(marks, at) {
+                    let k = marks.partition_point(|&mark| mark < at);
+                    let in_text = match run {
+                        Some((of, in_text)) if of == k => in_text,
+                        _ => self.in_jsx_text(marks, k),
+                    };
+                    run = Some((k, in_text));
+                    if !in_text && !self.in_attribute(marks, at) {
                         continue;
                     }
                 }
                 self.set(at, b'_');
             }
         }
+    }
+
+    /// Whether the `;` at `at` ends an entity.
+    fn ends_entity(&self, at: usize) -> bool {
+        let mut start = at;
+        while self
+            .byte_before(start)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'#')
+        {
+            start -= 1;
+        }
+        start
+            .checked_sub(1)
+            .is_some_and(|amp| self.byte(amp) == Some(b'&') && self.is_entity(amp))
     }
 
     /// `&amp;`, `&#123;` and the like.
@@ -543,9 +554,9 @@ impl Rewrite<'_> {
         }
     }
 
-    /// Behind a tag or `}` and in front of a tag or `{`.
-    fn in_jsx_text(&self, marks: &[usize], at: usize) -> bool {
-        let k = marks.partition_point(|&mark| mark < at);
+    /// Behind a tag or `}` and in front of a tag or `{`: the run that ends at
+    /// the mark of number `k`.
+    fn in_jsx_text(&self, marks: &[usize], k: usize) -> bool {
         let (Some(before), Some(&next)) = (k.checked_sub(1), marks.get(k)) else {
             return false;
         };
@@ -555,15 +566,16 @@ impl Rewrite<'_> {
         if !matches!(self.byte(next), Some(b'<' | b'{')) {
             return false;
         }
-        // Behind `}`, code up to the next `{` nearly always has `;` or `=`.
+        let closes = self.byte(next) == Some(b'<') && self.byte(next + 1) == Some(b'/');
+        // Behind `}`, code up to the next `{` nearly always has a `;` or `=`
+        // that ends no entity. No code stands in front of a closing tag.
         if self.byte(previous) == Some(b'}') {
-            let between = self.text.get(previous + 1..next).unwrap_or_default();
-            let entities = between.windows(5).filter(|five| *five == b"&amp;").count();
-            let marked = between
-                .iter()
-                .filter(|byte| matches!(byte, b';' | b'='))
-                .count();
-            return marked == entities;
+            return closes
+                || (previous + 1..next).all(|at| match self.byte(at) {
+                    Some(b'=') => false,
+                    Some(b';') => self.ends_entity(at),
+                    _ => true,
+                });
         }
         if self.byte(previous) != Some(b'>')
             || self.byte_before(previous) == Some(b'=')
@@ -574,7 +586,6 @@ impl Rewrite<'_> {
         if self.byte_before(previous) == Some(b'/') {
             return true;
         }
-        let closes = self.byte(next) == Some(b'<') && self.byte(next + 1) == Some(b'/');
         marks
             .iter()
             .take(before)
@@ -635,26 +646,53 @@ fn tag_name<'t>(element: Node, tag: &str, text: &'t [u8]) -> Option<&'t [u8]> {
     text.get(name.byte_range())
 }
 
-/// The grammar does not compare the names of the two tags of an element, and a
-/// replaced `&` must have been text: in the second tree each one is in JSX text
-/// or in an attribute string, and each element closes what it opens.
-fn markup_holds(tree: &Tree, original: &[u8], read: &[u8]) -> bool {
-    let replaced: Vec<usize> = original
+/// Whether each replaced byte is what it was replaced for: a `.` became the `|`
+/// of a union type, a `(` the `[` of a tuple type, and a `&` is JSX text or in
+/// an attribute string. In a comment or a string the first two say nothing, and
+/// the readers cut their text from the original. The grammar also does not
+/// compare the names of the two tags of an element, so that is done here.
+fn holds(tree: &Tree, original: &[u8], read: &[u8]) -> bool {
+    let replaced: Vec<(usize, u8)> = original
         .iter()
         .zip(read)
         .enumerate()
-        .filter(|(_, (a, b))| **a == b'&' && **b == b'_')
-        .map(|(at, _)| at)
+        .filter(|&(_, pair)| matches!(pair, (b'&', b'_') | (b'.', b'|') | (b'(', b'[')))
+        .map(|(at, (&was, _))| (at, was))
         .collect();
-    let mut held = 0;
+    let mut held = vec![false; replaced.len()];
     let mut cursor = tree.walk();
     let mut nodes = vec![(tree.root_node(), false)];
     while let Some((node, inside)) = nodes.pop() {
         let kind = node.kind();
-        if kind == "jsx_text" || (inside && kind == "string") {
-            let from = replaced.partition_point(|&at| at < node.start_byte());
-            let to = replaced.partition_point(|&at| at < node.end_byte());
-            held += to - from;
+        // Which replaced bytes this node, as a whole, may hold.
+        let markup = kind == "jsx_text" || (inside && kind == "string");
+        let quiet = matches!(kind, "comment" | "string_fragment" | "regex_pattern");
+        if markup || quiet {
+            let from = replaced.partition_point(|&(at, _)| at < node.start_byte());
+            for (&(at, was), held) in replaced.iter().zip(&mut held).skip(from) {
+                if at >= node.end_byte() {
+                    break;
+                }
+                *held |= markup || was != b'&';
+            }
+        }
+        let token = match kind {
+            "union_type" => Some(("|", b'.')),
+            "tuple_type" => Some(("[", b'(')),
+            _ => None,
+        };
+        if let Some((token, wanted)) = token {
+            for child in node
+                .children(&mut cursor)
+                .filter(|child| child.kind() == token)
+            {
+                if let Ok(found) = replaced.binary_search_by_key(&child.start_byte(), |&(at, _)| at)
+                    && replaced.get(found).is_some_and(|&(_, was)| was == wanted)
+                    && let Some(held) = held.get_mut(found)
+                {
+                    *held = true;
+                }
+            }
         }
         if kind == "jsx_element"
             && tag_name(node, "open_tag", original) != tag_name(node, "close_tag", original)
@@ -668,7 +706,7 @@ fn markup_holds(tree: &Tree, original: &[u8], read: &[u8]) -> bool {
         };
         nodes.extend(node.children(&mut cursor).map(|child| (child, inside)));
     }
-    held == replaced.len()
+    held.into_iter().all(|held| held)
 }
 
 #[cfg(test)]

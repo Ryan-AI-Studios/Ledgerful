@@ -107,8 +107,39 @@ fn a_list_or_arguments_behind_an_import_type_are_read() {
         "let a: import('./x').ns.Row<\n  { a: 1; b: 2 },\n>;",
         r#"let a: (import("./x").A | B)[];"#,
         r#"let a: (import("./x").A) | B;"#,
+        r#"let a: (import("./x").A<T> | B);"#,
+        r#"let a: import("./x").Row [];"#,
+        r#"let a: import("./x").Row <string>;"#,
+        r#"let a: import("./x").default[];"#,
+        r#"function f(a): a is import("./x").Row[] {}"#,
+        "/* import(\"./c\").Row[] */ const s = 'import(\"./s\").Row[]';\nlet a: import(\"./x\").Row[];",
     ] {
         check_read("a.ts", form);
+    }
+}
+
+/// The text of each type annotation, cut from the original, is what is written
+/// there.
+#[test]
+fn a_type_keeps_its_whole_text() {
+    for written in [
+        r#"import("./x").Row[]"#,
+        r#"import("./x").Row[ ]"#,
+        r#"import("./x").Row<string>"#,
+        r#"import("./x").Row<A, B>"#,
+        r#"import("./x").R[number][]"#,
+        r#"(import("./x").A | B)[]"#,
+        r#"(import("./x").A) | B"#,
+    ] {
+        let text = format!("let a: {written};\n");
+        let tree = tree_of("a.ts", &text);
+        assert!(!tree.root_node().has_error(), "{written}");
+        let found: Vec<&str> = every(&tree)
+            .iter()
+            .filter(|node| node.kind() == "type_annotation")
+            .map(|node| &text[node.byte_range()])
+            .collect();
+        assert_eq!(found, [format!(": {written}")], "{written}");
     }
 }
 
@@ -119,6 +150,8 @@ fn typeof_import_as_a_type_argument_of_a_call_is_read() {
         r#"const a = await importOriginal<typeof import("../api")>();"#,
         "f(await o<\n  typeof import(\"../api\")\n>());",
         r#"f<import("./x").Row>();"#,
+        r#"const [a] = useState<import("./x").Row[]>([]);"#,
+        r#"const a = useRef<import("./x").Row[][] | null>(null);"#,
     ] {
         check_read("a.ts", form);
     }
@@ -137,6 +170,24 @@ fn variance_marks_are_read() {
         "type A<const in T> = T;",
     ] {
         check_read("a.ts", form);
+    }
+}
+
+/// Type arguments behind an import are an expression that TypeScript knows too,
+/// and the grammar reads it.
+#[test]
+fn an_instantiation_of_an_import_is_not_touched() {
+    for text in [
+        r#"const a = import("./x").Row<A, B>;"#,
+        r#"const a = import("./x").Row<string>;"#,
+    ] {
+        let tree = tree_of("a.ts", text);
+        assert!(!tree.root_node().has_error(), "{text}");
+        assert_eq!(
+            tree.root_node().to_sexp(),
+            first_tree("a.ts", text).root_node().to_sexp(),
+            "{text}"
+        );
     }
 }
 
@@ -182,6 +233,20 @@ fn many_bare_ampersands_are_read() {
 }
 
 #[test]
+fn a_bare_ampersand_behind_an_entity_or_a_semicolon_is_read() {
+    for markup in [
+        "<p>{x} Terms; & Conditions</p>",
+        "<p>{x} a &nbsp; & b</p>",
+        "<p>{x} a &#123; & b <br /></p>",
+    ] {
+        check_read(
+            "a.tsx",
+            &format!("export function Card() {{ return {markup}; }}"),
+        );
+    }
+}
+
+#[test]
 fn an_operator_beside_bare_text_stays() {
     let text = "export function Card() {\n  return <p onClick={() => { if (b) { c() } d = e&f; g < h }}>Q&A & x</p>;\n}\n";
     let tree = tree_of("a.tsx", text);
@@ -216,6 +281,12 @@ fn wrong_code_stays_an_error() {
         "const a = [1, out B];",
         "x = a & & b;",
         "function f( {",
+        r#"const a = import("./x").Row[];"#,
+        r#"x = (import("./x").A)[];"#,
+        "const a = import(\"./x\").Row[];\nlet b: import(\"./y\").B[];",
+        "x = c ? a : import(\"./x\").Foo[0];\nconst d = ;",
+        "interface A<out T> {}\nfor (const k in Obj) {}\nconst a = ;",
+        "interface A<out T> {}\nx = \"k\" in Obj;\nconst a = ;",
     ];
     let tsx = [
         "const a = <p>x & y</div>;",
@@ -246,10 +317,11 @@ fn wrong_code_stays_an_error() {
 
 #[test]
 fn an_expression_beside_a_form_stays() {
-    let text = "export type * from \"./y\";\nconst a = await import(\"./x\");\nx = c ? a : import(\"./x\").then(f);\ny = z < import(\"./x\").y;\nw = a & b;\n";
+    let text = "export type * from \"./y\";\nconst a = await import(\"./x\");\nx = c ? a : import(\"./x\").then(f);\ny = z < import(\"./x\").y;\nw = a & b;\nv = c ? a : import(\"./x\").Foo[0];\n";
     let tree = tree_of("a.ts", text);
     assert!(!tree.root_node().has_error());
-    assert_eq!(loads(&tree), 3);
+    assert_eq!(loads(&tree), 4);
+    assert!(every(&tree).iter().all(|node| node.kind() != "union_type"));
 }
 
 #[test]
