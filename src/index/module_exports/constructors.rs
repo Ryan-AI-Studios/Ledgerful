@@ -97,9 +97,9 @@ pub(crate) struct PythonClasses<'c> {
     plain: BTreeMap<&'c str, PythonClass<'c>>,
     /// The names that only `from .. import` gives.
     imported: HashSet<&'c str>,
-    /// Names that a function or class of the file binds too, see
+    /// How often the functions and classes of the file bind a name too, see
     /// [`python_bindings`]. Which of them code means is not asked.
-    rebound: HashSet<&'c str>,
+    rebound: HashMap<&'c str, usize>,
 }
 
 impl<'c> PythonClasses<'c> {
@@ -109,6 +109,17 @@ impl<'c> PythonClasses<'c> {
             .iter()
             .filter(|(_, class)| class.init)
             .map(|(name, _)| *name)
+    }
+
+    /// How often the file binds the name beside a `def`, `class` or `import`
+    /// outside functions and classes.
+    pub(crate) fn rebound(&self, name: &str) -> usize {
+        self.rebound.get(name).copied().unwrap_or_default()
+    }
+
+    /// Whether only `from .. import` gives the name (0823).
+    pub(crate) fn imports(&self, name: &str) -> bool {
+        self.imported.contains(name)
     }
 
     /// Whether the file has a plain class `name`.
@@ -125,7 +136,7 @@ impl<'c> PythonClasses<'c> {
         'c: 'n,
     {
         for _ in 0..=MAX_STEPS {
-            if self.rebound.contains(name) {
+            if self.rebound(name) > 0 {
                 return None;
             }
             let Some(class) = self.plain.get(name) else {
@@ -145,8 +156,8 @@ impl<'c> PythonClasses<'c> {
     }
 }
 
-/// The names of the bases of a `class_definition` without `object`, and whether
-/// it names a metaclass.
+/// The names of the bases of a `class_definition` without `object`, `Base` for
+/// `Base[T]`, and whether it names a metaclass.
 pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, bool) {
     let mut bases = Vec::new();
     let mut metaclass = false;
@@ -160,6 +171,12 @@ pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, 
             }
             "identifier" if text(base, content) == "object" => {}
             "identifier" => bases.push(text(base, content)),
+            // `Base[T]` is `Base` to the order of the classes (0823).
+            "subscript" => bases.push(
+                base.child_by_field_name("value")
+                    .filter(|value| value.kind() == "identifier")
+                    .map_or("", |value| text(value, content)),
+            ),
             _ => bases.push(""),
         }
     }
@@ -288,12 +305,12 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
                 .map(|child| (child, inside)),
         );
     }
-    let mut classes = PythonClasses {
-        rebound: rebound.into_iter().collect(),
-        ..PythonClasses::default()
-    };
+    let mut classes = PythonClasses::default();
+    for name in rebound {
+        *classes.rebound.entry(name).or_default() += 1;
+    }
     // A function that only reads the name may also say `global`.
-    assigned.extend(global.intersection(&classes.rebound).copied());
+    assigned.extend(global.into_iter().filter(|name| classes.rebound(name) > 0));
     for (name, node) in found {
         let only = given
             .get(name)

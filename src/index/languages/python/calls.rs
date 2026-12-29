@@ -1,5 +1,7 @@
+use super::self_calls::SelfClasses;
 use crate::index::call_graph::{
-    CallEdge, CallKind, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ResolutionStatus, VALUE_EVIDENCE,
+    ABOVE_EVIDENCE, CallEdge, CallKind, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ResolutionStatus,
+    VALUE_EVIDENCE,
 };
 use crate::index::module_exports::constructors::{PythonClasses, python_bases, python_classes};
 use crate::index::symbols::Symbol;
@@ -21,6 +23,7 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     scopes.modules = imported_anywhere(root, content);
     if content.contains("class") {
         scopes.classes = python_classes(root, content);
+        scopes.selves = SelfClasses::read(root, content, &scopes.modules, &scopes.classes);
     }
     let above = &mut Vec::new();
     collect_py_call_edges(path, root, above, content, &mut scopes, &mut edges);
@@ -99,8 +102,11 @@ fn collect_py_call_edges<'t>(
                         let full_text =
                             node.utf8_text(content.as_bytes()).unwrap_or("").to_string();
                         let mut evidence = format!("method_call:{full_text}");
-                        if callee_name == "__init__"
-                            && let Some(mark) = super_mark(callee, above, content, scopes)
+                        let built = (callee_name == "__init__")
+                            .then(|| super_mark(callee, above, content, scopes))
+                            .flatten();
+                        if let Some(mark) =
+                            built.or_else(|| self_mark(node, callee, above, content, scopes))
                         {
                             evidence.push_str(&mark);
                         }
@@ -182,16 +188,29 @@ fn collect_py_value_edges<'t>(
             .filter(|path| is_path_of(path, &scopes.modules)),
         _ => None,
     };
-    if let Some(name) = name {
+    // `self.name` that is handed on uses the method (0823). Without a mark it
+    // says nothing, and neither does `super()` without a sure method.
+    let own = (node.kind() == "attribute" && is_value_position(node, above))
+        .then(|| self_mark(node, node, above, content, scopes))
+        .flatten()
+        .filter(|mark| mark != ABOVE_EVIDENCE);
+    let used = match own {
+        Some(mark) => node.utf8_text(content.as_bytes()).ok().map(|text| {
+            let callee = super::common::extract_py_attribute_qualified(node, content);
+            (callee, format!("{VALUE_EVIDENCE}{text}{mark}"))
+        }),
+        None => name.map(|name| (name.to_string(), format!("{VALUE_EVIDENCE}{name}"))),
+    };
+    if let Some((callee_name, evidence)) = used {
         edges.push(CallEdge {
             caller_name: find_py_enclosing_function(node, above, content),
             caller_file: path.to_path_buf(),
-            callee_name: name.to_string(),
+            callee_name,
             callee_file: None,
             call_kind: CallKind::Direct,
             resolution_status: ResolutionStatus::Resolved,
             confidence: CallKind::Direct.default_confidence(),
-            evidence: format!("{VALUE_EVIDENCE}{name}"),
+            evidence,
             self_type: None,
             args: None,
             at: Some(node.start_byte()),
@@ -304,6 +323,8 @@ struct Scopes<'c> {
     modules: HashSet<&'c str>,
     /// The classes of the file, for their construction (0822).
     classes: PythonClasses<'c>,
+    /// The classes of the file with their methods (0823).
+    selves: SelfClasses<'c>,
 }
 
 impl<'c> Scopes<'c> {
@@ -314,6 +335,7 @@ impl<'c> Scopes<'c> {
             module: None,
             modules: HashSet::new(),
             classes: PythonClasses::default(),
+            selves: SelfClasses::default(),
         }
     }
 
@@ -524,6 +546,118 @@ fn super_mark(
         Ok(class) => format!("{INIT_EVIDENCE}{class}.__init__"),
         Err(base) => format!("{INIT_BASE_EVIDENCE}{base}"),
     })
+}
+
+/// The mark of `self.name`, `cls.name` or `super().name` (0823), the attribute
+/// `member`. Every one on `super()` gets one: it is never linked by its name
+/// alone. `at` is the call of it, or `member` itself, and `above` holds the nodes
+/// above `at`.
+fn self_mark(
+    at: tree_sitter::Node,
+    member: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    content: &str,
+    scopes: &mut Scopes,
+) -> Option<String> {
+    let text = |node: tree_sitter::Node| node.utf8_text(content.as_bytes()).unwrap_or_default();
+    let object = member.child_by_field_name("object")?;
+    let name = text(member.child_by_field_name("attribute")?);
+    match object.kind() {
+        // Without a method there is nothing to look for.
+        "identifier" if scopes.selves.has_methods() => {
+            let class = class_of_object(at, above, text(object), scopes)?;
+            scopes.selves.mark(class, name, false)
+        }
+        "call" if object.child_by_field_name("function").map(text) == Some("super") => {
+            let arguments = object.child_by_field_name("arguments")?;
+            let mut cursor = arguments.walk();
+            let given: Vec<_> = arguments.named_children(&mut cursor).collect();
+            let class = match given.as_slice() {
+                [] => class_of_method(at, above, scopes),
+                // `super(Kit, self)` of the class around the code.
+                [kit, own] => class_of_object(at, above, text(*own), scopes)
+                    .filter(|&class| scopes.selves.name(class) == Some(text(*kit))),
+                _ => None,
+            };
+            let mark = class.and_then(|class| scopes.selves.mark(class, name, true));
+            Some(mark.unwrap_or_else(|| ABOVE_EVIDENCE.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The class of the method whose body `call` stands in itself, which `super()`
+/// without arguments needs.
+fn class_of_method(
+    call: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    scopes: &Scopes,
+) -> Option<usize> {
+    let mut child = call;
+    for &node in above.iter().rev() {
+        match node.kind() {
+            "function_definition" if node.child_by_field_name("body") == Some(child) => {
+                let method = scopes.selves.method(node.id())?;
+                return method.receiver.map(|_| method.class);
+            }
+            "lambda"
+            | "class_definition"
+            | "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => return None,
+            _ => {}
+        }
+        child = node;
+    }
+    None
+}
+
+/// The class whose object or class `name` is where `call` stands: the first
+/// parameter of a method around it that nothing in between binds again.
+fn class_of_object(
+    call: tree_sitter::Node,
+    above: &[tree_sitter::Node],
+    name: &str,
+    scopes: &mut Scopes,
+) -> Option<usize> {
+    let mut child = call;
+    for &node in above.iter().rev() {
+        let body = node.child_by_field_name("body") == Some(child);
+        match node.kind() {
+            "function_definition" if body => {
+                let scope = scopes.of(node, name);
+                if scope.value || scope.function || scope.imported || scope.global {
+                    return None;
+                }
+                if let Some(method) = scopes.selves.method(node.id()) {
+                    return (method.receiver == Some(name)).then_some(method.class);
+                }
+                if scope.parameter {
+                    return None;
+                }
+            }
+            "lambda" if body => {
+                let scope = scopes.of(node, name);
+                if scope.parameter || scope.value {
+                    return None;
+                }
+            }
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression"
+                if scopes.of(node, name).value =>
+            {
+                return None;
+            }
+            // Its body does not see the names of the method around it.
+            "class_definition" => return None,
+            _ => {}
+        }
+        child = node;
+    }
+    None
 }
 
 /// The names that an `import` or `from .. import` statement binds.
@@ -1137,19 +1271,23 @@ class A:\n    def __init__(self):\n        pass\n\
 class B(A):\n    pass\n\
 class C(D):\n    def __init__(self):\n        super().__init__()\n\
 class E(A, D):\n    def __init__(self):\n        super().__init__()\n\
-def f():\n    A()\n    B()\n    D()\n";
+class F(A[int]):\n    pass\n\
+def f():\n    A()\n    B()\n    D()\n    F()\n";
         let found: Vec<String> = extract_calls(Path::new("a.py"), content, &[])
             .unwrap()
             .into_iter()
-            .filter(|e| e.evidence.contains(" #init"))
+            .filter(|e| e.evidence.contains(" #"))
             .map(|e| e.evidence)
             .collect();
         assert_eq!(
             found,
             [
                 "method_call:super().__init__() #initbase:D",
+                // Of several bases the first, as for every method (0823).
+                "method_call:super().__init__() #this:A.__init__",
                 "call_expr:A() #init:A.__init__",
                 "call_expr:B() #init:A.__init__",
+                "call_expr:F() #init:A.__init__",
             ]
         );
     }

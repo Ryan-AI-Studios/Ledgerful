@@ -3,6 +3,7 @@ mod common;
 mod models;
 mod observability;
 mod routes;
+mod self_calls;
 mod symbols;
 pub use calls::extract_calls;
 pub(crate) use calls::{as_names, capture_names, imported_names, parameter_names, target_names};

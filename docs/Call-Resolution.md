@@ -419,6 +419,83 @@ linked with the next `index`, and so is a call when the file between, `export { 
 `ledgerful index --incremental` reads the script files of an older index once more. Run
 `ledgerful index --analyze-graph` to rebuild the call graph.
 
+### `self.name()`, `cls.name()` and `super().name()` in Python (0823)
+
+`self.name(..)` goes to the method `name` of the class around the code when `self` is the first
+parameter of a method of that class, whatever its name, so also `cls.name(..)` in a
+`@classmethod`, in `__new__` and in `__init_subclass__`. A function, lambda or comprehension
+inside the method that does not bind the name again is read the same way. The code of a
+default value, a decorator or a class body is not.
+
+`super().name(..)` starts above the class. Without arguments it has to stand in the method
+itself. `super(Kit, self).name(..)` of the class around the code can also stand in a function
+inside the method. `super().__init__(..)` follows the rules of
+[constructors](#constructors-0822) first, and where they name no class those of this section:
+of several bases the first, and also a base of the file with a decorator. A call on `super()` is never linked by its name alone, so
+it no longer goes to the method that makes it.
+
+A method that is read and not called, inside a method, is a
+[use of it](#a-function-handed-over-by-name-0797), as in `Thread(target=self.run)`,
+`cls.name` or `super().name`. The places are those of a plain name handed over in Python: an
+argument or keyword argument, what is assigned or returned, an item of a list, tuple, set or
+dictionary, an operand of `and`, `or`, a comparison or another operator, a branch of
+`a if c else b`, the body of a lambda or comprehension, and after `yield` or `:=`.
+The rules below are those of a call. `self.name.other`, `self.name[..]`, the target of an
+assignment or of `del`, a condition alone (`if self.name:`), `not self.name` and what a `for`
+walks are no use.
+
+When the class has no such method, the classes above are asked as for
+[`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, and of a
+base that `from .. import` gives only its own method. `Base[T]` is `Base`. A base of the file
+has to be declared above the class, outside functions and classes or beside the class.
+As for a constructor, a base whose name the file binds to anything else, in any scope, is not
+followed.
+
+With several bases Python's order is followed only when every class above is in the file and
+none is met twice. Otherwise only the first base of the first such class is asked, and for
+`super()` in a class with several bases that is always so, because the next class depends on
+the object.
+
+A name is not linked when it can hold something else:
+
+- a method of the class, or of a base of the file, assigns `self.name` (this does not
+  concern `super()`), or the file assigns `Kit.name`;
+- the class body assigns `name`, also as `name: Callable`, in `__slots__`, by an `import` or
+  as a nested class;
+- the method is a property: a decorator with `property`, `lazy` or `reify` in its name, or
+  `setter`, `getter` or `deleter`. Every other decorator is taken to wrap the method, which
+  stays one: `@classmethod`, `@staticmethod`, `@abstractmethod`, `@overload`, `lru_cache` and
+  any not listed here.
+
+A name such as `__name` is changed by Python, so only the class itself is asked. A method
+that is defined twice in a class, in `if` and `else` or as overloads, has one entry in the
+index and is linked. Two classes of one name in a file give no link to their methods. The
+methods of a class with a decorator, such as a dataclass, are linked. The method that the
+code names is the target, even when a subclass can override it.
+
+Not linked:
+
+- a call in a `@staticmethod`, or after the name of the object was bound again;
+- `self.name()` in a metaclass, which is a class with a base `type` or one whose name ends
+  in `Meta` or `Metaclass`, and in a class with `__getattribute__`;
+- `self.other.name()`, `Kit.name(self)`, `type(self).name()`, `self().name()` and
+  `getattr(self, "name")()`;
+- a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
+  `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
+  test class therefore has no target;
+- `super(Other, self)` with another class than the one around the code;
+- the `self` of a method that a method of a class written inside it uses.
+
+Not seen: `setattr`, `self.__dict__`, an assignment to the object from outside the class, and a
+metaclass that only an imported base has. In an imported base only the entry `Base.name` of its
+file is read, so a property there is linked, also when it is only read, and so is a name that
+its file also assigns.
+
+`index` and `index --incremental` build the call graph anew, also when only the file of a base
+class changed. `watch` does not read the callers again, as for `this.name()`.
+`ledgerful index --incremental` reads the Python files of an older index once more. Run
+`ledgerful index --analyze-graph` to rebuild the call graph.
+
 ### Constructors (0822)
 
 `new Kit(..)` in TypeScript and JavaScript is a call of `Kit.constructor`, and `Kit(..)` in
@@ -439,8 +516,9 @@ A class of the calling file that has no constructor of its own uses the one of t
 it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
 classes, and of an imported base only its own constructor. An imported class without its own
 constructor is not linked. `super(..)` in a constructor of a script is a call of the
-constructor above. `super().__init__(..)` and `super(Kit, self).__init__(..)` of Python are
-too, when the class has one base beside `object`.
+constructor above, and so are `super().__init__(..)` and `super(Kit, self).__init__(..)` of
+Python. With several bases beside `object` the first one is asked, as for
+[`super().name()`](#selfname-clsname-and-supername-in-python-0823).
 
 For a class of the calling file, and for the base class of every `super` call, the file may
 bind the name only once, in any scope and in any way, and in Python not inside a function: a second class, a variable, a
@@ -456,14 +534,14 @@ Not linked:
 - `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
 - in Python a class with a decorator or a written `metaclass=`, a class with `__new__` and no
   `__init__`, a class without `__init__` that has several bases or a base written with a dot
-  (`lib.Base`), and a name that only `from a import *` gives.
+  (`lib.Base`), and a name that only `from a import *` gives. A base `Base[T]` is `Base` (0823).
 
 A metaclass that a base class has is not seen, and neither is a constructor that returns
 another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,
 C and C++, `cls(..)`, `type(self)(..)`, and classes without a written `__init__`, such as
 dataclasses and named tuples. A link that a call already had stays: `new load()` of a function
-is a call of the function. A `super().__init__()` whose base is not known keeps the rules by
-name, which can pick another `__init__`.
+is a call of the function. A `super().__init__()` whose base is not known is not linked
+(0823).
 
 `index` and `index --incremental` build the call graph anew, also when a class gains or loses
 its constructor or its base. `watch` does not read the callers again: it drops the link of a
@@ -524,7 +602,8 @@ field or property value (also `{ handler }`), an item of an array or tuple, what
 assigned, defaulted or returned, the last expression of a block or arrow function,
 `&f`, `f as T`, a side of an operator, a branch of `? :`, `if` or `match`, a JSX
 attribute `{f}`, and a decorator `@f`. Names in types, patterns, imports, exports, keys, labels, member names
-after a dot, and macros that are not read (above) are not. A path to a function of a
+after a dot, and macros that are not read (above) are not. `this.name` of a script (0816) and
+`self.name` of Python (0823) are, when they mean a method of the class. A path to a function of a
 module, `lib.f`, is one (0803, below). A parameter or local
 variable of the name wins, as for a call.
 

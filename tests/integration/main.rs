@@ -93,6 +93,7 @@ mod cli_scan;
 mod cli_scannability;
 mod cli_search;
 mod cli_search_trigrams;
+mod cli_self_methods;
 mod cli_semantic_honesty;
 mod cli_semantic_portions;
 mod cli_semantic_progress_0161;

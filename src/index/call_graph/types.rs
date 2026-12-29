@@ -82,6 +82,9 @@ pub(crate) const THIS_EVIDENCE: &str = " #this:";
 /// Before the imported base class at the end of that evidence, when the method
 /// can only be one of it.
 pub(crate) const SUPER_EVIDENCE: &str = " #super:";
+/// Ends the evidence of `super().name` of Python when nothing says which method
+/// that is: it is not linked by its name (0823).
+pub(crate) const ABOVE_EVIDENCE: &str = " #above";
 
 /// What the mark of `this.name` or `super.name` says (0816).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +155,7 @@ pub(crate) fn stored_evidence(evidence: &str) -> &str {
     if this_mark(evidence).is_some()
         || constructed(evidence).is_some()
         || init_mark(evidence).is_some()
+        || evidence.ends_with(ABOVE_EVIDENCE)
     {
         return evidence
             .rsplit_once(" #")
@@ -386,6 +390,7 @@ mod this_mark_tests {
             ("call_expr:a() #own", "call_expr:a()"),
             ("value:a #itself", "value:a"),
             ("method_call:new A().b() #new:A", "method_call:new A().b()"),
+            ("method_call:super().a() #above", "method_call:super().a()"),
         ] {
             assert_eq!(stored_evidence(marked), stored);
         }
