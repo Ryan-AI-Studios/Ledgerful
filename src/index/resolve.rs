@@ -26,9 +26,10 @@ pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
 };
 pub(crate) use imports::{join as join_path, python_bases, script_paths};
-pub use module_calls::ModuleRef;
+pub use module_calls::{Made, ModuleRef};
 pub(crate) use module_calls::{
-    resolve_constructed, resolve_constructor, resolve_given, resolve_module_call, resolve_super,
+    resolve_constructed, resolve_constructor, resolve_given, resolve_made, resolve_module_call,
+    resolve_super,
 };
 mod reach;
 pub use reach::{Around, Hidden, Reach, RustFacts};
@@ -218,6 +219,15 @@ pub fn normalize_callee_name(name: &str) -> String {
 /// Last segment after `.` (assumes already normalized).
 pub fn bare_segment(normalized: &str) -> &str {
     normalized.rsplit('.').next().unwrap_or(normalized)
+}
+
+/// Whether the project has a method `name`, without which no object needs to
+/// be followed (0845).
+pub(crate) fn has_method(by_bare: &HashMap<String, Vec<ResolveCandidate>>, name: &str) -> bool {
+    by_bare.get(name).is_some_and(|all| {
+        all.iter()
+            .any(|c| is_callable_kind(&c.symbol_kind) && c.qualified_name.contains('.'))
+    })
 }
 
 /// Build a [`ResolveCandidate`] from a DB row / index row.

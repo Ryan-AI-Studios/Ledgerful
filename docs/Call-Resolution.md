@@ -149,6 +149,8 @@ closure, a macro or a symbol outside the index.
    - \>1 → `AMBIGUOUS`
    - 0 and multi-segment → **`UNRESOLVED` always** (no bare-segment fallthrough). This keeps
      `json.loads` / `axios.get` external even when a same-file Method is named `loads` / `get`.
+     The exception is a name whose first part is a variable that holds an object of a known
+     class, see [a method called on a variable](#a-method-called-on-a-variable-0845).
    Type arguments are ignored (0740): `x.get::<T>()` is read as the method call
    `x.get()`, and `size_of::<T>()`, `a::b::<T>()` or `Type::<T>::new()` as
    `DIRECT` calls of `size_of`, `a.b` and `Type.new`.
@@ -366,6 +368,54 @@ still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of
 its name has no known target, or stands outside the functions that have a name.
+
+### A method called on a variable (0845)
+
+`kit = Kit()` then `kit.run()` in Python, and `const kit = new Kit()` then `kit.run()` in
+TypeScript and JavaScript, are a call of `Kit.run`. So is `Kit().run()` in Python (`new
+Kit().run()` of a script is [a method of a class](#a-method-of-a-class-0818)).
+
+**The variable.** The nearest binding of `kit` around the call has to be that construction,
+and the only binding of its scope. A call in a function inside sees the same variable.
+
+- Script: `const`, `let` or `var kit = new Kit(..)`, also in brackets, with `as T`,
+  `satisfies T` or `!`. The file never assigns `kit` again. `Kit` is a plain name.
+- Python: `kit = Kit(..)` or `kit: Kit = Kit(..)` in a function or the module. No branch binds
+  `kit` otherwise, and the file has no `global kit`, `nonlocal kit` or `del kit`. A class body
+  is not read, and `with Kit() as kit` is not followed, since `__enter__` can return anything.
+
+**The class** is what `Kit` means where the object is made, also under another import name:
+a class that the file declares outside functions and classes (Python) or once (script), or
+one that an import gives, followed as for [a method of a class](#a-method-of-a-class-0818).
+It does not need a constructor or `__init__`, and it can be a dataclass.
+
+A class of the calling file without the method asks the class that it extends, by the rules of
+[`this.name()`](#thisname-and-supername-0816) and
+[`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported class without the
+method is not linked. Neither is `new Kit().name()` of a script with a method of a base class.
+
+**Never a guess.** In every other case the call stays `kit.run` and `UNRESOLVED`. It never
+goes to the only method `run` of the project. Not linked:
+
+- the file assigns `kit.run` or `Kit.run`;
+- a script's `get` or `set` of the name, or a name in the class that is no method;
+- in Python a property, a nested class or a name that the body or a method gives a value
+  (`self.run = ..`); a class with a written `metaclass=`, or with a decorator other than
+  `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final`
+  or `typing.final`;
+- a `Kit` that is a function, a parameter or a local;
+- `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories;
+- a parameter or field with a type (`kit: Kit`, `this.kit.run()`, `self.kit.run()`);
+- a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
+  use, as `new Kit().run` is none.
+
+`Kit().run()` in Python keeps the answer that it had before when its class or method is not
+sure; that rule goes by the name `run` alone.
+
+A file is read for this only when the project has a method of the called name. `index` and
+`index --incremental` build the call graph anew; `watch` does not read the callers again.
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
 ### `this.name()` and `super.name()` (0816)
 
@@ -1254,6 +1304,8 @@ The following remain out of reach of a name+path heuristic:
 - Macro-generated symbols
 - Dynamic / reflective dispatch
 - Trait / interface dispatch that needs type inference on the receiver
+- The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845):
+  no types of parameters or fields, and no factories
 - Multi-package root mapping for names of several parts (Cargo workspace
   members), nested `go.mod`, `tsconfig` paths / legacy `baseUrl` — 0092 Part 2,
   declined without a fixture
@@ -1263,7 +1315,9 @@ The following remain out of reach of a name+path heuristic:
 Third-party and stdlib calls must stay `UNRESOLVED`. Conflating “external” with
 “we did not try” is an honesty failure. Python/TypeScript member calls are stored
 as dotted `receiver.field` (same shape Go uses for import-package selectors). The
-resolver refuses bare-segment fallthrough on multi-segment names, so neither a
+resolver refuses bare-segment fallthrough on multi-segment names (a
+[variable that holds an object](#a-method-called-on-a-variable-0845) names its class, which is
+no fallthrough), so neither a
 unique local function nor a same-file Method named `loads` can absorb
 `json.loads`. The same rule applies to Rust `use std::fs` + `fs::write` even
 when a local `mod fs` exists elsewhere in the crate.

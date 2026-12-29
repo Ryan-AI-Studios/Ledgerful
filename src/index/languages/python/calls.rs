@@ -225,6 +225,26 @@ fn collect_py_value_edges<'t>(
     above.pop();
 }
 
+/// The classes of a parsed file with their methods (0823, 0845).
+pub(crate) fn self_classes<'c>(
+    root: tree_sitter::Node,
+    content: &'c str,
+    classes: &PythonClasses<'c>,
+) -> SelfClasses<'c> {
+    SelfClasses::read(root, content, &imported_anywhere(root, content), classes)
+}
+
+/// The same for a file that is not parsed yet; `None` when it cannot be.
+pub(crate) fn read_self_classes(content: &str) -> Option<SelfClasses<'_>> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .ok()?;
+    let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
+    let root = tree.root_node();
+    Some(self_classes(root, content, &python_classes(root, content)))
+}
+
 /// The names that an import anywhere in the file binds.
 fn imported_anywhere<'c>(root: tree_sitter::Node, content: &'c str) -> HashSet<&'c str> {
     let mut names = HashSet::new();

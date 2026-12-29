@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in JavaScript, TypeScript and Python `kit.run()` on a variable that holds `new Kit()` or `Kit()`, and Python's `Kit().run()`, are now calls of the method `run` of `Kit`. Before, such a call had no target, so a changed method named no caller. More callers can raise `riskLevel`. Only a sure class and method count. Run `ledgerful index --analyze-graph` to read the script and Python files again and rebuild the call graph. Details in `docs/breaking.md` (0845).
+
 ## [0.2.27] - 2026-12-29
 
 **Breaking:** the first command of this release upgrades the project database (`ledger.db`) to schema 65. An older `ledgerful` can still read it but no longer write to it, and Git commits and pushes are blocked while an older one runs in the hooks. Update every copy on the machine, see `docs/breaking.md`.

@@ -359,6 +359,16 @@ impl<'c> Classes<'c> {
         }
     }
 
+    /// The mark of `this.name` in the class `class` that the file declares
+    /// outside any block, which is also what a call on an object of it reaches
+    /// (0845).
+    pub(super) fn mark_of(&self, class: &str, name: &str) -> Option<String> {
+        let &Some(id) = self.declared.get(&(self.root, class))? else {
+            return None;
+        };
+        self.mark(Owner::Class(id), false, name, false)
+    }
+
     /// The mark for the member `name` of `this`, or of `super`.
     fn mark(&self, owner: Owner, statics: bool, name: &str, is_super: bool) -> Option<String> {
         let id = match owner {

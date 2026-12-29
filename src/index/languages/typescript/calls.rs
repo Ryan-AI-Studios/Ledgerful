@@ -50,6 +50,29 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
     Ok(edges)
 }
 
+/// The classes of a script, for a method that is called on an object of one
+/// (0845).
+pub(crate) struct ScriptClasses<'c>(Classes<'c>);
+
+impl<'c> ScriptClasses<'c> {
+    /// `None` when the file cannot be parsed.
+    pub(crate) fn read(path: &str, content: &'c str) -> Option<Self> {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&super::select_ts_language(Some(Path::new(path))))
+            .ok()?;
+        let tree = crate::index::syntax_tree::parse(&mut parser, content).ok()?;
+        let root = tree.root_node();
+        let written = script_methods(root, content);
+        Some(Self(Classes::read(root, content, &written)))
+    }
+
+    /// See [`Classes::mark_of`].
+    pub(crate) fn mark_of(&self, class: &str, name: &str) -> Option<String> {
+        self.0.mark_of(class, name)
+    }
+}
+
 /// Whether the name says that a tool shortened the names in the script.
 pub(crate) fn has_minified_name(path: &str) -> bool {
     let path = path.to_ascii_lowercase();

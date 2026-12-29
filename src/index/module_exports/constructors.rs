@@ -100,6 +100,9 @@ pub(crate) struct PythonClasses<'c> {
     /// How often the functions and classes of the file bind a name too, see
     /// [`python_bindings`]. Which of them code means is not asked.
     rebound: HashMap<&'c str, usize>,
+    /// The classes whose methods an object of them surely has, as far as the
+    /// statement of the class says (0845).
+    objects: BTreeSet<&'c str>,
 }
 
 impl<'c> PythonClasses<'c> {
@@ -109,6 +112,13 @@ impl<'c> PythonClasses<'c> {
             .iter()
             .filter(|(_, class)| class.init)
             .map(|(name, _)| *name)
+    }
+
+    /// The only class of their name, outside functions and classes, without a
+    /// metaclass and with no other decorator than one that keeps the methods
+    /// (0845).
+    pub(super) fn objects(&self) -> impl Iterator<Item = &'c str> {
+        self.objects.iter().copied()
     }
 
     /// How often the file binds the name beside a `def`, `class` or `import`
@@ -187,6 +197,74 @@ pub(crate) fn python_classes<'c>(root: Node, content: &'c str) -> PythonClasses<
     let mut given = Given::new();
     read_python(root, content, &mut given);
     python_classes_of(root, content, &given)
+}
+
+/// Whether every decorator of the class is one that leaves its methods as they
+/// are (0845).
+fn keeps_methods(class: Node, content: &str) -> bool {
+    let Some(decorated) = class
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+    else {
+        return true;
+    };
+    parts(decorated)
+        .into_iter()
+        .filter(|part| part.kind() == "decorator")
+        .all(|decorator| {
+            let used = decorator.named_child(0).map(|used| {
+                let function = used.child_by_field_name("function");
+                function.filter(|_| used.kind() == "call").unwrap_or(used)
+            });
+            matches!(
+                used.map(|used| text(used, content)),
+                Some(
+                    "dataclass"
+                        | "dataclasses.dataclass"
+                        | "total_ordering"
+                        | "functools.total_ordering"
+                        | "final"
+                        | "typing.final"
+                )
+            )
+        })
+}
+
+/// By class of a script, the names that it has a `get` or `set` of: a call of
+/// one calls a value, not the function (0845).
+pub(super) fn script_accessors<'c>(
+    root: Node,
+    content: &'c str,
+) -> BTreeMap<&'c str, BTreeSet<&'c str>> {
+    let mut found: BTreeMap<&'c str, BTreeSet<&'c str>> = BTreeMap::new();
+    if !content.contains("get ") && !content.contains("set ") {
+        return found;
+    }
+    let mut nodes = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = nodes.pop() {
+        if matches!(
+            node.kind(),
+            "class_declaration" | "abstract_class_declaration" | "class"
+        ) && let Some(name) = node.child_by_field_name("name")
+            && let Some(body) = node.child_by_field_name("body")
+        {
+            for member in parts(body) {
+                let mut words = member.walk();
+                if member.kind() == "method_definition"
+                    && member
+                        .children(&mut words)
+                        .any(|word| matches!(word.kind(), "get" | "set"))
+                    && let Some(accessor) = member.child_by_field_name("name")
+                {
+                    let class = found.entry(text(name, content)).or_default();
+                    class.insert(text(accessor, content));
+                }
+            }
+        }
+        nodes.extend(node.named_children(&mut cursor));
+    }
+    found
 }
 
 /// What the body of a class says, or `None` when it binds `__init__` in a way
@@ -278,10 +356,7 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
                 if let Some(name) = node.child_by_field_name("name") {
                     let name = text(name, content);
                     *count.entry(name).or_default() += 1;
-                    let decorated = node
-                        .parent()
-                        .is_some_and(|parent| parent.kind() == "decorated_definition");
-                    if !hidden && !decorated {
+                    if !hidden {
                         found.push((name, node));
                     }
                 }
@@ -320,6 +395,16 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
         }
         let (bases, metaclass) = python_bases(node, content);
         if metaclass {
+            continue;
+        }
+        if keeps_methods(node, content) {
+            classes.objects.insert(name);
+        }
+        // A construction of a decorated class is not followed (0822).
+        if node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "decorated_definition")
+        {
             continue;
         }
         if let Some((init, new)) = python_body(node, content) {

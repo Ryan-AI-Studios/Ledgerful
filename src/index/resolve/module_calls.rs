@@ -11,7 +11,9 @@ use super::{
     Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
 };
 use crate::index::call_graph::{InitMark, init_mark};
-use crate::index::module_exports::{GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_NAME, GIVEN_STAR};
+use crate::index::module_exports::{
+    GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_NAME, GIVEN_OBJECT, GIVEN_STAR,
+};
 use std::collections::HashSet;
 
 /// How many files are followed behind one name.
@@ -24,6 +26,21 @@ const MAX_DEPTH: usize = 8;
 pub struct ModuleRef {
     pub(crate) module: String,
     pub(crate) member: Option<String>,
+}
+
+/// A method that is called on an object, with what the scopes of the file say
+/// of its class (0845).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub(crate) method: String,
+    /// The class, when the calling file declares it.
+    pub(crate) own: Option<String>,
+    /// The class of the calling file above `own` that has the method when `own`
+    /// does not.
+    pub(crate) above: Option<String>,
+    /// The imports that the class can be; with `own`, those of the imported
+    /// class above it.
+    pub(crate) from: Vec<ModuleRef>,
 }
 
 /// What a module says of a name.
@@ -57,6 +74,9 @@ struct Search<'s, 'a> {
     /// The method is a constructor: only a class that surely declares it has it
     /// (0822).
     constructs: bool,
+    /// The method is called on an object: not where the name can be a value
+    /// (0845).
+    object: bool,
 }
 
 /// The module `member` below the Python module `module`.
@@ -278,6 +298,16 @@ impl<'a> Search<'_, 'a> {
         if self.constructs && self.row(file_id, &format!("{GIVEN_CTOR}{owner}")).is_none() {
             return Answer::Doubt;
         }
+        if self.object {
+            // Python needs the row, a script has one only for what to leave out.
+            match self.row(file_id, &format!("{GIVEN_OBJECT}{owner}")) {
+                Some(values) if values.lines().any(|value| value == method) => {
+                    return Answer::Doubt;
+                }
+                None if self.python => return Answer::Doubt,
+                _ => {}
+            }
+        }
         let input: &ResolveInput<'a> = self.input;
         let named = input
             .candidates_by_qualified
@@ -315,6 +345,45 @@ impl<'a> Search<'_, 'a> {
     }
 }
 
+/// The method of the class that the object of the call is made of (0845): that
+/// of the class itself, or of one above a class of the calling file. `None`
+/// unless that is one sure method.
+pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
+    let made = input.reach?.made?;
+    let python = match input.family(input.caller_file_id)? {
+        Family::Python => true,
+        Family::Script => false,
+        _ => return None,
+    };
+    let mut search = Search {
+        input,
+        imports: input.imports?,
+        python,
+        asked: HashSet::new(),
+        settled: false,
+        constructs: false,
+        object: true,
+    };
+    let caller = input.caller_file_id;
+    let mut answer = Answer::Nothing;
+    if let Some(class) = made.own.as_deref() {
+        answer = search.method_in(caller, class, &made.method);
+        if let (Answer::Nothing, Some(above)) = (answer, made.above.as_deref()) {
+            answer = search.method_in(caller, above, &made.method);
+        }
+    }
+    if matches!(answer, Answer::Nothing) {
+        for of in &made.from {
+            search.asked.clear();
+            answer = answer.and(search.method_of(caller, of, &made.method));
+        }
+    }
+    match answer {
+        Answer::One(target) => Some(resolved(target)),
+        _ => None,
+    }
+}
+
 /// The target of `receiver.name` when the receiver is a module of the project
 /// that has the function `name`, or in a script a class or function that it
 /// imports with the method `name`; also of `new Receiver().name` there (0818).
@@ -340,6 +409,7 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        object: false,
     };
     let mut answer = Answer::Nothing;
     // Several places, as with `try: import fast as m`: one function at most.
@@ -378,6 +448,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        object: false,
     };
     let mut answer = Answer::Nothing;
     for of in given {
@@ -416,6 +487,7 @@ pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<Re
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        object: false,
     };
     let mut answer = Answer::Nothing;
     for of in receiver {
@@ -443,6 +515,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        object: false,
     };
     for of in reach.receiver {
         search.asked.clear();
@@ -517,6 +590,7 @@ pub(crate) fn resolve_constructor(
         asked: HashSet::new(),
         settled: false,
         constructs: true,
+        object: false,
     };
     let mut answer = Answer::Nothing;
     for of in classes {

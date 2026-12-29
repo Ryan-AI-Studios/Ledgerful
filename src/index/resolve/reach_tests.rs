@@ -76,6 +76,7 @@ impl Project {
             given: &[],
             class_from: &[],
             hidden: Hidden::default(),
+            made: None,
         };
         reach.allows(&candidate, caller_id)
     }
@@ -259,6 +260,7 @@ fn a_row_without_facts_stays() {
         given: &[],
         class_from: &[],
         hidden: Hidden::default(),
+        made: None,
     };
     assert!(reach.allows(&candidate, 2));
 }

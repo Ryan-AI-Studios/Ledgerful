@@ -17,6 +17,12 @@
 //! A row [`GIVEN_CTOR`] with a name says that the class of this name surely
 //! declares its constructor, see [`constructors`] (0822).
 //!
+//! A row [`GIVEN_OBJECT`] with a class name says what a call on an object of
+//! the class may not be (0845): its lines are the names that are no method. A
+//! Python file has one for each class whose methods are sure, and without one
+//! no such call is linked. A script has one only for a class with a `get` or
+//! `set`.
+//!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
 //! A row [`GIVEN_ITSELF`] says which function `module.exports` of a script is
@@ -32,7 +38,7 @@ pub(crate) mod offered;
 
 use crate::index::bindings::FileBinding;
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
-use crate::index::languages::python::{capture_names, target_names};
+use crate::index::languages::python::{capture_names, self_classes, target_names};
 use crate::index::languages::typescript::function_value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -43,6 +49,7 @@ pub(crate) const GIVEN_NAME: &str = "#out:";
 pub(crate) const GIVEN_STAR: &str = "#out:*";
 pub(crate) const GIVEN_ITSELF: &str = "#itself";
 pub(crate) const GIVEN_CTOR: &str = "#ctor:";
+pub(crate) const GIVEN_OBJECT: &str = "#obj:";
 /// The kind of these rows.
 const KIND: &str = "given_out";
 
@@ -95,15 +102,25 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         row(format!("{GIVEN_NAME}{name}"), lines.join("\n"))
     }));
     rows.extend(itself.map(|line| row(GIVEN_ITSELF.to_string(), line)));
+    let mut objects: Vec<(&str, BTreeSet<&str>)> = Vec::new();
     let built: Vec<&str> = if python {
-        constructors::python_classes(root, content)
-            .declaring()
-            .collect()
+        let classes = constructors::python_classes(root, content);
+        if classes.objects().next().is_some() {
+            let mut values = self_classes(root, content, &classes).object_values();
+            let plain = classes.objects();
+            objects.extend(plain.filter_map(|name| Some((name, values.remove(name)?))));
+        }
+        classes.declaring().collect()
     } else {
+        objects.extend(constructors::script_accessors(root, content));
         constructors::script_classes(root, content)
             .into_iter()
             .collect()
     };
+    rows.extend(objects.into_iter().map(|(name, values)| {
+        let values: Vec<&str> = values.into_iter().collect();
+        row(format!("{GIVEN_OBJECT}{name}"), values.join("\n"))
+    }));
     rows.extend(
         built
             .into_iter()

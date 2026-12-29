@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A method called on a variable names its class (0845)
+
+In TypeScript, JavaScript and Python, `kit.run()` after `kit = new Kit()` or `kit = Kit()` is now linked to `Kit.run`, and so is Python's `Kit().run()`. Before, such a call was stored as `kit.run` `UNRESOLVED`, and a change of `Kit.run` named no caller.
+
+- A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
+- A Python `Kit().run()` that was `AMBIGUOUS`, or linked to another `run` of the calling file, now goes to the `run` of `Kit`.
+- `ledgerful index --incremental` reads the script and Python files of an older index once more. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method called on a variable".
+
 ### Version 0.2.26 cannot write after the update (schema 65)
 
 The first command of the new release upgrades `ledger.db` from schema 64 (0.2.26) to 65. History, signatures and open transactions stay. No command undoes the upgrade. With 0.2.26, `ledger status`, `search`, `hotspots` and `change-context` still work, but `ledger start`, `index`, `scan --impact` and `doctor` stop with `This project's database was upgraded by a newer Ledgerful (schema version 65; this one supports 64).` The Git hooks run the `ledgerful` that is first on `PATH`; if that is an older one, commits and pushes are refused with `Blocked by ledger state`. Update every copy that works on the project, including the ones used by an editor or an MCP client. To be able to return, copy the `.ledgerful` folder before the update; with that copy put back, the older release works again, without what was recorded since.

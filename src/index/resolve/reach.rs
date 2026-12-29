@@ -4,7 +4,7 @@
 //! Only proven facts count. A symbol without a fact, or a file whose place in
 //! the module tree is not proven, leaves the candidate in.
 
-use super::{ImportIndex, ModuleRef, ResolveCandidate};
+use super::{ImportIndex, Made, ModuleRef, ResolveCandidate};
 use crate::index::call_graph::{CallEdge, CallKind};
 use crate::index::symbols::META_IN_TESTS;
 use std::collections::{HashMap, HashSet};
@@ -84,6 +84,8 @@ pub struct Reach<'a> {
     pub class_from: &'a [ModuleRef],
     /// What the name of the receiver surely is not (0818).
     pub hidden: Hidden,
+    /// The object that the method is called on, when its class is named (0845).
+    pub made: Option<&'a Made>,
 }
 
 /// What the name `X` of `X.name()` or `new X().name()` in a script surely is
@@ -111,6 +113,7 @@ impl<'a> Reach<'a> {
             given: &[],
             class_from: &[],
             hidden: Hidden::default(),
+            made: None,
         }
     }
 

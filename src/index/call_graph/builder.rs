@@ -7,11 +7,11 @@ use crate::index::orchestrator::lifecycle::is_supported_code_source_path;
 use crate::index::parallel_steps::map_in_order;
 use crate::index::resolve::{
     Around, Family, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput,
-    ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, is_callable_kind,
-    resolve_callee, resolve_candidate_from_row, resolve_constructed, resolve_constructor,
-    resolve_given, resolve_itself, resolve_loaded, resolve_module_call, resolve_own_name,
-    resolve_required, resolve_script_method, resolve_tag, resolve_this, resolve_value,
-    rust_method_call, unlinked_call,
+    ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
+    is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
+    resolve_constructor, resolve_given, resolve_itself, resolve_loaded, resolve_made,
+    resolve_module_call, resolve_own_name, resolve_required, resolve_script_method, resolve_tag,
+    resolve_this, resolve_value, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -158,12 +158,16 @@ impl CallContext {
             let (receiver, hidden) = receivers.of(call_edge);
             let given = receivers.of_plain(call_edge);
             let (class_from, shadowed) = receivers.of_class(call_edge);
+            let made = receivers.made(call_edge, |method| {
+                has_method(&self.candidates_by_bare, method)
+            });
             let mut reach = Reach::of(&self.rust_facts, call_edge, &around);
             reach.receiver = &receiver;
             reach.hidden = hidden;
             reach.given = &given;
             reach.class_from = &class_from;
             reach.hidden.class |= shadowed;
+            reach.made = made.as_ref();
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))
             }) {
@@ -480,11 +484,27 @@ pub(crate) fn around_call<'w>(
         .around(at)
 }
 
+/// The target of a call. A method that is called on an object goes to that of
+/// the object's class when nothing else links it, and Python's `Kit().run()`,
+/// whose callee is `run` alone, goes there first (0845). In doubt the call stays
+/// as the other rules leave it.
+pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    let bare = !call.callee_name.contains('.');
+    if bare && let Some(found) = resolve_made(&input) {
+        return found;
+    }
+    let found = resolve_by_evidence(call, input);
+    if bare || found.status != ResolutionStatus::Unresolved {
+        return found;
+    }
+    resolve_made(&input).unwrap_or(found)
+}
+
 /// The target of a call. A construction that has none as it is written goes to
 /// the constructor of its class (0822). `super(..)` and `super().__init__()`
 /// with a mark go only there. `self.name()` and `super().name()` of Python go
 /// only where their mark says (0823).
-pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+fn resolve_by_evidence(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let constructor = || resolve_constructor(&input, &call.evidence);
     if init_mark(&call.evidence).is_some()
         && (call.callee_name == "super" || call.evidence.starts_with("method_call:"))
