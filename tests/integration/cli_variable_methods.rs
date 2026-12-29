@@ -165,9 +165,9 @@ const APP_TS: &str = "import { Kit, Getter } from './kit';\n\
     export function typed(kit: Kit) { kit.run(); }\n\
     export class Holder { kit: Kit = new Kit(); go() { this.kit.run(); } }\n";
 
-/// The only `new` of the file is followed by a line break.
-const NEWLINE_JS: &str =
-    "class Line { run() {} }\nfunction line() { const kit = new\n\tLine(); kit.run(); }\n";
+/// The only `new` of the file is followed by a tab.
+const TAB_JS: &str =
+    "class Line { run() {} }\nfunction line() { const kit = new\tLine(); kit.run(); }\n";
 
 /// A file that imports nothing.
 const ALONE_JS: &str = "class Alone { run() {} }\n\
@@ -180,7 +180,7 @@ const TS_LINKS: [&str; 7] = [
     "app.ts:own -> app.ts:Own.run",
     "app.ts:plain -> kit.ts:Kit.run",
     "app.ts:renamed -> kit.ts:Kit.run",
-    "newline.js:line -> newline.js:Line.run",
+    "tab.js:line -> tab.js:Line.run",
 ];
 
 /// A file without any import.
@@ -424,7 +424,7 @@ fn a_variable_of_a_script_calls_the_method_of_its_class__slow() {
         ("kit.ts", KIT_TS),
         ("app.ts", APP_TS),
         ("alone.js", ALONE_JS),
-        ("newline.js", NEWLINE_JS),
+        ("tab.js", TAB_JS),
     ]);
     assert_eq!(links(&root), TS_LINKS);
 }
@@ -439,6 +439,178 @@ fn the_edges_of_a_python_class_that_is_or_is_not_followed__slow() {
         ("bare.py", "class Bare:\n    pass\n"),
     ]);
     assert_eq!(links(&root), EDGE_LINKS);
+}
+
+/// A name that a class has as `static` only is no method of its objects. Where
+/// the file assigns `Assigned.run`, no call of it is linked.
+const STATICS_TS: &str = r#"export class Base {
+  run() {}
+}
+export class Kit extends Base {
+  static run() {}
+}
+export class Lone {
+  static run() {}
+}
+export class Field {
+  static run = () => {};
+}
+export class Later {}
+Later.run = function () {};
+export class Both {
+  static run() {}
+  run() {}
+}
+export class Assigned extends Base {}
+Assigned.run = function () {};
+export function kit() { const item = new Kit(); item.run(); }
+export function lone() { const one = new Lone(); one.run(); }
+export function field() { const two = new Field(); two.run(); }
+export function later() { const three = new Later(); three.run(); }
+export function both() { const four = new Both(); four.run(); }
+export function assigned() { const five = new Assigned(); five.run(); }
+"#;
+
+const USE_TS: &str = r#"import { Kit, Lone, Field, Later, Both } from './statics';
+export function kit() { const item = new Kit(); item.run(); }
+export function lone() { const one = new Lone(); one.run(); }
+export function field() { const two = new Field(); two.run(); }
+export function later() { const three = new Later(); three.run(); }
+export function both() { const four = new Both(); four.run(); }
+"#;
+
+/// Classes inside a function and a block, a name that is shadowed between the
+/// construction and the call, and `new Low().run()` of a method above.
+const LOCAL_TS: &str = r#"class Base {
+  run() {}
+}
+class Top {
+  run() {}
+}
+class Low extends Top {}
+export function inFunction() {
+  class Inner extends Base {}
+  const item = new Inner();
+  item.run();
+}
+export function inBlock(x: boolean) {
+  if (x) {
+    class Nested extends Base {}
+    const one = new Nested();
+    one.run();
+  }
+}
+export function shadowed() {
+  const two = new Top();
+  {
+    const Top = 1;
+    two.run();
+  }
+}
+export function constructed() {
+  new Low().run();
+}
+"#;
+
+const PROTO_TS: &str = r#"export class Patched {
+  run() {}
+}
+Patched.prototype.run = function () {};
+export class Aliased {
+  run() {}
+}
+const proto = Aliased.prototype;
+proto.run = function () {};
+export function Old() {}
+Old.prototype.run = function () {};
+export function patched() { const item = new Patched(); item.run(); }
+export function aliased() { const one = new Aliased(); one.run(); }
+export function old() { const two = new Old(); two.run(); }
+"#;
+
+const STATIC_LINKS: [&str; 6] = [
+    "local.ts:inBlock -> local.ts:Base.run",
+    "local.ts:inFunction -> local.ts:Base.run",
+    "local.ts:shadowed -> local.ts:Top.run",
+    "proto.ts:old -> proto.ts:Old.run",
+    "statics.ts:both -> statics.ts:Both.run",
+    "statics.ts:kit -> statics.ts:Base.run",
+];
+
+#[test]
+#[allow(non_snake_case)]
+fn a_script_method_of_the_objects_is_told_from_one_of_the_class__slow() {
+    let (_tmp, root) = project(&[
+        ("statics.ts", STATICS_TS),
+        ("use.ts", USE_TS),
+        ("local.ts", LOCAL_TS),
+        ("proto.ts", PROTO_TS),
+    ]);
+    let mut expected = STATIC_LINKS.to_vec();
+    expected.push("use.ts:both -> statics.ts:Both.run");
+    assert_eq!(links(&root), expected);
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_python_static_or_class_method_is_called_on_an_object__slow() {
+    let app = r#"class Kit:
+    @staticmethod
+    def run():
+        pass
+
+
+class Other:
+    @classmethod
+    def run(cls):
+        pass
+
+
+def static():
+    item = Kit()
+    item.run()
+
+
+def of_class():
+    one = Other()
+    one.run()
+
+
+def chained():
+    Kit().run()
+"#;
+    let (_tmp, root) = project(&[("app.py", app)]);
+    assert_eq!(
+        links(&root),
+        [
+            "app.py:chained -> app.py:Kit.run",
+            "app.py:of_class -> app.py:Other.run",
+            "app.py:static -> app.py:Kit.run",
+        ]
+    );
+}
+
+/// The class is not sure, so `Odd().run()` keeps the answer by the name alone
+/// and the variable has none.
+#[test]
+#[allow(non_snake_case)]
+fn a_python_construction_of_an_unsure_class_keeps_its_answer__slow() {
+    let app = r#"@register
+class Odd:
+    def run(self):
+        pass
+
+
+def chained():
+    Odd().run()
+
+
+def held():
+    item = Odd()
+    item.run()
+"#;
+    let (_tmp, root) = project(&[("app.py", app)]);
+    assert_eq!(links(&root), ["app.py:chained -> app.py:Odd.run"]);
 }
 
 #[test]

@@ -394,25 +394,33 @@ A class of the calling file without the method asks the class that it extends, b
 [`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported class without the
 method is not linked. Neither is `new Kit().name()` of a script with a method of a base class.
 
-**Never a guess.** In every other case the call stays `kit.run` and `UNRESOLVED`. It never
-goes to the only method `run` of the project. Not linked:
+**Never a guess.** In every other case the call stays as it was, `UNRESOLVED` unless another
+rule links it. These rules never send it to the only method `run` of the project. Not linked
+by them:
 
 - the file assigns `kit.run` or `Kit.run`;
+- a script's `Kit.prototype.run = ..`, also through `const p = Kit.prototype`, when the class
+  body writes `run` itself. A `run` that only the prototype has is linked (0815);
 - a script's `get` or `set` of the name, or a name in the class that is no method;
+- a script function that is `static` only, also `Kit.run = function ..` in the file of an
+  imported `Kit`. For a `static run` in a class of the calling file the class that it extends
+  is asked, as `this.name()` does. A class with a `static run` and a method `run` is linked,
+  as the two share one entry in the index;
 - in Python a property, a nested class or a name that the body or a method gives a value
   (`self.run = ..`); a class with a written `metaclass=`, or with a decorator other than
   `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final`
   or `typing.final`;
-- a `Kit` that is a function, a parameter or a local, or a Python class whose name the module
-  binds again;
+- a `Kit` that is a parameter or a local, in Python a `Kit` that is a function, or a Python
+  class whose name the module binds again;
 - `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories;
 - a parameter or field with a type (`kit: Kit`, `this.kit.run()`, `self.kit.run()`);
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
 
 Not seen: `setattr`, `Object.assign`, `Object.defineProperty`, a Python `type Kit = ..`
-alias, and a `__new__` that returns another object. A class with `__new__` keeps its link, as
-most of them, such as singletons, return their own.
+alias, a `__new__` that returns another object, and a prototype method of an imported class
+that another file replaces, or that the calling file replaces through an alias. A class with
+`__new__` keeps its link, as most of them, such as singletons, return their own.
 
 `Kit().run()` in Python keeps the answer that it had before when its class or method is not
 sure; that rule goes by the name `run` alone.

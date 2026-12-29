@@ -68,8 +68,13 @@ impl<'c> ScriptClasses<'c> {
     }
 
     /// See [`Classes::mark_of`].
-    pub(crate) fn mark_of(&self, class: &str, name: &str) -> Option<String> {
-        self.0.mark_of(class, name)
+    pub(crate) fn mark_of(&self, at: usize, name: &str) -> Option<String> {
+        self.0.mark_of(at, name)
+    }
+
+    /// See [`Classes::static_only`].
+    pub(crate) fn static_only(&self, at: usize, name: &str) -> bool {
+        self.0.static_only(at, name)
     }
 }
 
