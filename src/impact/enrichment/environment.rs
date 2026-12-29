@@ -593,8 +593,9 @@ mod tests {
                     "new",
                 ),
                 (
+                    // Only a comment named it (0837).
                     PreviousContent::Text(format!("// old: {}", source(now))),
-                    "touched",
+                    "new",
                 ),
                 (
                     PreviousContent::Text(format!("\r\n   {}\r\n", source(now).trim())),
