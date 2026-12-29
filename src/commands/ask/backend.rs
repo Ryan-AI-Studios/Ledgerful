@@ -380,8 +380,8 @@ pub(crate) fn listed_local_address(config: &Config) -> bool {
     listed_local_entry(config).is_some()
 }
 
-/// A local server with its address stands in the configuration, also in a
-/// project list that this machine's setting overrules.
+/// A local server with its address stands in the configuration, whether `ask`
+/// uses it or not. A choice of this machine has already removed the project's.
 pub(crate) fn local_server_configured(config: &Config) -> bool {
     let has_address = |url: &Option<String>| url.as_deref().is_some_and(|u| !u.trim().is_empty());
     !crate::local_model::client::configured_local_url(&config.local_model).is_empty()
