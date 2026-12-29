@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.27] - 2026-12-29
+
 **Breaking:** the first command of this release upgrades the project database (`ledger.db`) to schema 65. An older `ledgerful` can still read it but no longer write to it, and Git commits and pushes are blocked while an older one runs in the hooks. Update every copy on the machine, see `docs/breaking.md`.
 
 **Breaking:** `riskLevel` of `scan --impact` and `change-context` is now the level of its strongest reason, not a sum of weights. Many medium reasons stay medium, and far fewer changes read `high`. `riskReasons` lists the strongest first, and the first line of `change-context` names it. The levels are explained in `docs/Features.md`; details in `docs/breaking.md` (0819).
