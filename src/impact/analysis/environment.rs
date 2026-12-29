@@ -58,7 +58,12 @@ impl ImpactProvider for EnvironmentImpactProvider {
                         continue;
                     }
                     // It stands for a part of the count line and weighs the same.
-                    if !prospective && added.is_some() {
+                    // A file with fewer names than before had no such line.
+                    if !prospective
+                        && added.is_some_and(|delta| {
+                            delta.env_vars_current_count >= delta.env_vars_previous_count
+                        })
+                    {
                         reason = reason.for_path_weight(config.impact.get_path_weight(file));
                     }
                     if !prospective {
@@ -206,6 +211,80 @@ fn adds(delta: &RuntimeUsageDelta, file: &Path, name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::impact::packet::RiskLevel;
+    use crate::index::env_schema::EnvVarDep;
+
+    /// `src/a.ts` and `src/b.ts` read `NAME`, which is not declared.
+    fn two_readers(mode: &str) -> ImpactPacket {
+        let mut packet = ImpactPacket {
+            analysis_mode: mode.to_string(),
+            ..ImpactPacket::default()
+        };
+        for path in ["src/a.ts", "src/b.ts"] {
+            let dep = EnvVarDep {
+                var_name: "NAME".to_string(),
+                declared: false,
+                evidence: format!("Referenced in {path}"),
+            };
+            packet
+                .change_basis
+                .env_dep_files
+                .insert(dep.clone(), path.into());
+            packet.env_var_deps.push(dep);
+        }
+        packet
+    }
+
+    #[test]
+    fn a_name_that_two_files_read_says_the_file() {
+        for (mode, label) in [
+            ("prospective", "Undeclared environment variable"),
+            ("", "Undeclared environment variable in a changed file"),
+        ] {
+            let mut packet = two_readers(mode);
+            crate::impact::analysis::analyze_risk(
+                &mut packet,
+                &Rules::default(),
+                &Config::default(),
+            )
+            .expect("risk");
+            assert_eq!(
+                packet.risk_reasons,
+                [
+                    format!("{label}: NAME in src/a.ts"),
+                    format!("{label}: NAME in src/b.ts"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_name_weighs_like_the_count_line_it_stands_for() {
+        let mut config = Config::default();
+        config.impact.risk_weights.insert("ts".to_string(), 0.1);
+        for (previous, expected) in [
+            (vec![], RiskLevel::Low),
+            (
+                vec!["OLD".to_string(), "TWO".to_string()],
+                RiskLevel::Medium,
+            ),
+        ] {
+            let mut packet = two_readers("");
+            packet.env_var_deps.truncate(1);
+            packet.runtime_usage_delta = vec![RuntimeUsageDelta {
+                file_path: "src/a.ts".to_string(),
+                env_vars_previous_count: previous.len(),
+                env_vars_previous: previous,
+                env_vars_current_count: 1,
+                env_vars_current: vec!["NAME".to_string()],
+                ..RuntimeUsageDelta::default()
+            }];
+            let impact = EnvironmentImpactProvider
+                .analyze(&packet, &Rules::default(), &config)
+                .expect("analyze");
+            let levels: Vec<_> = impact.reasons.iter().map(|reason| reason.level).collect();
+            assert_eq!(levels, [expected]);
+        }
+    }
 
     #[test]
     fn references_read_in_a_test_file_are_low() {

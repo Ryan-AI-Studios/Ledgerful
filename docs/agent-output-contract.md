@@ -2342,7 +2342,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   names have no line of their own. For new names that are declared the line ends
   with `, declared: {names}`.
 - A line that names a new variable of a file with a path weight below 0.5 is low,
-  like the count line of that file.
+  like the count line of that file, when the file has as many names as before or
+  more.
 - On prospective runs the two file lines have no ending and leave no name out.
 - `review` on a range compares each file with the merge base of the range, when
   the file on disk is the one of the range's head (line endings aside).
