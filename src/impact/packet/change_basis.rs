@@ -23,6 +23,10 @@ pub struct ChangeBasis {
     /// and has no line with a reference now that did not stand there. In neither
     /// set: such a line is new or edited, or the previous version is not known.
     pub kept_env_vars: BTreeSet<EnvVarDep>,
+    /// The changed file of each entry of `env_var_deps`.
+    pub env_dep_files: BTreeMap<EnvVarDep, PathBuf>,
+    /// The names that count as declared. Empty on prospective runs.
+    pub declared_env_vars: BTreeSet<String>,
     /// The routes and data models that changed, keyed by `ChangedFile::path`.
     /// A file without an entry was not compared: all of them count.
     pub surfaces: Option<BTreeMap<PathBuf, SurfaceChanges>>,

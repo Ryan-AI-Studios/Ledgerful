@@ -2662,6 +2662,10 @@ fn risk_reason_kinds_have_their_rank() {
         ("Undeclared environment variable in a changed file: A", 3),
         ("New environment variable references in a (0 -> 1)", 3),
         (
+            "New environment variable references in a (0 -> 1), declared: A",
+            3,
+        ),
+        (
             "Environment variable identities changed in a (added: [], removed: [])",
             3,
         ),

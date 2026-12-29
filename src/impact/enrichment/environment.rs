@@ -1,9 +1,12 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
 use crate::impact::packet::{ImpactPacket, PreviousContent, primary_changes};
-use crate::index::env_schema::{EnvSchemaExtractor, EnvVarDep};
+use crate::index::env_schema::{
+    EnvSchemaExtractor, EnvSourceKind, EnvVarDep, REFERENCE_EXTENSIONS,
+};
 use crate::util::fs::read_to_string_with_encoding;
 use miette::{IntoDiagnostic, Result};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use tracing::debug;
 
 pub struct EnvironmentProvider;
@@ -25,47 +28,43 @@ impl EnrichmentProvider for EnvironmentProvider {
     }
 
     fn enrich(&self, context: &EnrichmentContext, packet: &mut ImpactPacket) -> Result<()> {
-        if !context
+        // A prospective run has no edit to read names from: the index answers.
+        let prospective = packet.analysis_mode == "prospective";
+        let indexed = context
             .storage
-            .table_exists_and_has_data("env_references")?
-        {
+            .table_exists_and_has_data("env_references")?;
+        if prospective && !indexed {
             debug!("Skipping environment enrichment: env_references table is empty or missing.");
             return Ok(());
         }
 
-        let conn = context.storage.get_connection();
-
         // 1. Collect all declared var names
-        let mut decl_stmt = conn
-            .prepare("SELECT var_name FROM env_declarations")
-            .into_diagnostic()?;
-
-        let declared_names: HashSet<String> = decl_stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .into_diagnostic()?
-            .collect::<rusqlite::Result<HashSet<_>>>()
-            .into_diagnostic()?;
+        let declared_names = declared_names(context, prospective)?;
 
         // 2. For each changed file, find env var references and check if declared
         previous_version::load(&context.project_root, packet);
         for change in primary_changes(&packet.changes) {
-            let Some(&file_id) = context.file_id_map.get(&change.path) else {
+            // A deleted file reads nothing any more, whatever the index holds.
+            if change.status == "Deleted" && !prospective {
                 continue;
+            }
+            let text = change
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| REFERENCE_EXTENSIONS.contains(&e))
+                .then(|| read_to_string_with_encoding(&context.project_root.join(&change.path)))
+                .and_then(|read| read.ok());
+
+            // The names of the file as it is now. The index answers only where
+            // there is no text.
+            let refs = match &text {
+                Some(now) if !prospective => file_references(&change.path, now),
+                _ => match context.file_id_map.get(&change.path) {
+                    Some(&file_id) if indexed => indexed_references(context, file_id)?,
+                    _ => continue,
+                },
             };
-
-            // Ordered, so that the kind named in the evidence is always the same.
-            let mut ref_stmt = conn
-                .prepare(
-                    "SELECT var_name, reference_kind FROM env_references WHERE file_id = ?1
-                     ORDER BY var_name, reference_kind",
-                )
-                .into_diagnostic()?;
-
-            let refs = ref_stmt
-                .query_map([file_id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .into_diagnostic()?;
 
             let old_path = change.old_path.as_deref().unwrap_or(change.path.as_path());
             // In Python the indentation can take a read out of its `if`.
@@ -86,55 +85,135 @@ impl EnrichmentProvider for EnvironmentProvider {
                 )),
                 Some(PreviousContent::Unknown) | None => None,
             };
-            let lines_now = match &lines_before {
-                Some(_) => read_to_string_with_encoding(&context.project_root.join(&change.path))
-                    .map(|now| EnvSchemaExtractor::reference_lines(&change.path, &now, python))
-                    .ok(),
-                None => None,
-            };
+            let lines_now = text
+                .as_ref()
+                .filter(|_| lines_before.is_some())
+                .map(|now| EnvSchemaExtractor::reference_lines(&change.path, now, python));
 
             // One entry, and so one reason and one weight, per variable and file.
-            let mut seen = HashSet::new();
-            for res in refs {
-                let (var_name, reference_kind) = res.into_diagnostic()?;
-
-                if var_name == "*" || !seen.insert(var_name.clone()) {
+            for (var_name, reference_kind) in refs {
+                if var_name == "*" || declared_names.contains(&var_name) {
                     continue;
                 }
-
-                if !declared_names.contains(&var_name) {
-                    let before = lines_before.as_ref().map(|lines| lines.get(&var_name));
-                    let is_new = before.is_some_and(|lines| lines.is_none());
-                    // An index behind the file, or one of an older version, can
-                    // hold a reference that the file does not have.
-                    let untouched = lines_now.as_ref().is_some_and(|now| {
-                        now.get(&var_name).is_none_or(|now| {
-                            before
-                                .flatten()
-                                .is_some_and(|before| stood_there(before, now))
-                        })
-                    });
-                    let dep = EnvVarDep {
-                        var_name,
-                        declared: false,
-                        evidence: format!(
-                            "Referenced as {} in {} but not declared in any env config",
-                            reference_kind,
-                            change.path.display()
-                        ),
-                    };
-                    if untouched {
-                        packet.change_basis.kept_env_vars.insert(dep.clone());
-                    } else if is_new {
-                        packet.change_basis.new_env_vars.insert(dep.clone());
-                    }
-                    packet.env_var_deps.push(dep);
+                let before = lines_before.as_ref().map(|lines| lines.get(&var_name));
+                let is_new = before.is_some_and(|lines| lines.is_none());
+                // An index behind the file, or one of an older version, can
+                // hold a reference that the file does not have.
+                let untouched = lines_now.as_ref().is_some_and(|now| {
+                    now.get(&var_name).is_none_or(|now| {
+                        before
+                            .flatten()
+                            .is_some_and(|before| stood_there(before, now))
+                    })
+                });
+                let dep = EnvVarDep {
+                    var_name,
+                    declared: false,
+                    evidence: format!(
+                        "Referenced as {} in {} but not declared in any env config",
+                        reference_kind,
+                        change.path.display()
+                    ),
+                };
+                if untouched {
+                    packet.change_basis.kept_env_vars.insert(dep.clone());
+                } else if is_new {
+                    packet.change_basis.new_env_vars.insert(dep.clone());
                 }
+                packet
+                    .change_basis
+                    .env_dep_files
+                    .insert(dep.clone(), change.path.clone());
+                packet.env_var_deps.push(dep);
             }
+        }
+
+        if !prospective {
+            packet.change_basis.declared_env_vars = declared_names;
         }
 
         Ok(())
     }
+}
+
+/// The names that count as declared. `.env.example` counts as it is on disk
+/// now; without it, and on prospective runs, the index says what it declares.
+fn declared_names(context: &EnrichmentContext, prospective: bool) -> Result<BTreeSet<String>> {
+    let example = if prospective {
+        None
+    } else {
+        read_to_string_with_encoding(&context.project_root.join(".env.example")).ok()
+    };
+    let mut names = BTreeSet::new();
+    if context
+        .storage
+        .table_exists_and_has_data("env_declarations")?
+    {
+        // The rows of `.env.example` give way to the file itself.
+        let replaced = example
+            .as_ref()
+            .map(|_| EnvSourceKind::DotenvExample.to_string())
+            .unwrap_or_default();
+        let conn = context.storage.get_connection();
+        let mut statement = conn
+            .prepare("SELECT var_name FROM env_declarations WHERE source_kind != ?1")
+            .into_diagnostic()?;
+        let rows = statement
+            .query_map([replaced], |row| row.get::<_, String>(0))
+            .into_diagnostic()?;
+        for name in rows {
+            names.insert(name.into_diagnostic()?);
+        }
+    }
+    if let Some(content) = example {
+        names.extend(
+            EnvSchemaExtractor::extract_from_dotenv(&content)
+                .into_iter()
+                .map(|declaration| declaration.var_name),
+        );
+    }
+    Ok(names)
+}
+
+/// Each name of the file with the first of its kinds, as the index orders them.
+fn file_references(path: &Path, content: &str) -> BTreeMap<String, String> {
+    let mut found: Vec<(String, String)> =
+        EnvSchemaExtractor::extract_references_from_source(path, content)
+            .into_iter()
+            .map(|reference| (reference.var_name, reference.reference_kind.to_string()))
+            .collect();
+    found.sort_unstable();
+    let mut names = BTreeMap::new();
+    for (var_name, kind) in found {
+        names.entry(var_name).or_insert(kind);
+    }
+    names
+}
+
+/// The same from the rows of the last index.
+fn indexed_references(
+    context: &EnrichmentContext,
+    file_id: i64,
+) -> Result<BTreeMap<String, String>> {
+    let conn = context.storage.get_connection();
+    // Ordered, so that the kind named in the evidence is always the same.
+    let mut statement = conn
+        .prepare(
+            "SELECT var_name, reference_kind FROM env_references WHERE file_id = ?1
+             ORDER BY var_name, reference_kind",
+        )
+        .into_diagnostic()?;
+    let rows = statement
+        .query_map([file_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .into_diagnostic()?;
+    let mut names = BTreeMap::new();
+    for row in rows {
+        let (var_name, kind) = row.into_diagnostic()?;
+        names.entry(var_name).or_insert(kind);
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -408,7 +487,8 @@ mod tests {
             impact.level(),
             Some(crate::impact::packet::RiskLevel::Medium)
         );
-        assert_eq!(packet.env_var_deps.len(), 4);
+        // The names come from the files, so the row of the older index is gone.
+        assert_eq!(packet.env_var_deps.len(), 3);
     }
 
     /// Every way to refer to a variable, before and now, declared or not, with
@@ -418,7 +498,6 @@ mod tests {
         use crate::impact::analysis::ImpactProvider;
         use crate::impact::analysis::environment::EnvironmentImpactProvider;
         use crate::impact::packet::{FileBasis, SymbolComparison};
-        use std::collections::BTreeMap;
 
         let uses = [
             r#"env!("VAR")"#,
@@ -625,5 +704,123 @@ mod tests {
         let or = |other: &str| format!("const a = process.env.VAR\n  || {other};\n");
         assert!(left_alone("a.ts", &or("1"), &or("1"), "VAR"));
         assert!(!left_alone("a.ts", &or("1"), &or("2"), "VAR"));
+    }
+
+    /// The reasons for one changed file, from the text on disk and no index.
+    fn reasons_without_index(path: &str, before: &str, now: &str, example: &str) -> Vec<String> {
+        use crate::impact::analysis::ImpactProvider;
+        use crate::impact::analysis::environment::EnvironmentImpactProvider;
+        use crate::impact::enrichment::runtime_usage::RuntimeUsageProvider;
+        use crate::impact::packet::{FileBasis, SymbolComparison};
+        use crate::index::runtime_usage::extract_runtime_usage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from(path);
+        std::fs::write(dir.path().join(&path), now).unwrap();
+        std::fs::write(dir.path().join(".env.example"), example).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        get_migrations().to_latest(&mut conn).unwrap();
+        let storage = StorageManager::init_from_conn(conn);
+        let config = crate::config::model::Config::default();
+        let context = EnrichmentContext {
+            storage: &storage,
+            config: &config,
+            file_id_map: HashMap::new(),
+            project_root: dir.path().to_path_buf(),
+            warnings: Arc::new(Mutex::new(Vec::new())),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+            skip_git_history_enrichment: false,
+            history_budget: None,
+            overall_deadline: None,
+        };
+        let mut packet = ImpactPacket {
+            changes: vec![ChangedFile {
+                path: path.clone(),
+                status: "Modified".to_string(),
+                runtime_usage: extract_runtime_usage(&path, now),
+                ..ChangedFile::default()
+            }],
+            ..Default::default()
+        };
+        packet.change_basis.files = Some(BTreeMap::from([(
+            path,
+            FileBasis {
+                previous: PreviousContent::Text(before.to_string()),
+                previous_symbols: None,
+                comparison: SymbolComparison::default(),
+            },
+        )]));
+
+        EnvironmentProvider.enrich(&context, &mut packet).unwrap();
+        RuntimeUsageProvider.enrich(&context, &mut packet).unwrap();
+        EnvironmentImpactProvider
+            .analyze(&packet, &Default::default(), &config)
+            .unwrap()
+            .texts()
+    }
+
+    #[test]
+    fn one_reason_for_one_fact() {
+        let read = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| format!("const a{name} = process.env.{name};\n"))
+                .collect::<String>()
+        };
+        let references = "New environment variable references in a.ts";
+        for (before, now, example, expected) in [
+            (
+                read(&[]),
+                read(&["MADE_UP_ONE", "MADE_UP_TWO"]),
+                "",
+                vec![
+                    "New environment variable dependency: MADE_UP_ONE".to_string(),
+                    "New environment variable dependency: MADE_UP_TWO".to_string(),
+                ],
+            ),
+            (
+                read(&[]),
+                read(&["MADE_UP_ONE", "MADE_UP_TWO"]),
+                "MADE_UP_TWO=1\n",
+                vec![
+                    "New environment variable dependency: MADE_UP_ONE".to_string(),
+                    format!("{references} (0 -> 2), declared: MADE_UP_TWO"),
+                ],
+            ),
+            (
+                read(&["MADE_UP_OLD"]),
+                read(&["MADE_UP_NEW"]),
+                "",
+                vec![
+                    "Environment variable identities changed in a.ts (added: [\"MADE_UP_NEW\"], removed: [\"MADE_UP_OLD\"])"
+                        .to_string(),
+                ],
+            ),
+            (
+                read(&["MADE_UP_OLD"]),
+                read(&["MADE_UP_NEW"]),
+                "MADE_UP_NEW=1\n",
+                vec![
+                    "Environment variable identities changed in a.ts (added: [\"MADE_UP_NEW\"], removed: [\"MADE_UP_OLD\"]), declared: MADE_UP_NEW"
+                        .to_string(),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                reasons_without_index("a.ts", &before, &now, example),
+                expected,
+                "{before} -> {now}, {example}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_only_a_test_module_reads_stays_in_the_count_line() {
+        let now =
+            "#[cfg(test)]\nmod tests {\n    fn f() { std::env::var(\"MADE_UP_T\").ok(); }\n}\n";
+        assert_eq!(
+            reasons_without_index("a.rs", "", now, ""),
+            ["New environment variable references in a.rs (0 -> 1), not declared: MADE_UP_T"]
+        );
     }
 }

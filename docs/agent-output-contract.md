@@ -2311,6 +2311,13 @@ Signature deltas and runtime usage deltas compare with the same version.
   reason from this comparison. A staged edit that the work tree undoes reads as unchanged. An
   inline comment that is added or removed where there was no space can read as a
   change.
+- The environment variable names of a changed file are read from the file as it
+  is now, also when the index is behind or does not hold the file. The index
+  answers only when the file cannot be read, and on prospective runs. A deleted
+  file has no names.
+  `.env.example` also counts as it is on disk now; without it, and on prospective
+  runs, the index says what is declared. A declared name has no `envVarDeps`
+  entry.
 - `New environment variable dependency: {name}` means the previous version of a
   changed file did not refer to it. That is judged for each file, so a variable
   that is new in one changed file gives one line, also when another changed file had it.
@@ -2321,7 +2328,20 @@ Signature deltas and runtime usage deltas compare with the same version.
   known, the reason is `Undeclared environment variable in a changed file: {name}`, and on
   prospective runs `Undeclared environment variable: {name}`. A file that reads
   a variable several times gives at most one line, and one
-  `envVarDeps` entry for it.
+  `envVarDeps` entry for it. The same line from two files is given once.
+- `New environment variable references in {file} ({old} -> {new})` counts the
+  names of a file. It appears only for names that the lines above do not say. It
+  ends with `, declared: {names}` for new names that are declared, and with
+  `, not declared: {names}` for new names that are not declared and have no line
+  of their own, such as a name that only an inline Rust test module reads. When
+  no new name is known, the line has the count alone.
+- `Environment variable identities changed in {file} (added: [..], removed: [..])`
+  appears when a file has as many names as before but not the same ones. Its new
+  names have no line of their own. For new names that are declared the line ends
+  with `, declared: {names}`.
+- A line that names a new variable of a file with a path weight below 0.5 is low,
+  like the count line of that file.
+- On prospective runs the two file lines have no ending and leave no name out.
 - `review` on a range compares each file with the merge base of the range, when
   the file on disk is the one of the range's head (line endings aside).
   `affectedSymbols` then lists the changed names in the order of `topSymbols`,

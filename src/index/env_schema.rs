@@ -828,7 +828,7 @@ struct EnvDeclarationRow {
 }
 
 /// The files that reference extraction reads.
-const REFERENCE_EXTENSIONS: [&str; 10] = [
+pub(crate) const REFERENCE_EXTENSIONS: [&str; 10] = [
     "rs", "ts", "js", "tsx", "jsx", "mjs", "cjs", "mts", "cts", "py",
 ];
 
