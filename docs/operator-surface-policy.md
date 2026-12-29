@@ -88,7 +88,7 @@ New development tasks should reference this policy when they touch:
 Clone-durable content (Phase A) lives in git:
 
 - `.env.example` — operator-facing env schema. A line such as `# NAME=value` declares an optional
-  setting (0834): the name in capitals, `=` right behind it, and only `#` and blanks before it. After `ledgerful index --incremental`,
+  setting (0834): the name in capitals, `=` right behind it, and only `#`, blanks and `export` before it. After `ledgerful index --incremental`,
   `ledgerful config schema` is ready. Secrets stay empty. Copy the provider-key lines to a
   gitignored `.env` at the repository root for real values; other names are read
   from the process environment only.
