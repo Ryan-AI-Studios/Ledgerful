@@ -10,6 +10,8 @@ use thiserror::Error;
 pub enum ProspectivePathError {
     #[error("--paths entry {path} is outside the repository at {root}")]
     Outside { path: String, root: String },
+    #[error("--paths entry {path} is a URL, not a path")]
+    Url { path: String },
     #[error("cannot resolve the repository root {root}")]
     Root {
         root: String,
@@ -41,6 +43,10 @@ pub(crate) fn repo_relative(root: &Path, raw: &str) -> Result<String, Prospectiv
         path: raw.replace('\\', "/"),
         root: shown(root),
     };
+    // `file:///C:/x` would pass for a file still to be written.
+    if given.contains("://") {
+        return Err(ProspectivePathError::Url { path: given });
+    }
     // Elsewhere than on Windows `C:/x` would pass for a relative path.
     let bytes = given.as_bytes();
     if !cfg!(windows) && bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":/"
@@ -176,6 +182,15 @@ mod tests {
         } else {
             assert_eq!(existing, "SRC/App.ts");
             assert_eq!(new, "SRC/New.ts");
+        }
+    }
+
+    #[test]
+    fn a_url_is_an_error() {
+        let (_tmp, root) = repo();
+        for raw in ["file:///C:/repo/src/app.ts", "file:///repo/src/app.ts"] {
+            let error = relative(&root, raw).expect_err(raw).to_string();
+            assert!(error.contains("is a URL"), "{error}");
         }
     }
 

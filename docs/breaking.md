@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### `--paths` refuses a path outside the repository (0829)
 
-`change-context --paths`, `impact --paths`, `scan --impact --paths` and MCP `change_context` with `paths` now end with an error for a path that leads out of the repository, also a relative one such as `../x`. Before, such a path was read as a new file and the answer could say `low`. A full path to a file in the repository now means that file. An empty or too long list of paths is now also an error in `change-context`, not a `not_ready` answer. `prospectivePaths` gives the short path with `/`, spelled as on disk where the file system ignores letter case. A library caller of `parse_prospective_paths` now passes the repository root first.
+`change-context --paths`, `impact --paths`, `scan --impact --paths` and MCP `change_context` with `paths` now end with an error for a path that leads out of the repository, also a relative one such as `../x`. A URL such as `file:///..` is an error too. Before, such a path was read as a new file and the answer could say `low`. A full path to a file in the repository now means that file. An empty or too long list of paths is now also an error in `change-context`, not a `not_ready` answer. `prospectivePaths` gives the short path with `/`, spelled as on disk where the file system ignores letter case. A library caller of `parse_prospective_paths` now passes the repository root first.
 
 ### `riskLevel` follows the strongest reason (0819)
 

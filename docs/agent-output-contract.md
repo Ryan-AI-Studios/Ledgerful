@@ -2458,7 +2458,7 @@ ledgerful scan --impact --json --paths src/foo.rs
   the short path with `/` (0829).
 - A path outside the repository is an error (exit **1**) that names the path
   and the root; there is no answer about risk. This also holds for MCP
-  `change_context`.
+  `change_context`. A URL such as `file:///..` is an error too.
 - `analysisMode=prospective`; `is_clean=false` so empty-tree short-circuit does not fire.
 - Mutually exclusive with `--base-ref`. Cap ≤ 50. Empty/whitespace → usage error.
 - **Write policy:** prospective does **not** rewrite `latest-impact.json`
