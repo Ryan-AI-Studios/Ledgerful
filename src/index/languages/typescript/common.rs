@@ -1,4 +1,4 @@
-use crate::index::call_facts::{pattern_names, unwrapped};
+use crate::index::call_facts::{pattern_names, string_of, unwrapped};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -138,6 +138,10 @@ struct Declarations<'t, 'c> {
     taken: HashSet<(&'c str, &'c str)>,
     /// `target = value` outside any function.
     assignments: Vec<(Node<'t>, Node<'t>)>,
+    /// How often `X.name` is assigned, anywhere in the file (0846).
+    written: HashMap<(&'c str, &'c str), usize>,
+    /// The static members of classes, also those that are no function (0846).
+    statics: HashSet<(&'c str, &'c str)>,
     /// The functions that are the value of a variable, with its name.
     variables: Vec<(Node<'t>, &'c str)>,
 }
@@ -156,6 +160,20 @@ fn named_parts(node: Node<'_>) -> Vec<Node<'_>> {
     node.named_children(&mut cursor)
         .filter(|part| !part.is_extra())
         .collect()
+}
+
+/// The `X` and `name` of `X.name` or `X['name']`.
+fn member_of<'c>(target: Node, content: &'c str) -> Option<(&'c str, &'c str)> {
+    let object = unwrapped(target.child_by_field_name("object")?);
+    if object.kind() != "identifier" {
+        return None;
+    }
+    let name = match target.kind() {
+        "member_expression" => field_text(target, "property", content)?,
+        "subscript_expression" => string_of(target.child_by_field_name("index")?, content)?,
+        _ => return None,
+    };
+    Some((text_of(object, content), name))
 }
 
 /// The `X` of `X.prototype`.
@@ -179,6 +197,9 @@ impl<'t, 'c> Declarations<'t, 'c> {
     }
 
     fn assign(&mut self, target: Node, inside: bool, content: &'c str) {
+        if let Some(member) = member_of(target, content) {
+            *self.written.entry(member).or_default() += 1;
+        }
         for name in pattern_names(target, content) {
             self.assigned.insert(name);
             if !inside {
@@ -203,6 +224,11 @@ impl<'t, 'c> Declarations<'t, 'c> {
             self.declare(name, Declared::Other, export);
             return;
         };
+        if unwrapped(value).kind() == "class"
+            && let Some(body) = unwrapped(value).child_by_field_name("body")
+        {
+            self.statics(name, body, content);
+        }
         if let Some(function) = function_value(value) {
             self.functions.insert(name);
             self.variables.push((function, name));
@@ -222,6 +248,19 @@ impl<'t, 'c> Declarations<'t, 'c> {
             Declared::Other
         };
         self.declare(name, what, export);
+    }
+
+    fn statics(&mut self, owner: &'c str, body: Node, content: &'c str) {
+        for member in named_parts(body) {
+            let mut cursor = member.walk();
+            if member
+                .children(&mut cursor)
+                .any(|child| child.kind() == "static")
+                && let Some(name) = field_text(member, "name", content)
+            {
+                self.statics.insert((owner, name));
+            }
+        }
     }
 
     /// The file, without recursion: a generated one can nest deeper than the
@@ -252,6 +291,7 @@ impl<'t, 'c> Declarations<'t, 'c> {
                     if let Some(owner) = owner
                         && let Some(body) = node.child_by_field_name("body")
                     {
+                        read.statics(owner, body, content);
                         for member in named_parts(body) {
                             let is_field = member.kind() == "public_field_definition";
                             let has_function = member
@@ -487,6 +527,63 @@ pub(crate) fn script_methods<'c>(root: Node, content: &'c str) -> ScriptMethods<
     found
 }
 
+/// `X.name = Y` of a script (0846): `X` a function or a class of the file, and
+/// `Y` a plain name.
+pub(crate) struct MemberValue<'c> {
+    pub(crate) owner: &'c str,
+    pub(crate) name: &'c str,
+    pub(crate) value: &'c str,
+}
+
+/// The assignments `X.name = Y` that stand by themselves outside any function
+/// and block, where `X.name` is assigned once, `X` has no method or static field
+/// `name` of its own, and `Y` is assigned nowhere and declared at most once
+/// outside any function. What `Y` is, the reader of the file's imports says.
+pub(crate) fn member_values<'c>(root: Node, content: &'c str) -> Vec<MemberValue<'c>> {
+    let read = Declarations::read(root, content);
+    let mut methods = ScriptMethods::default();
+    for &(target, value) in &read.assignments {
+        read.assignment(&mut methods, target, value, content);
+    }
+    let methods: HashSet<(&str, &str)> = methods
+        .methods
+        .values()
+        .map(|method| (method.owner, method.name))
+        .collect();
+    let mut found = Vec::new();
+    for &(target, value) in &read.assignments {
+        let value = unwrapped(value);
+        if target.kind() != "member_expression" || value.kind() != "identifier" {
+            continue;
+        }
+        let Some((owner, name)) = member_of(target, content) else {
+            continue;
+        };
+        // Its own statement of the file: not in a block, a condition or a chain.
+        let alone = target
+            .parent()
+            .and_then(|assignment| assignment.parent())
+            .filter(|statement| statement.kind() == "expression_statement")
+            .and_then(|statement| statement.parent())
+            .is_some_and(|around| around.kind() == "program");
+        let value = text_of(value, content);
+        let member = (owner, name);
+        if alone
+            && name != "prototype"
+            && read.written.get(&member) == Some(&1)
+            && read.is_owner(owner)
+            && !read.taken.contains(&member)
+            && !read.statics.contains(&member)
+            && !methods.contains(&member)
+            && !read.assigned.contains(value)
+            && read.declared.get(value).is_none_or(|all| all.len() == 1)
+        {
+            found.push(MemberValue { owner, name, value });
+        }
+    }
+    found
+}
+
 /// Extract the method name from a member_expression (e.g. obj.method -> "method").
 /// Used by routes/observability which need the bare method name.
 pub fn extract_ts_member_name(node: Node, content: &str) -> String {
@@ -551,6 +648,7 @@ pub fn extract_ts_object_name(node: Node, content: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::member_values;
     use crate::index::languages::parse_symbols;
     use crate::index::symbols::SymbolKind;
     use std::path::Path;
@@ -753,5 +851,77 @@ mod tests {
             rows("src/lib.ts", content),
             ["L@1", "m L.a@2", "m I.m@3", "I@4"]
         );
+    }
+
+    /// `X.name=Y` of each assignment that is taken (0846).
+    fn taken(content: &str) -> Vec<String> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TSX.into())
+            .unwrap();
+        let tree = parser.parse(content, None).unwrap();
+        member_values(tree.root_node(), content)
+            .into_iter()
+            .map(|found| format!("{}.{}={}", found.owner, found.name, found.value))
+            .collect()
+    }
+
+    #[test]
+    fn a_name_written_on_a_function_or_class_of_the_file_is_taken() {
+        for before in [
+            "function X() {}",
+            "class X {}",
+            "const X = () => null;",
+            "export default function X() {}",
+            "class X { name = 1; }",
+            "class X { static other() {} }",
+        ] {
+            assert_eq!(
+                taken(&format!("{before}\nX.name = Y;")),
+                ["X.name=Y"],
+                "{before}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_sure_is_not_taken() {
+        for content in [
+            // No function or class of the file.
+            "X.name = Y;",
+            "import X from './x';\nX.name = Y;",
+            "const X = {};\nX.name = Y;",
+            "const X = memo(f);\nX.name = Y;",
+            "function X() {}\nX = other;\nX.name = Y;",
+            // An alias or the prototype.
+            "function X() {}\nconst p = X.prototype;\np.name = Y;",
+            "function X() {}\nX.prototype.name = Y;",
+            "function X() {}\nX.prototype = Y;",
+            // Not by itself at the top of the file.
+            "function X() {}\nfunction f() { X.name = Y; }",
+            "function X() {}\nif (a) { X.name = Y; }",
+            "function X() {}\n{ X.name = Y; }",
+            "function X() {}\na && (X.name = Y);",
+            "function X() {}\nX.other = X.name = Y;",
+            "function X() {}\nX.name = Y, a();",
+            // Assigned more than once, also inside a function.
+            "function X() {}\nX.name = Y;\nX.name = Z;",
+            "function X() {}\nX.name = Y;\nfunction f() { X.name = Z; }",
+            "function X() {}\nX.name = Y;\nX['name'] = Z;",
+            "function X() {}\nX.name = Y;\nX.name ||= Z;",
+            // A method or static field of its own.
+            "class X { name() {} }\nX.name = Y;",
+            "class X { static name = Y; }\nX.name = Y;",
+            "const X = class { static name = 1; };\nX.name = Y;",
+            "function X() {}\nX.prototype.name = function () {};\nX.name = Y;",
+            // No plain name that keeps its value.
+            "function X() {}\nX.name = Y.z;",
+            "function X() {}\nX['name'] = Y;",
+            "function X() {}\nlet Y = a;\nY = b;\nX.name = Y;",
+            "function X() {}\nvar Y = a;\nvar Y = b;\nX.name = Y;",
+            "function X() {}\nObject.assign(X, { Y });",
+        ] {
+            assert_eq!(taken(content), Vec::<String>::new(), "{content}");
+        }
     }
 }

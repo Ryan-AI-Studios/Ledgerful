@@ -10,9 +10,12 @@ use super::imports::{Imports, function_of_module, functions};
 use super::{
     Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
 };
-use crate::index::call_graph::{InitMark, init_mark};
+use crate::index::call_graph::{
+    CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, OWN_EVIDENCE, VALUE_EVIDENCE, init_mark,
+    this_mark,
+};
 use crate::index::module_exports::{
-    GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_NAME, GIVEN_OBJECT, GIVEN_STAR,
+    GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_STAR,
 };
 use std::collections::HashSet;
 
@@ -77,6 +80,9 @@ struct Search<'s, 'a> {
     /// The method is called on an object: not where the name can be a value
     /// (0845).
     object: bool,
+    /// Where the method of a class is asked for, what `X.name = Y` gave that
+    /// name is taken instead (0846). With whether the call makes an object.
+    member: Option<bool>,
 }
 
 /// The module `member` below the Python module `module`.
@@ -295,6 +301,10 @@ impl<'a> Search<'_, 'a> {
     /// The method `owner.method` of the file `file_id`.
     fn method_in(&mut self, file_id: i64, owner: &str, method: &str) -> Answer<'a> {
         self.settled = true;
+        // Only a class without that method has a row, so none is passed by.
+        if let Some(constructs) = self.member {
+            return self.member_in(file_id, owner, method, constructs);
+        }
         if self.constructs && self.row(file_id, &format!("{GIVEN_CTOR}{owner}")).is_none() {
             return Answer::Doubt;
         }
@@ -319,6 +329,65 @@ impl<'a> Search<'_, 'a> {
             [one] => Answer::One(one),
             _ => Answer::Doubt,
         }
+    }
+
+    /// What `owner.name = Y` of the file `file_id` gives: the function `Y`,
+    /// and for `new owner.name()` also the constructor of the class `Y` (0846).
+    fn member_in(&mut self, file_id: i64, owner: &str, name: &str, constructs: bool) -> Answer<'a> {
+        let Some(row) = self.row(file_id, &format!("{GIVEN_MEMBER}{owner}.{name}")) else {
+            return Answer::Nothing;
+        };
+        // The names asked on the way to `owner` stay as they are.
+        let asked = std::mem::take(&mut self.asked);
+        let member = self.member.take();
+        let parts: Vec<&str> = row.split('\t').collect();
+        let answer = match parts.as_slice() {
+            ["def", local] => self.declared(file_id, local),
+            ["class", local] if constructs => {
+                self.constructs = true;
+                self.method_in(file_id, local, "constructor")
+            }
+            ["from", module, taken] => match self.file_of(file_id, module) {
+                Some(file) => self.value_given(file, taken, constructs),
+                None => Answer::Nothing,
+            },
+            ["mod", module] => match self.file_of(file_id, module) {
+                Some(file) => self.value_itself(file, constructs),
+                None => Answer::Nothing,
+            },
+            _ => Answer::Nothing,
+        };
+        self.constructs = false;
+        self.member = member;
+        self.asked = asked;
+        answer
+    }
+
+    /// The function that `file_id` gives out as `name`, or the constructor of
+    /// the class that it gives out so.
+    fn value_given(&mut self, file_id: i64, name: &str, constructs: bool) -> Answer<'a> {
+        if name == "default" && self.row(file_id, GIVEN_ITSELF).is_some() {
+            return self.value_itself(file_id, constructs);
+        }
+        let answer = self.name(file_id, name, 1);
+        if !constructs || matches!(answer, Answer::One(_)) {
+            return answer;
+        }
+        self.asked.clear();
+        self.constructs = true;
+        self.method_given(file_id, name, "constructor", 1)
+    }
+
+    /// The same for the function or class that the module `file_id` is.
+    fn value_itself(&mut self, file_id: i64, constructs: bool) -> Answer<'a> {
+        if let Some(function) = function_of_module(self.input, file_id) {
+            return Answer::One(function);
+        }
+        if !constructs {
+            return Answer::Nothing;
+        }
+        self.constructs = true;
+        self.method_of_itself(file_id, "constructor")
     }
 
     /// The function `name` that the file `file_id` declares.
@@ -363,6 +432,7 @@ pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         settled: false,
         constructs: false,
         object: true,
+        member: None,
     };
     let caller = input.caller_file_id;
     let mut answer = Answer::Nothing;
@@ -376,6 +446,63 @@ pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         for of in &made.from {
             search.asked.clear();
             answer = answer.and(search.method_of(caller, of, &made.method));
+        }
+    }
+    match answer {
+        Answer::One(target) => Some(resolved(target)),
+        _ => None,
+    }
+}
+
+/// The target of `X.name()`, `<X.name />`, `new X.name()` or a value use of
+/// `X.name` in a script that no other rule links, where `X.name = Y` is written
+/// for the function or class `X`: `Y` (0846). `X` is that of an import, or
+/// except for a value use that of the calling file. `None` in doubt.
+pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Option<ResolveResult> {
+    let reach = input.reach?;
+    let evidence = call.evidence.as_str();
+    let value = evidence.starts_with(VALUE_EVIDENCE);
+    let constructs = evidence.starts_with("new_expr:");
+    let written =
+        value || constructs || evidence.starts_with("method_call:") || evidence.starts_with("jsx:");
+    if !written
+        || call.call_kind == CallKind::Dynamic
+        || evidence.ends_with(ITSELF_EVIDENCE)
+        || evidence.ends_with(OWN_EVIDENCE)
+        || this_mark(evidence).is_some()
+        || init_mark(evidence).is_some()
+        || input.family(input.caller_file_id)? != Family::Script
+    {
+        return None;
+    }
+    let (owner, name) = input.callee_name.split_once('.')?;
+    if name.contains('.') {
+        return None;
+    }
+    let modules = if constructs {
+        reach.class_from
+    } else {
+        reach.receiver
+    };
+    let mut search = Search {
+        input,
+        imports: input.imports?,
+        python: false,
+        asked: HashSet::new(),
+        settled: false,
+        constructs: false,
+        object: false,
+        member: None,
+    };
+    let caller = input.caller_file_id;
+    let mut answer = Answer::Nothing;
+    if reach.hidden.declared && !value {
+        answer = search.member_in(caller, owner, name, constructs);
+    } else {
+        for of in modules {
+            search.asked.clear();
+            search.member = Some(constructs);
+            answer = answer.and(search.method_of(caller, of, name));
         }
     }
     match answer {
@@ -410,6 +537,7 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         settled: false,
         constructs: false,
         object: false,
+        member: None,
     };
     let mut answer = Answer::Nothing;
     // Several places, as with `try: import fast as m`: one function at most.
@@ -449,6 +577,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         settled: false,
         constructs: false,
         object: false,
+        member: None,
     };
     let mut answer = Answer::Nothing;
     for of in given {
@@ -488,6 +617,7 @@ pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<Re
         settled: false,
         constructs: false,
         object: false,
+        member: None,
     };
     let mut answer = Answer::Nothing;
     for of in receiver {
@@ -516,6 +646,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         settled: false,
         constructs: false,
         object: false,
+        member: None,
     };
     for of in reach.receiver {
         search.asked.clear();
@@ -591,6 +722,7 @@ pub(crate) fn resolve_constructor(
         settled: false,
         constructs: true,
         object: false,
+        member: None,
     };
     let mut answer = Answer::Nothing;
     for of in classes {

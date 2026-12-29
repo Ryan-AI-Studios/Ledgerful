@@ -1,6 +1,7 @@
 //! Node fast planner (0696): `node --test` on the test files of the changed
 //! `.js`, `.cjs` and `.mjs` files. Selection is by file name from the changed
-//! paths and the files on disk. It reads `package.json` once, to prove the
+//! paths and the files on disk, beside a source file and in the matching folder
+//! under `test/` (0846). It reads `package.json` once, to prove the
 //! project's `test` script is exactly `node --test`; it never reads any other
 //! file's content, never runs a package manager and never uses the test index.
 //! CI proves the planned commands and refusals, never node's execution. A
@@ -324,6 +325,17 @@ fn sibling_names(stem: &str) -> Vec<String> {
     names
 }
 
+/// The names in the mirror folder under `test/` (0846): Node runs every script
+/// there, so also `<name>.spec.<e>` and the plain `<name>.<e>`.
+fn mirror_names(stem: &str) -> Vec<String> {
+    let mut names = sibling_names(stem);
+    for ext in SCRIPT_EXTS {
+        names.push(format!("{stem}.spec.{ext}"));
+        names.push(format!("{stem}.{ext}"));
+    }
+    names
+}
+
 fn join_dir(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_string()
@@ -339,6 +351,86 @@ fn folder_arg(dir: &str) -> String {
     } else {
         format!("./{dir}")
     }
+}
+
+/// `test/<dir>`, with one leading `src` or `lib` folder left out.
+fn mirror_directory(dir: &str) -> String {
+    let rest = match dir.split_once('/') {
+        Some(("src" | "lib", rest)) => rest,
+        None if matches!(dir, "src" | "lib") => "",
+        _ => dir,
+    };
+    if rest.is_empty() {
+        "test".to_string()
+    } else {
+        format!("test/{rest}")
+    }
+}
+
+/// The files of a mirror folder whose every segment is spelled as on disk: a
+/// lookup alone would take `Test` for `test` on Windows. A missing folder or a
+/// link has none; `None` when a folder cannot be listed.
+fn mirror_files(root: &Path, dir: &str) -> Option<BTreeSet<String>> {
+    let mut current = root.to_path_buf();
+    for segment in dir.split('/') {
+        let mut is_folder = false;
+        for entry in std::fs::read_dir(&current).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name() == *segment {
+                is_folder = entry.file_type().ok()?.is_dir();
+                break;
+            }
+        }
+        if !is_folder {
+            return Some(BTreeSet::new());
+        }
+        current.push(segment);
+    }
+    folder_files(root, dir)
+}
+
+const UNLISTABLE_MIRRORS: &str = "matching test folder(s) that could not be listed";
+
+/// The files of the folders of changed sources and of their mirror folders under
+/// `test/`, by folder. A mirror folder in a nested package is not listed.
+struct Listings {
+    folders: BTreeMap<String, BTreeSet<String>>,
+    unreadable: BTreeSet<String>,
+    unreadable_mirrors: BTreeSet<String>,
+}
+
+fn list_sources_and_mirrors(root: &Path, sources: &BTreeSet<String>) -> Listings {
+    let mut listings = Listings {
+        folders: BTreeMap::new(),
+        unreadable: BTreeSet::new(),
+        unreadable_mirrors: BTreeSet::new(),
+    };
+    for source in sources {
+        let dir = directory_of(source.as_str());
+        match folder_files(root, dir) {
+            Some(names) => {
+                listings.folders.insert(dir.to_string(), names);
+            }
+            None => {
+                listings.unreadable.insert(folder_arg(dir));
+            }
+        }
+        let mirror = mirror_directory(dir);
+        if listings.folders.contains_key(&mirror) {
+            continue;
+        }
+        match mirror_files(root, &mirror) {
+            Some(names) => {
+                if !in_nested_package(root, &mirror) {
+                    listings.folders.insert(mirror, names);
+                }
+            }
+            None => {
+                listings.unreadable_mirrors.insert(folder_arg(&mirror));
+            }
+        }
+    }
+    listings
 }
 
 struct ProjectScripts {
@@ -502,28 +594,20 @@ pub(super) fn plan_fast_steps_for_host(
             "changed Node file(s) in or below a folder that has its own package.json entry (a nested package; a symbolic link or an entry that cannot be inspected counts too), which fast scope does not plan: {list}; {REMEDY}"
         ));
     }
-    let dirs: BTreeSet<String> = collected
-        .sources
-        .iter()
-        .map(|path| directory_of(path.as_str()).to_string())
-        .collect();
-    let mut listings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut unreadable: BTreeSet<String> = BTreeSet::new();
-    for dir in &dirs {
-        match folder_files(repo_root, dir) {
-            Some(names) => {
-                listings.insert(dir.clone(), names);
-            }
-            None => {
-                unreadable.insert(folder_arg(dir));
-            }
-        }
-    }
+    let Listings {
+        folders: listings,
+        unreadable,
+        unreadable_mirrors,
+    } = list_sources_and_mirrors(repo_root, &collected.sources);
     if !unreadable.is_empty() {
         let list = listed(&unreadable);
         return Err(format!(
             "changed Node folder(s) not found or not readable on disk: {list}; {REMEDY}"
         ));
+    }
+    if !unreadable_mirrors.is_empty() {
+        let list = listed(&unreadable_mirrors);
+        return Err(format!("{UNLISTABLE_MIRRORS}: {list}; {REMEDY}"));
     }
     let mut selected: BTreeSet<String> = BTreeSet::new();
     selected.extend(
@@ -536,27 +620,30 @@ pub(super) fn plan_fast_steps_for_host(
     let mut without_tests: BTreeSet<String> = BTreeSet::new();
     for source in &collected.sources {
         let dir = directory_of(source.as_str());
-        let Some(names) = listings.get(dir) else {
-            continue;
-        };
         let Some(stem) = script_stem(file_name(source.as_str())) else {
             continue;
         };
-        let found: Vec<String> = sibling_names(stem)
-            .into_iter()
-            .filter(|name| names.contains(name))
-            .collect();
-        if found.is_empty() {
-            without_tests.insert(source.clone());
+        let mut found = false;
+        for (folder, candidates) in [
+            (dir.to_string(), sibling_names(stem)),
+            (mirror_directory(dir), mirror_names(stem)),
+        ] {
+            let Some(names) = listings.get(&folder) else {
+                continue;
+            };
+            for name in candidates.iter().filter(|name| names.contains(*name)) {
+                found = true;
+                selected.insert(join_dir(&folder, name));
+            }
         }
-        for name in found {
-            selected.insert(join_dir(dir, name.as_str()));
+        if !found {
+            without_tests.insert(source.clone());
         }
     }
     if !without_tests.is_empty() {
         let list = listed(&without_tests);
         return Err(format!(
-            "no test file found beside changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder): {list}; {REMEDY}"
+            "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder or in the matching folder under test/, where <name>.spec.js and <name>.js count too): {list}; {REMEDY}"
         ));
     }
     let args: Vec<&str> = selected.iter().map(String::as_str).collect();

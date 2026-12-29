@@ -94,10 +94,12 @@ fn mocha_pin_node_test_classification_not_widened() {
         ("test/a.test.js", "// x\n"),
     ]);
     let plan = node_plan(&root_mirror, vec![node_change("src/a.js")]);
-    assert_node_refused(
-        &plan,
-        &node_no_test_trigger("src/a.js"),
-        "only mirrored test",
+    // 0846: `node --test` takes the mirrored test too.
+    assert!(!plan.refused, "only mirrored test: {plan:?}");
+    assert_eq!(
+        commands(&plan),
+        vec!["node --test test/a.test.js"],
+        "{plan:?}"
     );
 }
 

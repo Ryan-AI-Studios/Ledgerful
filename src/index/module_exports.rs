@@ -26,6 +26,10 @@
 //!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
+//! A row [`GIVEN_MEMBER`] with `X.name` says what `X.name = Y` of a script
+//! gives the function or class `X` of the file (0846): the one line of `Y`, in
+//! the forms `def`, `class`, `from` and `mod`.
+//!
 //! A row [`GIVEN_ITSELF`] says which function `module.exports` of a script is
 //! (0814), the parts separated by a tab:
 //!
@@ -40,7 +44,7 @@ pub(crate) mod offered;
 use crate::index::bindings::FileBinding;
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{capture_names, self_classes, target_names};
-use crate::index::languages::typescript::function_value;
+use crate::index::languages::typescript::{function_value, member_values};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use tree_sitter::Node;
@@ -51,6 +55,7 @@ pub(crate) const GIVEN_STAR: &str = "#out:*";
 pub(crate) const GIVEN_ITSELF: &str = "#itself";
 pub(crate) const GIVEN_CTOR: &str = "#ctor:";
 pub(crate) const GIVEN_OBJECT: &str = "#obj:";
+pub(crate) const GIVEN_MEMBER: &str = "#member:";
 /// The kind of these rows.
 const KIND: &str = "given_out";
 
@@ -84,11 +89,12 @@ fn parts(node: Node<'_>) -> Vec<Node<'_>> {
 /// The rows of a Python file, or of a script, with the tree `root`.
 pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> {
     let mut given = Given::new();
+    let mut members = Vec::new();
     let itself = if python {
         read_python(root, content, &mut given);
         None
     } else {
-        read_script(root, content, &mut given)
+        read_script(root, content, &mut given, &mut members)
     };
     let row = |bound_name: String, source_path: String| FileBinding {
         bound_name,
@@ -103,6 +109,11 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         row(format!("{GIVEN_NAME}{name}"), lines.join("\n"))
     }));
     rows.extend(itself.map(|line| row(GIVEN_ITSELF.to_string(), line)));
+    rows.extend(
+        members
+            .into_iter()
+            .map(|(member, line)| row(format!("{GIVEN_MEMBER}{member}"), line)),
+    );
     let mut objects: Vec<(&str, BTreeSet<&str>)> = Vec::new();
     let built: Vec<&str> = if python {
         let classes = constructors::python_classes(root, content);
@@ -738,10 +749,30 @@ fn script_of<'c>(root: Node, content: &'c str) -> Script<'c> {
     read
 }
 
-/// Returns the line of [`GIVEN_ITSELF`].
-fn read_script(root: Node, content: &str, given: &mut Given) -> Option<String> {
+/// Returns the line of [`GIVEN_ITSELF`], and adds to `members` what goes into
+/// the rows of [`GIVEN_MEMBER`].
+fn read_script(
+    root: Node,
+    content: &str,
+    given: &mut Given,
+    members: &mut Vec<(String, String)>,
+) -> Option<String> {
     let mut read = script_of(root, content);
     read.assign();
+
+    for member in member_values(root, content) {
+        // Declared once in the file itself, also by an import.
+        let ways = read.locals.get(&(0, member.value));
+        if ways.is_none_or(|ways| ways.len() != 1) {
+            continue;
+        }
+        let mut lines = read.lines(Origin::Local(member.value, 0)).into_iter();
+        if let (Some(line), None) = (lines.next(), lines.next())
+            && line != "other"
+        {
+            members.push((format!("{}.{}", member.owner, member.name), line));
+        }
+    }
 
     for &(name, origin) in read.exports.iter().chain(&read.common) {
         given

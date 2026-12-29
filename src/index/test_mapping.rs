@@ -614,7 +614,8 @@ fn is_c_test_name(file_name: &str) -> bool {
 /// Path-only test-file heuristic (language-independent).
 ///
 /// Works with `language = None`. Includes directory layouts (`tests/`,
-/// `__tests__/`, …), co-located suffixes (`*_test.rs`, `*.test.ts`,
+/// `__tests__/`, …), a `spec` folder for the files that [`is_in_spec_tests`]
+/// takes (0846), co-located suffixes (`*_test.rs`, `*.test.ts`,
 /// `*_test.py`, `*_test.cc`, `*_unittest.cc`), the Python names `test_*.py`,
 /// `tests.py` and `conftest.py`, and Go `*_test.go` / `_test.go` sibling
 /// convention.
@@ -623,11 +624,9 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     if normalized_path.starts_with("tests/")
         || normalized_path.starts_with("test/")
         || normalized_path.starts_with("__tests__/")
-        || normalized_path.starts_with("spec/")
         || normalized_path.contains("/tests/")
         || normalized_path.contains("/test/")
         || normalized_path.contains("/__tests__/")
-        || normalized_path.contains("/spec/")
     {
         return true;
     }
@@ -650,7 +649,55 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     {
         return true;
     }
-    false
+    is_in_spec_tests(&normalized_path)
+}
+
+/// A folder `spec` alone does not make a test (0846): it also holds product
+/// code, such as a specification. Below it a file is a test by its name or by a
+/// folder of test helpers. For Rust, Go, Python and C it says nothing.
+fn is_in_spec_tests(path: &str) -> bool {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let Some(file_name) = parts.pop() else {
+        return false;
+    };
+    let Some(spec) = parts.iter().position(|folder| *folder == "spec") else {
+        return false;
+    };
+    let (stem, extension) = file_name.rsplit_once('.').unwrap_or((file_name, ""));
+    if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "rs" | "go"
+            | "py"
+            | "pyi"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | "h++"
+    ) {
+        return false;
+    }
+    let named = ["spec", "test"].iter().any(|word| {
+        stem == *word
+            || stem
+                .strip_suffix(word)
+                .is_some_and(|before| before.ends_with(['.', '_', '-']))
+    });
+    named
+        || stem.ends_with("Spec")
+        || stem.ends_with("Test")
+        || file_name.starts_with("spec_helper.")
+        || file_name.starts_with("rails_helper.")
+        || parts[spec + 1..].iter().any(|folder| {
+            matches!(
+                *folder,
+                "support" | "helpers" | "fixtures" | "factories" | "mocks" | "__mocks__"
+            )
+        })
 }
 
 /// True when `test_file` holds the unit tests of the module in `file`.
@@ -943,7 +990,8 @@ end_of_record
         assert!(is_test_path("test/unit/foo.py"));
         assert!(is_test_path("src/__tests__/foo.ts"));
         assert!(is_test_path("__tests__/foo.ts"));
-        assert!(is_test_path("spec/foo.js"));
+        // 0846: a folder `spec` alone does not make a test.
+        assert!(!is_test_path("spec/foo.js"));
         assert!(!is_test_path("specs.ts"));
         assert!(is_test_path(r"src\__tests__\foo.ts"));
         assert!(!is_test_path("src/commands/foo.rs"));
@@ -1005,6 +1053,65 @@ end_of_record
             ("src/test.rs", false),
             ("web/latest.mjs", false),
             ("web/contest.ts", false),
+        ] {
+            assert_eq!(is_test_path(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn is_test_path_takes_a_file_below_spec_only_by_its_name_or_helper_folder() {
+        for (path, expected) in [
+            ("spec/user_spec.rb", true),
+            ("spec/user.spec.js", true),
+            ("spec/user-spec.js", true),
+            ("spec/userSpec.js", true),
+            ("spec/userTest.js", true),
+            ("spec/user_test.js", true),
+            ("spec/user.test.js", true),
+            ("spec/spec.js", true),
+            ("spec/test.js", true),
+            ("web/spec/a/b/pricing_spec.js", true),
+            (r"web\spec\pricingSpec.js", true),
+            ("spec/pricing.js", false),
+            ("web/spec/pricing.js", false),
+            ("spec/latest.js", false),
+            ("spec/contest.js", false),
+            ("spec/backtest.js", false),
+            ("spec/inspec.js", false),
+            ("spec/specs.js", false),
+            ("spec/spec_utils.js", false),
+            ("spec/spec_helper.rb", true),
+            ("spec/rails_helper.rb", true),
+            ("spec/my_spec_helper.rb", false),
+            ("spec/spec_helpers.rb", false),
+            ("spec/support/db.rb", true),
+            ("spec/a/helpers/db.js", true),
+            ("spec/fixtures/a.json", true),
+            ("spec/factories/user.rb", true),
+            ("spec/mocks/api.js", true),
+            ("spec/__mocks__/api.js", true),
+            ("spec/helpers.ts", false),
+            ("spec/support.js", false),
+            ("support/spec/db.js", false),
+            ("spec/supports/db.js", false),
+            ("spec/openapi.yaml", false),
+            ("specs/support/db.js", false),
+            ("myspec/support/db.js", false),
+            ("src/spec/mod.rs", false),
+            ("spec/a.go", false),
+            ("spec/a.py", false),
+            ("spec/a.pyi", false),
+            ("spec/support/a.c", false),
+            ("spec/support/a.HPP", false),
+            ("spec/userSpec.rs", false),
+            // The other rules stay.
+            ("spec/a_test.rs", true),
+            ("spec/a_test.go", true),
+            ("spec/test_a.py", true),
+            ("spec/a_test.cc", true),
+            ("spec/tests/a.js", true),
+            ("test/spec/pricing.js", true),
+            ("__tests__/spec/pricing.js", true),
         ] {
             assert_eq!(is_test_path(path), expected, "{path}");
         }

@@ -355,17 +355,16 @@ A method that only a base class of `X` has is not found this way; inside a class
 [`this.name()`](#thisname-and-supername-0816). An `import` that leads to a file without the
 method, or to a package, leaves `X.name()` unlinked; after a `require` the next rule holds.
 
-Without such a name, and in Python without a sure class of `Kit().name()` (0845, below), the
-only method of the project with the name is meant:
-`expression.name()` goes to the only method `name`, `X.name()` to the only `X.name`. Not
-when `name` is one that arrays, strings, maps, promises or other built-ins have too, such as
-`push`, `get`, `join` or `then` (the list is in `src/index/std_methods.rs`):
-`parts.map(..).join()` is no call of a method `join` of the project. This leaves out true
-calls of such a method on a value, as in `makeList().push(x)`. `X.push()` still counts when a
-module gives `X` in a form that is not followed: `const X = require('./x') || {}`, or a file
-that passes it on in such a form, `module.exports = { ...models }` or
-`module.exports = require('./x')`. `require('./file').name()`
-still goes to a method of that file.
+Without such a name, and in Python without a sure class and method of `Kit().name()` (0845,
+below), the only method of the project with the name is meant: `expression.name()` goes to
+the only method `name`, `X.name()` to the only `X.name`. Not when `name` is one that arrays,
+strings, maps, promises or other built-ins have too, such as `push`, `get`, `join` or `then`
+(the list is in `src/index/std_methods.rs`): `parts.map(..).join()` is no call of a method
+`join` of the project. This leaves out true calls of such a method on a value, as in
+`makeList().push(x)`. `X.push()` still counts when a module gives `X` in a form that is not
+followed: `const X = require('./x') || {}`, or a file that passes it on in such a form,
+`module.exports = { ...models }` or `module.exports = require('./x')`.
+`require('./file').name()` still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of
 its name has no known target, or stands outside the functions that have a name.
@@ -409,9 +408,10 @@ by them:
   as the two share one entry in the index;
 - in Python a property, a nested class or a name that the body or a method gives a value
   (`self.run = ..`); a class with a written `metaclass=`, or with a decorator other than
-  `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final`
-  or `typing.final`, itself or as a base in the file; a class that closes `self.name()` as a
-  whole, as with `__getattribute__` ([below](#selfname-clsname-and-supername-in-python-0823));
+  `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`,
+  `final` or `typing.final`, itself or on the base in the file that has the method; a class
+  that closes `self.name()` as a whole, as with `__getattribute__`
+  ([below](#selfname-clsname-and-supername-in-python-0823));
 - a `Kit` that is a parameter or a local, in Python a `Kit` that is a function, or a Python
   class whose name the module binds again;
 - `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories;
@@ -433,6 +433,37 @@ A file is read for this only when the project has a method of the called name. `
 `index --incremental` build the call graph anew; `watch` does not read the callers again.
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A name written on a function or class (0846)
+
+After `Card.Header = Header;`, the calls `Card.Header()`, `<Card.Header />` and
+`new Card.Header()` are calls of `Header`. `Card` can be the function or class of the calling
+file, or one that it imports, also through files that pass it on. No symbol is made for
+`Card.Header`: the symbols of a project and their counts stay, and `Header` has more callers.
+Only a call that was `UNRESOLVED` can change.
+
+**The assignment.** It stands by itself at the top of its file: not in a function, not in a
+block, and not as a part of another expression. `Card` is a function or a class that the file
+declares, by the rules of [a method written on a prototype](#a-method-written-on-a-prototype-0815).
+`Card.Header` is assigned once in the file, and `Card` has no method or static field `Header`
+of its own. `Header` is a plain name that is declared once, is assigned nowhere, and is one
+function or class of the file, or one import. An imported `Header` is followed as any import,
+also through files that pass it on, with the same limit of 8 files, so a circle of files ends.
+
+**What is linked.** A function is linked from every form above. A class is linked only by
+`new Card.Header()`, to its constructor, when it surely declares one, as for `new Kit()`.
+`<Card.Header />` of a class is not linked, as `<Kit />` of a class is not. A value use such as
+`register(Card.Header)` is linked where it is for `Card.Header = function () {}`: only when
+`Card` is a module to the calling file, as after `const Card = require('./card')`.
+
+**Never a guess.** A namesake `Header` in another file is never chosen. Not read:
+`Object.assign(Card, { Header })`, `Card.x = other.y`, `Card['Header'] = Header`, `static
+Header = Header`, an assignment inside a function or a block with a condition, a `Card` that
+a call makes (`memo(..)`, `forwardRef(..)`), a `Card` that the assigning file imports, an
+alias of `Card`, `ns.Card.Header` through a namespace, and a `Header` that is a variable
+with a class, `const Header = class {}`. In the file of `Card` itself a call of
+`Card.Header` stays unlinked when any function of that file declares or assigns the name
+`Card` again; other files keep their link.
 
 ### `this.name()` and `super.name()` (0816)
 

@@ -10,8 +10,8 @@ use crate::index::resolve::{
     ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
     is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
     resolve_constructor, resolve_given, resolve_itself, resolve_loaded, resolve_made,
-    resolve_module_call, resolve_own_name, resolve_required, resolve_script_method, resolve_tag,
-    resolve_this, resolve_value, rust_method_call, unlinked_call,
+    resolve_member, resolve_module_call, resolve_own_name, resolve_required, resolve_script_method,
+    resolve_tag, resolve_this, resolve_value, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -167,6 +167,8 @@ impl CallContext {
             reach.given = &given;
             reach.class_from = &class_from;
             reach.hidden.class |= shadowed;
+            reach.hidden.declared =
+                receivers.declares(call_edge, |row| caller_bindings.contains_key(row));
             reach.made = made.as_ref();
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))
@@ -497,7 +499,9 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
     if bare || found.status != ResolutionStatus::Unresolved {
         return found;
     }
-    resolve_made(&input).unwrap_or(found)
+    resolve_made(&input)
+        .or_else(|| resolve_member(&input, call))
+        .unwrap_or(found)
 }
 
 /// The target of a call. A construction that has none as it is written goes to

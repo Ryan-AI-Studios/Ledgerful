@@ -313,7 +313,7 @@ pub(crate) fn incremental_index_with(
     // which classes it gives out. 0822: and which declare their constructor.
     // 0823: and Python files for the calls that a class makes on itself. 0826:
     // and forms that the grammar cannot read. 0845: and which names of a class
-    // are no method.
+    // are no method. 0846: and what `X.name = Y` gives a function or a class.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1169,10 +1169,11 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// class that `this` and `super` mean and private methods (0816), with the
 /// classes that declare their constructor (0822), with the calls that a class
 /// of Python makes on itself (0823), with a second reading of the forms that
-/// the grammar cannot read (0826), and with what a call on an object of a class
-/// may not be (0845).
+/// the grammar cannot read (0826), with what a call on an object of a class may
+/// not be (0845), and with the names that a script writes on a function or a
+/// class as `X.name = Y` (0846).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "13";
+const SCRIPT_FACTS: &str = "14";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {
