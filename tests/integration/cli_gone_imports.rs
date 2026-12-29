@@ -524,6 +524,31 @@ fn a_name_that_is_gone_is_high__slow() {
     );
 }
 
+/// 0826: a bare `&` in JSX text is an error for the grammar, and the names of
+/// the file went unread.
+#[test]
+#[allow(non_snake_case)]
+fn a_name_removed_beside_a_bare_ampersand_is_reported__slow() {
+    run_kind(
+        &[Case {
+            name: "tsx with bare & in text",
+            base: &[
+                (
+                    "page.tsx",
+                    "export const TITLE = 'x';\nexport function Page() {\n  return <h2>Privacy & Telemetry</h2>;\n}\n",
+                ),
+                ("b.tsx", "import { TITLE } from './page';\nTITLE;\n"),
+            ],
+            edits: &[(
+                "page.tsx",
+                Some("export function Page() {\n  return <h2>Privacy & Telemetry</h2>;\n}\n"),
+            )],
+            expected: &["b.tsx imports TITLE from ./page"],
+        }],
+        NAME_KIND,
+    );
+}
+
 #[test]
 #[allow(non_snake_case)]
 fn a_name_that_may_still_be_there_says_nothing__slow() {
