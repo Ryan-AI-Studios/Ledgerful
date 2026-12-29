@@ -171,6 +171,36 @@ pub struct VerifySignaturesDimensionJson {
     pub trust: VerifySignatureTrustJson,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub invalid_samples: Vec<String>,
+    /// 0841: the entries of another origin than `LOCAL`. Omitted when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_origins: Option<VerifyOtherOriginsJson>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyOtherOriginsJson {
+    pub verified: usize,
+    pub damaged: usize,
+    pub not_checked: VerifyNotCheckedJson,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged_samples: Vec<VerifyDamagedEntryJson>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyNotCheckedJson {
+    pub unsigned: usize,
+    pub author_not_kept: usize,
+    pub linked_project: usize,
+    pub other_origin: usize,
+}
+
+/// A damaged synced entry and the device it came from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyDamagedEntryJson {
+    pub tx_id: String,
+    pub device: Option<String>,
 }
 
 impl VerifySignaturesDimensionJson {
@@ -184,6 +214,7 @@ impl VerifySignaturesDimensionJson {
             federated_skip: 0,
             trust: VerifySignatureTrustJson::default(),
             invalid_samples: Vec::new(),
+            other_origins: None,
         }
     }
 }
@@ -318,6 +349,19 @@ pub fn cap_sorted_invalid_samples(mut tx_ids: Vec<String>) -> Vec<String> {
     tx_ids.dedup();
     tx_ids.truncate(INVALID_SAMPLE_CAP);
     tx_ids
+}
+
+/// The first 20 damaged synced entries, by `txId`.
+pub fn cap_sorted_damaged_samples(
+    mut entries: Vec<(String, Option<String>)>,
+) -> Vec<VerifyDamagedEntryJson> {
+    entries.sort();
+    entries.dedup();
+    entries.truncate(INVALID_SAMPLE_CAP);
+    entries
+        .into_iter()
+        .map(|(tx_id, device)| VerifyDamagedEntryJson { tx_id, device })
+        .collect()
 }
 
 pub fn verify_dry_run_kind() -> String {
@@ -708,6 +752,7 @@ mod diagnostic_dto_tests {
                     pin_empty: true,
                 },
                 invalid_samples: vec![],
+                other_origins: None,
             },
             chain: VerifyChainDimensionJson {
                 checked: true,

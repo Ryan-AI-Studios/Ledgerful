@@ -249,6 +249,8 @@ mod sync_setup;
 mod sync_transport;
 mod timings;
 mod track_ta12;
+#[cfg(feature = "sync")]
+mod verify_synced_signatures;
 
 /// 0614 PR-2 (D3): commit-msg hook drafts only with a loopback model.
 mod hook_draft_loopback;

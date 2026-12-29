@@ -351,6 +351,18 @@ flag is `min(planned, flag)`. Executed
 `extends` are `ok: true` / exit 0 (same as human extends-or-equals).
 `diverges` / `exactMismatch` / `exportSigInvalid` are `ok: false` / exit 1.
 
+`verifySignatures.signatures.otherOrigins` (0841, omit-empty): present when
+signatures were checked and the ledger has an entry that was not made on this
+machine. Fields: `verified` and `damaged` (synced `PEER` entries),
+`notChecked` `{unsigned, authorNotKept, linkedProject, otherOrigin}` and, when
+`damaged` is above 0, `damagedSamples` `[{txId, device}]` (at most 20; `device`
+can be `null`). `valid` includes `verified`, `invalid` includes `damaged`, and
+`invalidSamples` holds the damaged ids too. `federatedSkip` is the number of
+entries that were not checked. `trust` counts local entries only. A run with
+entries that were not checked can be `ok: true` with `assurance.validity`
+`pass`: read `notChecked`. This is the envelope of `verify`; `ledger status
+--verify-signatures` prints text and does not fail on a damaged synced entry.
+
 `verifySignatures.chain.head` (omit-empty): present only when a stored
 chain head exists. Fields: `signatureValid`, `hashMatch`, `lengthMatch`.
 A stored-head signature / hash / length fail can be `ok: false` with
