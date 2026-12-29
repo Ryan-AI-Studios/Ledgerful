@@ -509,18 +509,28 @@ pub const MAX_PROSPECTIVE_PATHS: usize = 50;
 /// Normalize and validate prospective CLI/MCP paths.
 ///
 /// Empty/whitespace-only input → error. Cap ≤ [`MAX_PROSPECTIVE_PATHS`].
-/// Paths are normalized to `/`, sorted, and deduped for determinism.
-pub fn parse_prospective_paths(raw: &[String]) -> Result<Vec<String>> {
-    let mut out: Vec<String> = raw
+/// An absolute path, or one relative to `project_root`, becomes the path below
+/// the root with `/`, spelled as on disk; one outside the root is an error.
+/// Sorted and deduped for determinism.
+pub fn parse_prospective_paths(
+    project_root: &std::path::Path,
+    raw: &[String],
+) -> Result<Vec<String>> {
+    let given: Vec<&str> = raw
         .iter()
-        .map(|p| crate::impact::path_class::normalize_path(p.trim()))
-        .filter(|p| !p.is_empty())
+        .map(|p| p.trim())
+        .filter(|p| !crate::impact::path_class::normalize_path(p).is_empty())
         .collect();
-    if out.is_empty() {
+    if given.is_empty() {
         return Err(miette::miette!(
             "--paths requires at least one non-empty path (comma- or repeat-separated)"
         ));
     }
+    let root = crate::commands::prospective_paths::resolve_root(project_root)?;
+    let mut out = given
+        .into_iter()
+        .map(|p| crate::commands::prospective_paths::repo_relative(&root, p))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     // Dedup before cap so duplicate inputs do not trip the unique-path limit.
     out.sort();
     out.dedup();
@@ -726,7 +736,7 @@ pub fn execute_impact_with_opts(
 
     let prospective = !paths.is_empty();
     let (snapshot, analysis_mode, prospective_paths) = if prospective {
-        let parsed = parse_prospective_paths(&paths)?;
+        let parsed = parse_prospective_paths(work_dir, &paths)?;
         let snap = build_prospective_snapshot(work_dir, &parsed)?;
         (snap, "prospective", parsed)
     } else {
@@ -961,11 +971,10 @@ mod prospective_tests {
             .output()
             .expect("commit");
 
-        let paths = parse_prospective_paths(&[
-            "src/exists.rs".into(),
-            "src/missing.rs".into(),
-            "  ".into(),
-        ])
+        let paths = parse_prospective_paths(
+            root,
+            &["src/exists.rs".into(), "src/missing.rs".into(), "  ".into()],
+        )
         .expect("parse");
         assert_eq!(paths.len(), 2);
 
@@ -984,12 +993,14 @@ mod prospective_tests {
 
     #[test]
     fn parse_prospective_paths_rejects_empty_and_cap() {
-        assert!(parse_prospective_paths(&[]).is_err());
-        assert!(parse_prospective_paths(&["".into(), "  ".into()]).is_err());
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        assert!(parse_prospective_paths(root, &[]).is_err());
+        assert!(parse_prospective_paths(root, &["".into(), "  ".into()]).is_err());
         let many: Vec<String> = (0..51).map(|i| format!("src/f{i}.rs")).collect();
-        assert!(parse_prospective_paths(&many).is_err());
+        assert!(parse_prospective_paths(root, &many).is_err());
         let ok: Vec<String> = (0..50).map(|i| format!("src/f{i}.rs")).collect();
-        assert_eq!(parse_prospective_paths(&ok).unwrap().len(), 50);
+        assert_eq!(parse_prospective_paths(root, &ok).unwrap().len(), 50);
     }
 
     #[test]
@@ -1002,7 +1013,8 @@ mod prospective_tests {
     fn parse_prospective_paths_dedups_before_cap() {
         // 51 entries of the same path should collapse to 1 unique path.
         let dups: Vec<String> = (0..51).map(|_| "src/a.rs".into()).collect();
-        let parsed = parse_prospective_paths(&dups).expect("dedup before cap");
+        let dir = tempdir().expect("tempdir");
+        let parsed = parse_prospective_paths(dir.path(), &dups).expect("dedup before cap");
         assert_eq!(parsed, vec!["src/a.rs".to_string()]);
     }
 
@@ -1061,7 +1073,7 @@ mod prospective_tests {
         let storage = StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path())
             .expect("db");
         let config = crate::config::model::Config::default();
-        let paths = parse_prospective_paths(&["src/exists.rs".into()]).expect("paths");
+        let paths = parse_prospective_paths(root, &["src/exists.rs".into()]).expect("paths");
         let snapshot = build_prospective_snapshot(root, &paths).expect("snapshot");
         let packet = compute_impact_from_snapshot_in_memory_with_mode(
             &storage,

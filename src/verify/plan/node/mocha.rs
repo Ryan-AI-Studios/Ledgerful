@@ -8,6 +8,7 @@ use super::{
     normalize_utf8_path, real_directory, script_stem,
 };
 use crate::impact::packet::ImpactPacket;
+use crate::util::spelling::spelled_on_disk;
 use crate::verify::plan::VerificationStep;
 use crate::verify::plan::deno::{
     MAX_ARG_BYTES, has_only_normal_components, is_regular_file_within,
@@ -149,37 +150,13 @@ fn mirror_files(root: &Path, dir: &str) -> Option<BTreeSet<String>> {
 /// itself when neither exists, so where letter case counts nothing changes.
 fn spelled_as_on_disk(root: &Path, path: &str) -> String {
     if is_regular_file_within(root, path) {
-        return existing_spelling(root, path);
+        return spelled_on_disk(root, path);
     }
     let dir = directory_of(path);
     if dir.is_empty() || real_directory(root, dir).is_none() {
         return path.to_string();
     }
-    join_dir(&existing_spelling(root, dir), file_name(path))
-}
-
-/// `path`, which exists, spelled as in the folder listings.
-fn existing_spelling(root: &Path, path: &str) -> String {
-    let mut current = root.to_path_buf();
-    let mut spelled: Vec<String> = Vec::new();
-    for segment in path.split('/') {
-        let Ok(entries) = std::fs::read_dir(&current) else {
-            return path.to_string();
-        };
-        let names: Vec<String> = entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .collect();
-        let found = names
-            .iter()
-            .find(|name| *name == segment)
-            .or_else(|| names.iter().find(|name| name.eq_ignore_ascii_case(segment)));
-        let Some(name) = found else {
-            return path.to_string();
-        };
-        current.push(name);
-        spelled.push(name.clone());
-    }
-    spelled.join("/")
+    join_dir(&spelled_on_disk(root, dir), file_name(path))
 }
 
 fn refuse(text: String) -> String {

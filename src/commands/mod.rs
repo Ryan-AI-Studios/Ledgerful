@@ -54,6 +54,7 @@ pub mod pid;
 /// CI policy gate (`ledgerful policy check`). Distinct from `crate::policy`
 /// (tech-stack `rules.toml` matching).
 pub mod policy_check;
+pub(crate) mod prospective_paths;
 pub mod release;
 pub mod reset;
 pub mod review;

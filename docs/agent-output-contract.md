@@ -2521,6 +2521,15 @@ ledgerful scan --impact --json --paths src/foo.rs
 ```
 
 - Synthetic snapshot: on-disk → Modified; missing → **Added** (greenfield).
+- A path is relative to the repository root, also when the command runs in a
+  subfolder, or a full path to a file in the repository. `\` and `/` both
+  work, and `.` and `..` are resolved. The root may be written through a link
+  or a short name. A link inside the repository keeps its own path. Where the
+  file system ignores letter case, the name on disk is used. The answer gives
+  the short path with `/` (0829).
+- A path outside the repository is an error (exit **1**) that names the path
+  and the root; there is no answer about risk. This also holds for MCP
+  `change_context`. A URL such as `file:///..` is an error too.
 - `analysisMode=prospective`; `is_clean=false` so empty-tree short-circuit does not fire.
 - Mutually exclusive with `--base-ref`. Cap ≤ 50. Empty/whitespace → usage error.
 - **Write policy:** prospective does **not** rewrite `latest-impact.json`
