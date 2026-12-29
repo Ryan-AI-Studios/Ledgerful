@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Version 0.2.26 cannot write after the update (schema 65)
+
+The first command of the new release upgrades `ledger.db` from schema 64 (0.2.26) to 65. History, signatures and open transactions stay. No command undoes the upgrade. With 0.2.26, `ledger status`, `search`, `hotspots` and `change-context` still work, but `ledger start`, `index`, `scan --impact` and `doctor` stop with `This project's database was upgraded by a newer Ledgerful (schema version 65; this one supports 64).` The Git hooks run the `ledgerful` that is first on `PATH`; if that is an older one, commits and pushes are refused with `Blocked by ledger state`. Update every copy that works on the project, including the ones used by an editor or an MCP client. To be able to return, copy the `.ledgerful` folder before the update; with that copy put back, the older release works again, without what was recorded since.
+
 ### `verify --signatures` checks entries that came by team sync (0841)
 
 - A `PEER` entry whose stored values no longer match its signature now makes `verify --signatures` (also with `--chain` or `--json`) fail with exit code 1. Before, it was skipped and the command said that all signatures passed. This machine cannot sign the entry again; compare it with the entry on the device it came from.
