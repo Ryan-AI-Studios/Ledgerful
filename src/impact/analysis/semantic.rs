@@ -324,6 +324,7 @@ fn bare_name(key: &str) -> &str {
 
 /// Whether `sym` is code of the tests and was not production code before:
 /// one that the change puts under `#[cfg(test)]` is gone from a normal build.
+/// Without a known previous version it may have been.
 fn stayed_in_tests(packet: &ImpactPacket, file: &ChangedFile, sym: &Symbol) -> bool {
     if !sym.is_in_tests() {
         return false;
@@ -335,10 +336,11 @@ fn stayed_in_tests(packet: &ImpactPacket, file: &ChangedFile, sym: &Symbol) -> b
         .and_then(|files| files.get(&file.path))
         .and_then(|basis| basis.previous_symbols.as_ref());
     let key = symbol_match_key(sym);
-    !previous
-        .into_iter()
-        .flatten()
-        .any(|old| !old.is_in_tests() && symbol_match_key(old) == key)
+    previous.is_some_and(|symbols| {
+        !symbols
+            .iter()
+            .any(|old| !old.is_in_tests() && symbol_match_key(old) == key)
+    })
 }
 
 /// Whether nothing can be left that uses the removed `sym` of the tests of
@@ -937,7 +939,7 @@ mod test_code_risk_tests {
                 PathBuf::from(path),
                 FileBasis {
                     previous: PreviousContent::Unknown,
-                    previous_symbols: None,
+                    previous_symbols: Some(vec![function("f", in_tests)]),
                     comparison,
                 },
             )]
@@ -1071,13 +1073,18 @@ mod test_code_risk_tests {
 
     #[test]
     fn a_function_that_the_change_puts_into_the_tests_is_not_low() {
-        for (was_in_tests, expected) in [(true, RiskLevel::Low), (false, RiskLevel::Medium)] {
+        for (was_in_tests, expected) in [
+            (Some(true), RiskLevel::Low),
+            (Some(false), RiskLevel::Medium),
+            // The previous version is not known.
+            (None, RiskLevel::Medium),
+        ] {
             let mut packet = packet("src/lib.rs", true, false, &[]);
             let files = packet.change_basis.files.as_mut().unwrap();
             for basis in files.values_mut() {
-                basis.previous_symbols = Some(vec![function("f", was_in_tests)]);
+                basis.previous_symbols = was_in_tests.map(|was| vec![function("f", was)]);
             }
-            assert_eq!(told(&packet), [(expected, None)], "{was_in_tests}");
+            assert_eq!(told(&packet), [(expected, None)], "{was_in_tests:?}");
         }
     }
 }

@@ -1,6 +1,7 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::packet::{ImpactPacket, RiskImpact, RiskReason, primary_changes};
+use crate::impact::path_class::normalize_path;
 use crate::index::test_mapping::is_test_path;
 use crate::policy::rules::Rules;
 use miette::Result;
@@ -51,7 +52,8 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 .get_path_weight(std::path::Path::new(&delta.file_path));
             let of_test = is_test_path(&delta.file_path)
                 || primary_changes(&packet.changes).into_iter().any(|change| {
-                    change.path.to_string_lossy() == delta.file_path.as_str()
+                    normalize_path(&change.path.to_string_lossy())
+                        == normalize_path(&delta.file_path)
                         && packet.is_test_code(change)
                 });
             if delta.env_vars_current_count > delta.env_vars_previous_count {
