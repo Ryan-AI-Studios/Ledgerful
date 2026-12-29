@@ -134,7 +134,7 @@ impl<'a> Aliases<'a> {
     }
 
     /// Modules through which a pattern can reach one of the `gone` files and
-    /// that do not hold the name of the file, such as `@env` for `src/env.ts`.
+    /// that do not hold the name of the file, such as `@settings` for `src/env.ts`.
     /// Only for the search of importers.
     pub(crate) fn needles(
         &self,
@@ -686,7 +686,7 @@ mod tests {
         let files = Files(
             [(
                 "tsconfig.json",
-                r#"{"compilerOptions":{"paths":{"@env":["src/env.ts"],"@m/*":["mods/*/main"],"@/*":["src/*"]}}}"#,
+                r#"{"compilerOptions":{"paths":{"@settings":["src/env.ts"],"@env":["src/env.ts"],"@m/*":["mods/*/main"],"@/*":["src/*"]}}}"#,
             )]
             .into_iter()
             .collect(),
@@ -695,9 +695,10 @@ mod tests {
         let all = BTreeSet::from(["tsconfig.json".to_string()]);
         let gone = BTreeSet::from(["mods/cart/main.ts".to_string(), "src/env.ts".to_string()]);
         let needles = Aliases::new(&files, &changed).needles(&all, &gone);
+        // The search for `env` finds `@env` already.
         assert_eq!(
             needles,
-            BTreeSet::from(["@env".to_string(), "@m/cart".to_string()])
+            BTreeSet::from(["@m/cart".to_string(), "@settings".to_string()])
         );
     }
 }
