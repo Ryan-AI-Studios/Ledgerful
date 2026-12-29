@@ -1546,13 +1546,17 @@ Do **not** add a third score field. SchemaVersion stays 1. Human CLI tables prin
 ## Options of `index` together (0839)
 
 `--check` writes nothing and prints what it prints alone, whatever stands beside
-it. It names the options that did not run on stderr, also under `--json`.
+it. It names the options that did not run on stderr, also under `--json`. Only
+`--semantic-dry-run` and `--repair-metadata` come before it: beside one of them
+no check runs.
 
 `--docs` and `--semantic` run their own part first and then the steps beside
 them. Under `--json` stdout holds one document: that of the last part. With
 `--semantic` followed by another step, the semantic object is one line on
 stderr, and stdout holds the merged index object. `--docs --semantic` alone
-prints the semantic object on stdout and the docs line on stderr.
+prints the semantic object on stdout and the docs line on stderr. With
+`--analyze-graph` the semantic part belongs to the graph analysis and gives no
+JSON line of its own.
 
 ## `index --check --json` schema (0149 purity + 0207 camelCase)
 

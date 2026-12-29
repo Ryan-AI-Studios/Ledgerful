@@ -36,6 +36,7 @@ pub struct IndexArgs {
     #[arg(long, requires = "export_docs")]
     pub doc_type: Option<String>,
     /// Check index freshness. Writes nothing, also beside options that write
+    /// (but --semantic-dry-run and --repair-metadata come before it)
     #[arg(long)]
     pub check: bool,
     /// Inspect stored dependency evidence without updating project state

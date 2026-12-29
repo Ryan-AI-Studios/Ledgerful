@@ -2087,6 +2087,10 @@ fi
         // Written out, not built by `bash_only_body`: these are installed bytes.
         for (kind, installed) in [
             (
+                GateKind::Ledger,
+                "# ledgerful-ledger-gate:v2 auto-installed by `ledgerful init`\nif command -v ledgerful &>/dev/null; then\n    if ! ledgerful ledger status --compact --exit-code --verify-signatures; then\n        echo \"[Ledgerful] Blocked by ledger state.\"\n        echo \"[Ledgerful] Resolve with:\"\n        echo \"[Ledgerful]   Pending tx:  ledgerful ledger commit <tx-id> --summary '...' --reason '...'\"\n        echo \"[Ledgerful]   Drift:       ledgerful ledger reconcile --all --reason '...'\"\n        echo \"[Ledgerful] Fix the issues or bypass with: git push --no-verify\"\n        exit 1\n    fi\nfi\n",
+            ),
+            (
                 GateKind::Intent,
                 "# ledgerful-intent-gate:v2 auto-installed by `ledgerful init`\nif command -v ledgerful &>/dev/null; then\n    ledgerful internal hook-commit-msg \"$1\"\nfi\n",
             ),
