@@ -11,7 +11,9 @@
 
 use super::VerificationStep;
 use super::ecosystem::NO_PLANNER_TRIGGER;
-use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
+use super::non_code::{
+    is_git_ignore_file, is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path,
+};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::{DenoProfile, RepositoryProfile};
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
@@ -156,6 +158,9 @@ fn classify_path(path: &Path) -> DenoPath {
     }
     if is_script(&norm) {
         return DenoPath::Script(norm);
+    }
+    if is_git_ignore_file(Path::new(&norm)) {
+        return DenoPath::CheapDocs;
     }
     let is_cheap_path = is_non_code_cheap_path(Path::new(&norm));
     // `CHEAP_EXACT` is private to `non_code.rs`; its remaining entries (minus

@@ -1201,22 +1201,18 @@ fn mocha_fast_shared_refusals_table() {
             "package.json and package-lock.json",
         );
     }
-    for path in [".gitignore", "src/a.ts", "src/a.jsx", "data.json"] {
+    for path in [".nvmrc", "src/a.ts", "src/a.jsx", "data.json"] {
         let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &[path]);
         let result = mocha_at_root(&root, vec![node_change(path)]);
         assert_mocha_err(result, &node_unowned(path), path);
     }
     {
-        let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &[".gitignore", "src/a.js"]);
+        let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &[".nvmrc", "src/a.js"]);
         let result = mocha_at_root(
             &root,
-            vec![node_change("package.json"), node_change(".gitignore")],
+            vec![node_change("package.json"), node_change(".nvmrc")],
         );
-        assert_mocha_err(
-            result,
-            &node_unowned(".gitignore"),
-            "unowned beats manifest",
-        );
+        assert_mocha_err(result, &node_unowned(".nvmrc"), "unowned beats manifest");
     }
     for path in ["src/we ird.js", "src/-a.js"] {
         let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &[path]);
@@ -1661,4 +1657,17 @@ fn mocha_fast_windows_link_containment() {
         );
         assert_mocha_step(result, &["test/a.test.js"], &found, "verbatim root");
     }
+}
+
+/// 0840: a changed `.gitignore` changes neither the test files nor the command.
+#[test]
+fn mocha_fast_git_ignore_beside_a_source_changes_nothing() {
+    let files = ["src/a.js", "test/a.test.js", ".gitignore"];
+    let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &files);
+    let source = mocha_at_root(&root, vec![node_change("src/a.js")]).expect("source alone");
+    let both = mocha_at_root(
+        &root,
+        vec![node_change("src/a.js"), node_change(".gitignore")],
+    );
+    assert_eq!(both, Ok(source));
 }

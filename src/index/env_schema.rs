@@ -3,7 +3,6 @@ use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::env_patterns::*;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,22 +200,23 @@ fn redact_default(var_name: &str, value: &str) -> String {
 /// A reference and the bytes that its pattern matched.
 type FoundReference = (EnvReference, Range<usize>);
 
-fn collect_env_captures(
-    regex: &Regex,
-    content: &str,
-    kind: EnvReferenceKind,
-    out: &mut Vec<FoundReference>,
-) {
-    for capture in regex.captures_iter(content) {
-        if let (Some(whole), Some(m)) = (capture.get(0), capture.get(1)) {
+/// The entries of one of the readers of `env_patterns` as references.
+fn found_references(found: Vec<(&str, EnvUse, Range<usize>)>) -> Vec<FoundReference> {
+    found
+        .into_iter()
+        .map(|(name, kind, at)| {
             let reference = EnvReference {
-                var_name: m.as_str().to_string(),
-                reference_kind: kind.clone(),
+                var_name: name.to_string(),
+                reference_kind: match kind {
+                    EnvUse::Read => EnvReferenceKind::Read,
+                    EnvUse::ReadWithDefault => EnvReferenceKind::ReadWithDefault,
+                    EnvUse::Write => EnvReferenceKind::Write,
+                },
                 confidence: 1.0,
             };
-            out.push((reference, whole.range()));
-        }
-    }
+            (reference, at)
+        })
+        .collect()
 }
 
 /// Strip inline `#[cfg(test)] mod ident { ... }` bodies from Rust source
@@ -547,16 +547,39 @@ mod cfg_test_modules {
     }
 }
 
+/// `NAME=value` of a comment that is a setting switched off: only `#`, blanks and
+/// `export` stand before the name, and the name is in capitals with `=` right
+/// behind it.
+/// So neither prose nor an example inside a sentence is one.
+fn commented_setting(comment: &str) -> Option<&str> {
+    let setting = comment.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
+    let setting = match setting.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => setting,
+    };
+    let (name, _) = setting.split_once('=')?;
+    let is_name = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    is_name.then_some(setting)
+}
+
 pub struct EnvSchemaExtractor;
 
 impl EnvSchemaExtractor {
+    /// `# NAME=value` declares an optional name (0834). A name that has a line
+    /// of its own as well, or several such comments, gets one declaration.
     pub fn extract_from_dotenv(content: &str) -> Vec<EnvDeclaration> {
-        let mut declarations = Vec::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
+        let mut declarations: Vec<EnvDeclaration> = Vec::new();
+        let (comments, lines): (Vec<&str>, Vec<&str>) = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .partition(|line| line.starts_with('#'));
+        let plain_lines = lines.len();
+        let optional = comments.into_iter().filter_map(commented_setting);
+        for (number, trimmed) in lines.into_iter().chain(optional).enumerate() {
             if let Some(eq_pos) = trimmed.find('=') {
                 let key = trimmed[..eq_pos]
                     .trim()
@@ -569,7 +592,9 @@ impl EnvSchemaExtractor {
                     .trim_matches('"')
                     .trim_matches('\'')
                     .to_string();
-                if key.is_empty() {
+                if key.is_empty()
+                    || (number >= plain_lines && declarations.iter().any(|d| d.var_name == key))
+                {
                     continue;
                 }
                 let default_value_redacted = if value.is_empty() {
@@ -701,7 +726,8 @@ impl EnvSchemaExtractor {
     }
 
     /// The references with their place in the returned text, which is the
-    /// content without its inline test modules.
+    /// content without its inline test modules. A name in a comment or in the
+    /// text of a string is none.
     fn find_references<'c>(path: &Path, content: &'c str) -> (Cow<'c, str>, Vec<FoundReference>) {
         let mut text = Cow::Borrowed(content);
         let mut result = Vec::new();
@@ -712,82 +738,16 @@ impl EnvSchemaExtractor {
         match extension {
             "rs" => {
                 let content = strip_inline_cfg_test_modules(content);
-                collect_env_captures(&RUST_ENV_VAR, &content, EnvReferenceKind::Read, &mut result);
-                collect_env_captures(
-                    &RUST_ENV_VAR_OS,
-                    &content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_ENV_MACRO,
-                    &content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_OPTION_ENV,
-                    &content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_ENV_VAR_DEFAULT,
-                    &content,
-                    EnvReferenceKind::ReadWithDefault,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_SET_ENV,
-                    &content,
-                    EnvReferenceKind::Write,
-                    &mut result,
-                );
+                result = found_references(rust_env_vars(&content));
                 text = Cow::Owned(content);
             }
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
-                result.extend(
-                    script_env_vars(content)
-                        .into_iter()
-                        .map(|(name, kind, at)| {
-                            let reference = EnvReference {
-                                var_name: name.to_string(),
-                                reference_kind: match kind {
-                                    ScriptEnvUse::Read => EnvReferenceKind::Read,
-                                    ScriptEnvUse::ReadWithDefault => {
-                                        EnvReferenceKind::ReadWithDefault
-                                    }
-                                    ScriptEnvUse::Write => EnvReferenceKind::Write,
-                                },
-                                confidence: 1.0,
-                            };
-                            (reference, at)
-                        }),
-                );
+                result = found_references(script_env_vars(content));
             }
-            "py" => {
-                collect_env_captures(&PY_ENV_GET, content, EnvReferenceKind::Read, &mut result);
-                collect_env_captures(
-                    &PY_ENVIRON_GET,
-                    content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &PY_ENV_INDEXED,
-                    content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &PY_ENV_GET_DEFAULT,
-                    content,
-                    EnvReferenceKind::ReadWithDefault,
-                    &mut result,
-                );
-            }
+            "py" => result = found_references(python_env_vars(content)),
             _ => {}
         }
+        let result = in_code(path, &text, result);
         (text, result)
     }
 
@@ -828,7 +788,7 @@ struct EnvDeclarationRow {
 }
 
 /// The files that reference extraction reads.
-const REFERENCE_EXTENSIONS: [&str; 10] = [
+pub(crate) const REFERENCE_EXTENSIONS: [&str; 10] = [
     "rs", "ts", "js", "tsx", "jsx", "mjs", "cjs", "mts", "cts", "py",
 ];
 
@@ -1208,6 +1168,47 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_in_a_comment_is_declared_once() {
+        let names = |content: &str| -> Vec<String> {
+            EnvSchemaExtractor::extract_from_dotenv(content)
+                .into_iter()
+                .map(|d| d.var_name)
+                .collect()
+        };
+        for line in [
+            "# API_URL=",
+            "#API_URL=https://example.test",
+            "  ## export API_URL=x",
+            "# # API_URL=x",
+            "#\t#API_URL=x",
+            "# export  API_URL=x",
+            "#export\tAPI_URL=x",
+            "# API_URL=a\n# API_URL=b",
+            "# API_URL=a\nAPI_URL=b",
+            "API_URL=b\r\n# API_URL=a\r\n",
+        ] {
+            assert_eq!(names(line), ["API_URL"], "{line}");
+        }
+        for line in [
+            "# Set API_URL=x to use another server",
+            "# API_URL is optional",
+            "# API_URL = x",
+            "# exportAPI_URL=x",
+            "# url=x",
+            "# ======",
+            "# https://example.test/?A=1",
+            "# 1A=x",
+        ] {
+            assert!(names(line).is_empty(), "{line}");
+        }
+        let kept = EnvSchemaExtractor::extract_from_dotenv("# API_URL=a\nAPI_URL=\n");
+        assert_eq!(
+            kept[0].default_value_redacted.as_deref(),
+            Some(EMPTY_DEFAULT)
+        );
+    }
+
+    #[test]
     fn extract_from_dotenv_empty_value_is_not_required() {
         let decls = EnvSchemaExtractor::extract_from_dotenv("FOO=\nAPI_TOKEN=\n");
         let foo = decls
@@ -1340,5 +1341,122 @@ pub fn load() {
             !names.contains(&"DATABASE_URL"),
             "cfg(test) module DATABASE_URL must not appear, got {names:?}"
         );
+    }
+
+    fn names_of(path: &str, content: &str) -> Vec<String> {
+        let mut names: Vec<String> =
+            EnvSchemaExtractor::extract_references_from_source(Path::new(path), content)
+                .into_iter()
+                .map(|reference| reference.var_name)
+                .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn a_name_in_a_comment_or_a_text_is_no_reference() {
+        for (path, content) in [
+            (
+                "a.ts",
+                r#"// process.env.LINE
+/* process.env.BLOCK */
+/** process.env.DOC */
+const help = "use process.env.STRING here";
+const more = `process.env.TEMPLATE ${process.env.REAL}`;
+const re = /= process.env.REGEX/;
+"#,
+            ),
+            (
+                "a.tsx",
+                r#"const a = <p title="process.env.ATTRIBUTE">
+  process.env.JSX {process.env.REAL}
+</p>;
+"#,
+            ),
+            (
+                "a.js",
+                "// const { COMMENTED } = process.env;\nf(process.env.REAL);\n",
+            ),
+            (
+                "a.py",
+                r#"def h():
+    """Reads os.environ["DOC"]."""
+    # os.getenv("COMMENT")
+    help = 'os.getenv("STRING")'
+    return f'os.getenv("FSTRING") {os.environ["REAL"]}'
+"#,
+            ),
+            (
+                "a.rs",
+                r##"/// env::var("DOC")
+//! env!("INNER")
+// std::env::var("LINE")
+/* env::var("BLOCK") */
+fn f() {
+    let help = r#"env::var("RAW")"#;
+    println!("{:?}", env::var("REAL"));
+}
+"##,
+            ),
+        ] {
+            assert_eq!(names_of(path, content), ["REAL"], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_membership_test_counts_only_as_code() {
+        let content = r#""""Is "DOC" in os.environ?"""
+# "COMMENT" in os.environ
+help = 'is "STRING" in os.environ'
+a = "REAL" in os.environ
+"#;
+        assert_eq!(names_of("a.py", content), ["REAL"]);
+    }
+
+    #[test]
+    fn a_read_over_several_lines_is_one_reference_with_those_lines() {
+        let lines = EnvSchemaExtractor::reference_lines(
+            Path::new("a.rs"),
+            "fn f() {\n    env::var(\n        \"A\",\n    )\n    .ok();\n}\n",
+            false,
+        );
+        assert_eq!(lines["A"], ["env::var(\n\"A\",\n)"]);
+    }
+
+    #[test]
+    fn a_quoted_name_of_a_list_is_still_read() {
+        let content = "const { 'QUOTED': a } = process.env;\n";
+        assert_eq!(names_of("a.ts", content), ["QUOTED"]);
+    }
+
+    #[test]
+    fn a_file_with_a_syntax_error_keeps_its_references() {
+        for (path, content) in [
+            (
+                "a.ts",
+                "// process.env.COMMENT\nconst = (process.env.REAL;\n",
+            ),
+            (
+                "a.py",
+                "# os.getenv(\"COMMENT\")\ndef (:\n    os.getenv(\"REAL\")\n",
+            ),
+            (
+                "a.rs",
+                "// env::var(\"COMMENT\")\nfn f( { env::var(\"REAL\")\n",
+            ),
+        ] {
+            assert_eq!(names_of(path, content), ["REAL"], "{path}");
+        }
+    }
+
+    #[test]
+    fn a_comment_gives_no_line_of_a_reference() {
+        let lines = EnvSchemaExtractor::reference_lines(
+            Path::new("a.ts"),
+            "// was process.env.A || b\nf(process.env.A);\n",
+            false,
+        );
+        assert_eq!(lines["A"], ["f(process.env.A);"]);
     }
 }

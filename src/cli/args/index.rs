@@ -12,13 +12,14 @@ pub struct IndexArgs {
     /// Refresh the knowledge graph (analyze structure)
     #[arg(long)]
     pub analyze_graph: bool,
-    /// Index documentation files
+    /// Index documentation files. Alone, or with --semantic only, nothing else runs
     #[arg(long)]
     pub docs: bool,
     /// Index API contract files (OpenAPI/Swagger)
     #[arg(long)]
     pub contracts: bool,
-    /// Index code snippets for semantic search (local embeddings)
+    /// Index code snippets for semantic search (local embeddings). Alone, or with
+    /// --docs only, nothing else runs
     #[arg(long)]
     pub semantic: bool,
     /// Ingest an external SCIP index (Protobuf)
@@ -34,7 +35,7 @@ pub struct IndexArgs {
     /// module_map, module_summary, dependency_graph, symbol_index, ci_pipeline_map
     #[arg(long, requires = "export_docs")]
     pub doc_type: Option<String>,
-    /// Check index freshness
+    /// Check index freshness. Writes nothing, also beside options that write
     #[arg(long)]
     pub check: bool,
     /// Inspect stored dependency evidence without updating project state

@@ -28,6 +28,9 @@ macOS or Linux:
 curl -fsSL https://raw.githubusercontent.com/Ryan-AI-Studios/Ledgerful/main/install/install.sh | sh
 ```
 
+The Linux program is for x86_64 and needs glibc 2.34 or newer (read from v0.2.26), as in Ubuntu 22.04,
+Debian 12 or RHEL 9. On an older system, build from source.
+
 The installer resolves a release tag, downloads the archive and its Sigstore bundle,
 and verifies the tagged Ledgerful release workflow before extracting. Missing assets,
 missing Cosign, or a signature error stop installation. To build from source explicitly,

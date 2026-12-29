@@ -112,6 +112,12 @@ fn audit_entity_related_returns_related_entities() {
         code, 0,
         "ledgerful ledger audit failed (code {code}): stderr={stderr} stdout={stdout}"
     );
+
+    let args = ["ledger", "audit", "src/cli/dispatch.rs", "--limit", "0"];
+    let (hidden, stderr, code) = run_bin(root, &args);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(hidden.contains("Not shown (limit 0)."), "{hidden}");
+    assert!(!hidden.contains("No exact"), "{hidden}");
 }
 
 fn run_bin(root: &Path, args: &[&str]) -> (String, String, i32) {
@@ -339,6 +345,15 @@ fn audit_history_no_check_rows_are_not_pass() {
     );
     assert!(!human.contains("SECRET"), "{human}");
     assert!(!human.contains("No history yet."), "{human}");
+    let (hidden, _, code) = run_bin(root, &["ledger", "audit", "--limit", "0"]);
+    assert_eq!(code, 0, "{hidden}");
+    assert!(!hidden.contains("No history yet."), "{hidden}");
+    // Files, hotspots, CI runs and entries.
+    assert_eq!(
+        hidden.matches("Not shown (limit 0).").count(),
+        4,
+        "{hidden}"
+    );
     let old_at = human.find("NO CHECKS (unknown)").expect(&human);
     let pass_at = human.find("PASS").expect(&human);
     let new_at = human.find("NO CHECKS (documents-only)").expect(&human);

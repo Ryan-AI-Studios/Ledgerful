@@ -651,6 +651,29 @@ mod tests {
     }
 
     #[test]
+    fn test_test_coverage_of_a_script_test() {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        crate::index::unnamed_tests::fixture::files(conn);
+        crate::index::unnamed_tests::fixture::uses(conn, 2, 1);
+
+        let config = default_config();
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
+        for (name, expected) in [("f", 0.0), ("g", 1.0)] {
+            let symbol = make_symbol(name, Some(name), None);
+            let score = scorer
+                .test_coverage_score(&symbol, Path::new("src/a.ts"))
+                .unwrap();
+            assert_eq!(score, Some(expected), "{name}");
+        }
+        assert!(scorer.precompute_test_coverage().unwrap().contains(&1));
+        let tested = scorer
+            .precompute_test_coverage_for_symbols(&[1, 2])
+            .unwrap();
+        assert_eq!(tested.into_iter().collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
     fn test_blend_expected_value() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let config = default_config();

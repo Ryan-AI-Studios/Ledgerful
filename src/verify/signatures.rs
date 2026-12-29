@@ -64,9 +64,111 @@ impl SignatureAggregateCounts {
     }
 }
 
+/// 0841: what the check says about an entry of another origin than `LOCAL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignCheck {
+    /// A `PEER` entry whose signature matches what is stored.
+    Verified,
+    /// A `PEER` entry whose signature does not match what is stored.
+    Damaged,
+    /// A `PEER` entry without a signature or without a public key.
+    Unsigned,
+    /// A `PEER` entry that does not verify and has the author `unknown` and
+    /// signature version 1: an older release stored it without the two values.
+    AuthorNotKept,
+    /// A `SIBLING` entry: a copy from a linked project, stored without a signature.
+    LinkedProject,
+    OtherOrigin,
+}
+
+/// Checks a synced entry without the policy of this machine (pins, minimum
+/// version, `require_signing`). Every signed field of a `PEER` row is the one
+/// that the sending device signed; `committed_at` is written again by sync, in
+/// the same spelling that a commit stores.
+pub fn check_foreign_entry(entry: &LedgerEntry) -> ForeignCheck {
+    match entry.origin.as_str() {
+        "PEER" => match crate::ledger::crypto::classify_entry_signature(entry, &[], 0) {
+            SignatureTrustStatus::ValidTrusted | SignatureTrustStatus::ValidUnknownKey => {
+                ForeignCheck::Verified
+            }
+            SignatureTrustStatus::Unsigned => ForeignCheck::Unsigned,
+            SignatureTrustStatus::Invalid
+                if entry.author == "unknown" && entry.sig_version == 1 =>
+            {
+                ForeignCheck::AuthorNotKept
+            }
+            SignatureTrustStatus::Invalid => ForeignCheck::Damaged,
+        },
+        "SIBLING" => ForeignCheck::LinkedProject,
+        _ => ForeignCheck::OtherOrigin,
+    }
+}
+
+/// Counts of [`ForeignCheck`] over a ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForeignTally {
+    pub verified: usize,
+    pub damaged: usize,
+    pub unsigned: usize,
+    pub author_not_kept: usize,
+    pub linked_project: usize,
+    pub other_origin: usize,
+}
+
+impl ForeignTally {
+    pub fn add(&mut self, check: ForeignCheck) {
+        match check {
+            ForeignCheck::Verified => self.verified += 1,
+            ForeignCheck::Damaged => self.damaged += 1,
+            ForeignCheck::Unsigned => self.unsigned += 1,
+            ForeignCheck::AuthorNotKept => self.author_not_kept += 1,
+            ForeignCheck::LinkedProject => self.linked_project += 1,
+            ForeignCheck::OtherOrigin => self.other_origin += 1,
+        }
+    }
+
+    pub fn not_checked(&self) -> usize {
+        self.unsigned + self.author_not_kept + self.linked_project + self.other_origin
+    }
+
+    /// How many entries were not checked and why. `None` when all were.
+    pub fn not_checked_line(&self) -> Option<String> {
+        let total = self.not_checked();
+        if total == 0 {
+            return None;
+        }
+        let reasons: Vec<String> = [
+            (
+                self.linked_project,
+                "copied from a linked project without a signature",
+            ),
+            (self.unsigned, "synced without a signature"),
+            (
+                self.author_not_kept,
+                "synced from an older release that did not keep the author",
+            ),
+            (self.other_origin, "of another origin"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, reason)| format!("{count} {reason}"))
+        .collect();
+        let entries = if total == 1 {
+            "entry was"
+        } else {
+            "entries were"
+        };
+        Some(format!(
+            "{total} {entries} not checked: {}.",
+            reasons.join(", ")
+        ))
+    }
+}
+
 /// Pure per-entry class used by the production emit loop and DoD-6 tally tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SigEntryClass {
+    /// An entry of another origin that was not checked.
     Federated,
     Valid,
     Invalid,

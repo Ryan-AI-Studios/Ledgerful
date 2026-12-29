@@ -126,7 +126,11 @@ fn run_hook(layout: &crate::state::layout::Layout, mode: HookMode) -> Result<()>
                 let mut indexer =
                     crate::index::ProjectIndexer::new(storage, repo_root.clone(), config);
                 match indexer.incremental_index() {
-                    Ok(_) => rebuild_call_graph_after_commit(&indexer, deadline),
+                    Ok(_) => {
+                        rebuild_call_graph_after_commit(&indexer, deadline);
+                        // After the graph: the links read its edges.
+                        rebuild_test_links_after_commit(&indexer, deadline);
+                    }
                     Err(e) => {
                         tracing::debug!("Post-commit hook: incremental index failed: {}", e);
                     }
@@ -174,6 +178,22 @@ fn rebuild_call_graph_after_commit(indexer: &crate::index::ProjectIndexer, deadl
         }
         Ok(false) => {}
         Err(e) => tracing::debug!("Post-commit hook: call graph state unreadable: {}", e),
+    }
+}
+
+/// The incremental index deleted links to tests. Build them when the call graph
+/// was rebuilt and they fit in what is left of the hook's budget.
+fn rebuild_test_links_after_commit(indexer: &crate::index::ProjectIndexer, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let conn = indexer.storage().get_connection();
+    match crate::index::test_links::claim_post_commit_rebuild(conn, remaining) {
+        Ok(true) => {
+            if let Err(e) = indexer.extract_test_mappings() {
+                tracing::debug!("Post-commit hook: test link rebuild failed: {}", e);
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::debug!("Post-commit hook: test link state unreadable: {}", e),
     }
 }
 

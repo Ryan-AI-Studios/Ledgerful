@@ -13,7 +13,7 @@ use std::path::Path;
 use super::ecosystem::{FastEcosystem, NO_PLANNER_TRIGGER};
 use super::embedded::{self, EmbeddedDecision};
 use super::non_code::{
-    all_non_code_cheap, any_include_str_material, any_packaging_or_bump_script,
+    all_non_code_cheap, any_include_str_material, any_packaging_or_bump_script, is_git_ignore_file,
     is_legacy_material_path, is_non_code_cheap_path, union_include_str_material_stems,
 };
 use super::shared_infra::touches_shared_infra;
@@ -676,9 +676,18 @@ pub(crate) fn classify_fast_plan_prefix(
             .filter(|path| !engine_tree || !is_non_code_cheap_path(Path::new(path)))
             .collect()
     };
+    let ecosystem = FastEcosystem::for_repository(profile, detected, repo_root);
+    // 0840: a planner that takes `.gitignore` as a document must also keep it
+    // when the scan of the sources stops at a bound or an unreadable file, as it
+    // keeps README.md.
+    let takes_git_ignore = matches!(
+        ecosystem,
+        Some(FastEcosystem::Deno | FastEcosystem::Python | FastEcosystem::Go | FastEcosystem::Node)
+    );
     if !non_rust_candidates.is_empty() {
         let non_rust = super::decide_non_rust(repo_root, &non_rust_candidates, |path| {
             is_non_code_cheap_path(Path::new(path))
+                || (takes_git_ignore && is_git_ignore_file(Path::new(path)))
         });
         if let Some(trigger) = non_rust.refuse {
             if refusal_only && allow_full_fallback {
@@ -697,7 +706,6 @@ pub(crate) fn classify_fast_plan_prefix(
             ));
         }
     }
-    let ecosystem = FastEcosystem::for_repository(profile, detected, repo_root);
     let has_source = packet
         .changes
         .iter()

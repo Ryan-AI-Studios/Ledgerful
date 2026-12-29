@@ -1,5 +1,4 @@
 use crate::index::env_patterns::*;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -15,32 +14,21 @@ pub fn extract_runtime_usage(path: &Path, content: &str) -> Option<RuntimeUsage>
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default();
-    let mut env_vars = Vec::new();
-
-    match extension {
-        "rs" => {
-            collect_captures(&RUST_ENV_VAR, content, &mut env_vars);
-            collect_captures(&RUST_ENV_VAR_OS, content, &mut env_vars);
-            collect_captures(&RUST_ENV_MACRO, content, &mut env_vars);
-            collect_captures(&RUST_OPTION_ENV, content, &mut env_vars);
-            collect_captures(&RUST_ENV_VAR_DEFAULT, content, &mut env_vars);
-            collect_captures(&RUST_SET_ENV, content, &mut env_vars);
-        }
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
-            env_vars.extend(
-                script_env_vars(content)
-                    .into_iter()
-                    .map(|(name, ..)| name.to_string()),
-            );
-        }
-        "py" => {
-            collect_captures(&PY_ENV_GET, content, &mut env_vars);
-            collect_captures(&PY_ENVIRON_GET, content, &mut env_vars);
-            collect_captures(&PY_ENV_INDEXED, content, &mut env_vars);
-            collect_captures(&PY_ENV_GET_DEFAULT, content, &mut env_vars);
-        }
+    let found = match extension {
+        "rs" => rust_env_vars(content),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => script_env_vars(content),
+        "py" => python_env_vars(content),
         _ => return None,
-    }
+    };
+    let found = found
+        .into_iter()
+        .map(|(name, _, at)| (name.to_string(), at))
+        .collect();
+
+    let mut env_vars: Vec<String> = in_code(path, content, found)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
 
     let mut config_keys = Vec::new();
     for hint in CONFIG_HINTS.iter() {
@@ -64,17 +52,38 @@ pub fn extract_runtime_usage(path: &Path, content: &str) -> Option<RuntimeUsage>
     }
 }
 
-fn collect_captures(regex: &Regex, content: &str, out: &mut Vec<String>) {
-    for capture in regex.captures_iter(content) {
-        if let Some(m) = capture.get(1) {
-            out.push(m.as_str().to_string());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_in_a_comment_or_a_text_is_no_runtime_usage() {
+        for (path, content) in [
+            (
+                "a.ts",
+                "// process.env.NO\nf(\"process.env.TEXT\", process.env.YES);\n",
+            ),
+            ("a.py", "# os.getenv(\"NO\")\nos.getenv(\"YES\")\n"),
+            (
+                "a.rs",
+                "// env::var(\"NO\")\nfn f() { env::var(\"YES\"); }\n",
+            ),
+        ] {
+            let usage = extract_runtime_usage(Path::new(path), content).unwrap();
+            assert_eq!(usage.env_vars, ["YES"], "{path}");
+        }
+    }
+
+    #[test]
+    fn runtime_usage_sees_the_names_behind_an_import() {
+        for (path, content) in [
+            ("a.py", "from os import getenv\ngetenv(\"YES\")\n"),
+            ("a.rs", "use std::env::var;\nfn f() { var(\"YES\"); }\n"),
+        ] {
+            let usage = extract_runtime_usage(Path::new(path), content).unwrap();
+            assert_eq!(usage.env_vars, ["YES"], "{path}");
+        }
+    }
 
     #[test]
     fn test_extract_runtime_usage_rust() {

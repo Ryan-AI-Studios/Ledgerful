@@ -938,6 +938,16 @@ fn ci_trend_human_line(report: &ProjectAuditReport) -> String {
     trend_str
 }
 
+/// What stands under a heading without entries. `--limit 0` hides them, so it
+/// says nothing about whether there are any (0834).
+fn nothing_listed(limit: usize) -> &'static str {
+    if limit == 0 {
+        "Not shown (limit 0)."
+    } else {
+        "None."
+    }
+}
+
 fn render_project_audit_human(
     report: &ProjectAuditReport,
     include_unaudited: bool,
@@ -996,7 +1006,7 @@ fn render_project_audit_human(
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().blue().bold()))
     );
     if report.churn.is_empty() {
-        println!("  None.");
+        println!("  {}", nothing_listed(limit));
     } else {
         for c in &report.churn {
             println!(
@@ -1033,7 +1043,7 @@ fn render_project_audit_human(
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().yellow().bold()))
     );
     if report.hotspots.is_empty() {
-        println!("  None.");
+        println!("  {}", nothing_listed(limit));
     } else {
         for h in &report.hotspots {
             println!("{}", format_audit_hotspot_line(&h.path, h.display_score));
@@ -1045,7 +1055,11 @@ fn render_project_audit_human(
         format!("CI TREND (Last {})", limit)
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().yellow().bold()))
     );
-    println!("  {}", ci_trend_human_line(report));
+    if limit == 0 && !report.ci_trend_corrupt {
+        println!("  {}", nothing_listed(limit));
+    } else {
+        println!("  {}", ci_trend_human_line(report));
+    }
 
     println!(
         "\n{}",
@@ -1053,7 +1067,7 @@ fn render_project_audit_human(
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().green().bold()))
     );
     if report.recent_entries.is_empty() {
-        println!("  None.");
+        println!("  {}", nothing_listed(limit));
     } else {
         let mut table = Table::new();
         apply_table_style(&mut table, resolve_table_style());
@@ -1113,7 +1127,9 @@ fn audit_entity(
         entity.if_supports_color(Stream::Stdout, |s| s.cyan())
     );
 
-    if payload.exact.is_empty() {
+    if limit == 0 {
+        println!("  {}", nothing_listed(limit));
+    } else if payload.exact.is_empty() {
         println!("  No exact committed entries found.");
     } else {
         print_audit_entry_list_from_audit(&payload.exact)?;

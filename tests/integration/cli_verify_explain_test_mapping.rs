@@ -57,7 +57,7 @@ fn mapped(test: &str) -> MappedTest {
         test: test.to_string(),
         kind: "IMPORT".into(),
         file: file.to_string(),
-        symbol: symbol.to_string(),
+        symbol: Some(symbol.to_string()),
     }
 }
 

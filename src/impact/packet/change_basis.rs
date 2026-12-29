@@ -4,6 +4,7 @@
 use super::{ChangedFile, ImpactPacket};
 use crate::index::env_schema::EnvVarDep;
 use crate::index::symbols::Symbol;
+use crate::index::test_mapping::is_test_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -23,6 +24,13 @@ pub struct ChangeBasis {
     /// and has no line with a reference now that did not stand there. In neither
     /// set: such a line is new or edited, or the previous version is not known.
     pub kept_env_vars: BTreeSet<EnvVarDep>,
+    /// The changed file of each entry of `env_var_deps`.
+    pub env_dep_files: BTreeMap<EnvVarDep, PathBuf>,
+    /// The names that count as declared. Empty on prospective runs.
+    pub declared_env_vars: BTreeSet<String>,
+    /// The entries of `env_var_deps` that stand in the code of a test, as
+    /// [`ImpactPacket::is_test_code`] tells it.
+    pub test_env_vars: BTreeSet<EnvVarDep>,
     /// The routes and data models that changed, keyed by `ChangedFile::path`.
     /// A file without an entry was not compared: all of them count.
     pub surfaces: Option<BTreeMap<PathBuf, SurfaceChanges>>,
@@ -40,6 +48,9 @@ pub struct ChangeBasis {
     /// The changed or removed functions whose callers were looked for, keyed by
     /// `BlastEdge::callee_id`.
     pub callees: BTreeMap<i64, Callee>,
+    /// The call graph is complete and no limit cut the callers of `callees`.
+    /// `false` also when that is not known (0824).
+    pub callers_searched: bool,
     /// Files that use one of `callees` outside any function.
     pub file_users: BTreeSet<(PathBuf, i64)>,
 }
@@ -292,6 +303,12 @@ impl ImpactPacket {
     pub(crate) fn production_unchanged(&self, file: &ChangedFile) -> bool {
         self.symbol_comparison(file)
             .is_some_and(|comparison| comparison.production_unchanged)
+    }
+
+    /// Whether all that was edited in `file` is code of tests: it is a test file,
+    /// or a Rust file whose code outside its tests is as before.
+    pub(crate) fn is_test_code(&self, file: &ChangedFile) -> bool {
+        is_test_path(&file.path.to_string_lossy()) || self.production_unchanged(file)
     }
 
     pub(crate) fn symbol_comparison(&self, file: &ChangedFile) -> Option<&SymbolComparison> {

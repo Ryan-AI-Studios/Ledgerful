@@ -263,7 +263,17 @@ pub fn probe_named_table(conn: &Connection, table: &str) -> SurfaceTableProbe {
         };
     }
     let sql = format!("SELECT count(*) FROM {table}");
-    match conn.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
+    // Links that name no test are not rows of `test_mapping` (0833).
+    let counted = conn
+        .query_row(&sql, [], |row| row.get::<_, i64>(0))
+        .and_then(|rows| {
+            if table != "test_mapping" {
+                return Ok(rows);
+            }
+            let unnamed = crate::index::unnamed_tests::all(conn)?;
+            Ok(rows.saturating_add(i64::try_from(unnamed.len()).unwrap_or(i64::MAX)))
+        });
+    match counted {
         Ok(rows) => SurfaceTableProbe {
             exists: true,
             rows,

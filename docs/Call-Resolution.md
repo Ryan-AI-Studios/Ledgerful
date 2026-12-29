@@ -1228,7 +1228,7 @@ context). Ledgerful ships **different** agent-facing signals — do not equate t
 |--------|--------------|---------------|
 | CRG `context_savings` | CRG MCP | Token-budget / savings estimate for assembled context |
 | Ledgerful `affectedFlows` | impact / change-context / PR | Registered HTTP routes touched by the change set |
-| Ledgerful `testCoverage` / `testGaps` | impact / change-context / PR | Structural `test_mapping` coverage gaps (not line coverage) |
+| Ledgerful `testCoverage` / `testGaps` | impact / change-context / PR | Structural coverage gaps from `test_mapping` and from the test files whose test the index cannot name, `FILE_USE` (not line coverage) |
 | Ledgerful blast counts / `confidenceSummary` | impact blast + change-context `blast` | Bound reverse-caller class counts (not full edge dump on change-context) |
 
 CRG `get_impact_radius` may return full edges; Ledgerful **change-context is

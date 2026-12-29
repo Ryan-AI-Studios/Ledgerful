@@ -525,8 +525,9 @@ fn publish_steps(
         live.execute(&format!("DELETE FROM main.{}", quote_ident(table)), [])
             .into_diagnostic()?;
     }
-    // 0715: the call graph build duration outlives the edges it measured.
+    // 0715, 0836: the build durations outlive the edges and links they measured.
     let call_graph_build_ms = crate::index::call_graph::build_ms(live)?;
+    let test_links_build_ms = crate::index::test_links::build_ms(live)?;
     live.execute("DELETE FROM main.index_metadata", [])
         .into_diagnostic()?;
     opts.inject(PublishStage::DerivedDeleted, live)?;
@@ -709,6 +710,9 @@ fn publish_steps(
     }
     if let Some(millis) = call_graph_build_ms {
         crate::index::call_graph::set_build_ms(live, millis)?;
+    }
+    if let Some(millis) = test_links_build_ms {
+        crate::index::test_links::set_build_ms(live, millis)?;
     }
     live.execute_batch("DROP TABLE temp.repair_ref_ids; DROP TABLE temp.repair_file_map;")
         .into_diagnostic()?;
@@ -1044,6 +1048,7 @@ mod tests {
                 [crate::index::call_graph::RESOLVE_RULES],
             )
             .expect("call graph state");
+        crate::index::test_links::set_build_ms(&fx.conn(), 7).expect("links duration");
         let before = full_snapshot(&fx.conn());
 
         let err = run_repair_pipeline(&fx.layout, &Config::default(), &fast_opts(Some(fault)))
@@ -1073,6 +1078,10 @@ mod tests {
         assert_eq!(
             crate::index::call_graph::build_ms(&fx.conn()).expect("duration"),
             Some(5)
+        );
+        assert_eq!(
+            crate::index::test_links::build_ms(&fx.conn()).expect("duration"),
+            Some(7)
         );
     }
 
