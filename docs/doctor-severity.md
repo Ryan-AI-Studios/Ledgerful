@@ -445,6 +445,16 @@ configuration after a config-load failure; rerun `ledgerful doctor --json`.
 When the project config is malformed, `legacy-config` reports
 `Failed to load project config in the Ledgerful state directory (read|parse|validation|other)`.
 
+`completion-not-configured` is **info / optional** and never blocks readiness.
+It means that no local completion model is configured: neither a local server in
+`[local_model]` or the project's provider list, nor a model name. When a cloud
+service answers, the `Completion Model` line names it and the message is
+`No local completion model configured`. It is not given for a configured local
+server that `ask` does not use. A choice of this machine
+(`ledgerful config models --answers ..`) replaces the project's `[local_model]`
+address and provider list, so a server that only the project names does not count
+then.
+
 `model-template-lines` (0757) is **info / optional**. The project config holds
 a model address equal to the one that an earlier `ledgerful init` wrote, so it
 does not count as a choice. The message names the keys. A line written by hand

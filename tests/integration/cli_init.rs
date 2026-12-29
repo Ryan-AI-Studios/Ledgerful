@@ -609,3 +609,32 @@ fn init_observe_still_succeeds_when_the_signing_key_cannot_be_published() {
     assert!(!config.contains("require_signing = true"));
     assert!(!keys.join("private.key").exists());
 }
+
+#[test]
+fn test_init_names_python_and_go_stacks() {
+    for (files, lines) in [
+        (&["pyproject.toml"][..], &["Python (pyproject.toml)"][..]),
+        (&["go.mod"][..], &["Go (go.mod)"][..]),
+        (
+            &["Cargo.toml", "requirements.txt", "go.mod"][..],
+            &[
+                "Cargo (Cargo.toml)",
+                "Python (requirements.txt)",
+                "Go (go.mod)",
+            ][..],
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        for file in files {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let (stdout, stderr, code) = crate::common::run_cli_isolated(root, &["init"]);
+        assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
+        for line in lines {
+            assert!(stdout.contains(line), "{line}: {stdout}");
+        }
+        assert!(!stdout.contains("None (Neutral)"), "{stdout}");
+    }
+}

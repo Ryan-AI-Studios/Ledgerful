@@ -116,7 +116,7 @@ fn audit_entity_related_returns_related_entities() {
     let args = ["ledger", "audit", "src/cli/dispatch.rs", "--limit", "0"];
     let (hidden, stderr, code) = run_bin(root, &args);
     assert_eq!(code, 0, "{stderr}");
-    assert!(hidden.contains("Not shown (limit 0)."), "{hidden}");
+    assert!(hidden.contains("Not shown (--limit 0)."), "{hidden}");
     assert!(!hidden.contains("No exact"), "{hidden}");
 }
 
@@ -350,7 +350,7 @@ fn audit_history_no_check_rows_are_not_pass() {
     assert!(!hidden.contains("No history yet."), "{hidden}");
     // Files, hotspots, CI runs and entries.
     assert_eq!(
-        hidden.matches("Not shown (limit 0).").count(),
+        hidden.matches("Not shown (--limit 0).").count(),
         4,
         "{hidden}"
     );
@@ -361,4 +361,37 @@ fn audit_history_no_check_rows_are_not_pass() {
         old_at < pass_at && pass_at < new_at,
         "human CI trend must show NO CHECKS in time order: {human}"
     );
+}
+
+#[test]
+fn audit_with_limit_zero_says_that_lists_are_not_shown() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::write(root.join("dummy.txt"), "content").unwrap();
+    git_add_and_commit(root, "initial");
+    let (init_stdout, init_stderr, init_code) = run_cli_isolated(root, &["init"]);
+    assert_eq!(init_code, 0, "stderr={init_stderr} stdout={init_stdout}");
+
+    let (stdout, stderr, code) = run_cli_isolated(root, &["ledger", "audit", "--limit", "0"]);
+    assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
+    // Churn, hotspots, CI trend and recent entries.
+    assert_eq!(
+        stdout.matches("Not shown (--limit 0).").count(),
+        4,
+        "{stdout}"
+    );
+    assert!(!stdout.contains("No history yet."), "{stdout}");
+    assert!(!stdout.contains("None."), "{stdout}");
+
+    let (stdout, stderr, code) =
+        run_cli_isolated(root, &["ledger", "audit", "dummy.txt", "--limit", "0"]);
+    assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
+    assert!(stdout.contains("Not shown (--limit 0)."), "{stdout}");
+
+    let (stdout, stderr, code) =
+        run_cli_isolated(root, &["ledger", "audit", "--limit", "0", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+    assert_eq!(value["recentEntries"], serde_json::json!([]), "{stdout}");
 }

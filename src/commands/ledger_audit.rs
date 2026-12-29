@@ -888,6 +888,8 @@ fn audit_entries_from_ledger_entries(
     Ok(audit_entries)
 }
 
+const NOT_SHOWN: &str = "Not shown (--limit 0).";
+
 fn ci_trend_human_placeholder(ci_trend_corrupt: bool) -> &'static str {
     if ci_trend_corrupt {
         "CI trend unreadable (ciTrendCorrupt)."
@@ -936,16 +938,6 @@ fn ci_trend_human_line(report: &ProjectAuditReport) -> String {
         push_ci_trend_outcome(&mut trend_str, outcome);
     }
     trend_str
-}
-
-/// What stands under a heading without entries. `--limit 0` hides them, so it
-/// says nothing about whether there are any (0834).
-fn nothing_listed(limit: usize) -> &'static str {
-    if limit == 0 {
-        "Not shown (limit 0)."
-    } else {
-        "None."
-    }
 }
 
 fn render_project_audit_human(
@@ -1000,13 +992,16 @@ fn render_project_audit_human(
             .if_supports_color(Stream::Stdout, |s| s.magenta())
     );
 
+    // With a limit of zero an empty list says nothing about what there is.
+    let none = if limit == 0 { NOT_SHOWN } else { "None." };
+
     println!(
         "\n{}",
         format!("TOP CHURNED FILES (Limit: {})", limit)
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().blue().bold()))
     );
     if report.churn.is_empty() {
-        println!("  {}", nothing_listed(limit));
+        println!("  {none}");
     } else {
         for c in &report.churn {
             println!(
@@ -1043,7 +1038,7 @@ fn render_project_audit_human(
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().yellow().bold()))
     );
     if report.hotspots.is_empty() {
-        println!("  {}", nothing_listed(limit));
+        println!("  {none}");
     } else {
         for h in &report.hotspots {
             println!("{}", format_audit_hotspot_line(&h.path, h.display_score));
@@ -1056,7 +1051,7 @@ fn render_project_audit_human(
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().yellow().bold()))
     );
     if limit == 0 && !report.ci_trend_corrupt {
-        println!("  {}", nothing_listed(limit));
+        println!("  {NOT_SHOWN}");
     } else {
         println!("  {}", ci_trend_human_line(report));
     }
@@ -1067,7 +1062,7 @@ fn render_project_audit_human(
             .if_supports_color(Stream::Stdout, |s| s.style(Style::new().green().bold()))
     );
     if report.recent_entries.is_empty() {
-        println!("  {}", nothing_listed(limit));
+        println!("  {none}");
     } else {
         let mut table = Table::new();
         apply_table_style(&mut table, resolve_table_style());
@@ -1128,7 +1123,7 @@ fn audit_entity(
     );
 
     if limit == 0 {
-        println!("  {}", nothing_listed(limit));
+        println!("  {NOT_SHOWN}");
     } else if payload.exact.is_empty() {
         println!("  No exact committed entries found.");
     } else {

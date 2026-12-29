@@ -186,7 +186,11 @@ pub fn execute_init_with(no_gitignore: bool, enforce: bool, operator_pack: bool)
         };
         println!("    • {}", text);
     }
-    if profile.evidence.is_empty() {
+    let others = crate::verify::plan::python_and_go_stacks(root.as_std_path());
+    for stack in &others {
+        println!("    • {}", stack);
+    }
+    if profile.evidence.is_empty() && others.is_empty() {
         println!("    • None (Neutral)");
     }
     if !profile.warnings.is_empty() {

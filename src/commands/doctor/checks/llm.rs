@@ -1,4 +1,5 @@
 use crate::commands::doctor::finding::{DoctorCategory, DoctorFinding};
+use crate::local_model::cloud_policy::ForbiddenCause;
 use miette::Result;
 
 /// Map embedding backend availability to an optional finding (0109).
@@ -617,24 +618,73 @@ where
 }
 
 pub(crate) fn format_active_ask_backend(config: &crate::config::model::Config) -> String {
-    format_active_ask_backend_with(config, &|name| std::env::var(name).ok(), &|name| {
-        crate::config::model::dotenv_key(name)
-    })
+    format_active_ask_backend_with(
+        config,
+        &|name| std::env::var(name).ok(),
+        &|name| crate::config::model::dotenv_key(name),
+        crate::local_model::CloudPolicy::forbidden_cause(),
+    )
+}
+
+fn forbidden_by(cause: ForbiddenCause) -> &'static str {
+    match cause {
+        ForbiddenCause::NoNetwork => "LEDGERFUL_NO_NETWORK",
+        ForbiddenCause::PolicyEnv => "LEDGERFUL_CLOUD_POLICY=forbidden",
+        ForbiddenCause::Machine => "this machine's model settings",
+    }
+}
+
+fn cloud_line(
+    provider: crate::config::model::Provider,
+    ready: bool,
+    forbidden: Option<ForbiddenCause>,
+) -> String {
+    let missing = if ready {
+        ""
+    } else {
+        ", key or settings missing"
+    };
+    let barred = forbidden
+        .map(|cause| format!(", not asked here: {}", forbidden_by(cause)))
+        .unwrap_or_default();
+    format!("{} (Cloud{missing}{barred})", provider.display_name())
 }
 
 pub(crate) fn format_active_ask_backend_with(
     config: &crate::config::model::Config,
     env_reader: &dyn Fn(&str) -> Option<String>,
     dotenv_reader: &dyn Fn(&str) -> Option<String>,
+    forbidden: Option<ForbiddenCause>,
 ) -> String {
+    use crate::commands::ask::{
+        AnswersFrom, answers_from, cloud_arm_answers, listed_cloud_refused, listed_name,
+        listed_providers,
+    };
+    use crate::config::machine::AnswersMode;
+    use crate::local_model::egress;
+
     if let Some((default, backup)) = crate::local_model::client::backup_names() {
-        return format!("{default} \u{2192} {backup} (backup)");
+        let has_cloud = [egress::machine_answers(), egress::machine_backup()]
+            .iter()
+            .any(|mode| matches!(mode, Some(AnswersMode::Cloud { .. })));
+        let barred = forbidden
+            .filter(|_| has_cloud)
+            .map(|cause| format!(", cloud not asked here: {}", forbidden_by(cause)))
+            .unwrap_or_default();
+        return format!("{default} \u{2192} {backup} (backup{barred})");
     }
-    use crate::commands::ask::{AnswersFrom, answers_from, listed_name, listed_providers};
     // If user configured a provider priority list, show the full chain
     // with model names (TA14 R6). Uses resolve_provider_entries so env var
     // overrides (LEDGERFUL_ASK_MODEL_N) are reflected in the display.
-    if let Some(entries) = listed_providers(config) {
+    let refused = listed_cloud_refused(config);
+    let barred = refused
+        .as_ref()
+        .map(|(_, cause)| format!(" (cloud not asked here: {})", forbidden_by(*cause)))
+        .unwrap_or_default();
+    if let Some(entries) = refused
+        .map(|(entries, _)| entries)
+        .or_else(|| listed_providers(config))
+    {
         let names: Vec<String> = entries
             .iter()
             .map(|e| {
@@ -646,41 +696,49 @@ pub(crate) fn format_active_ask_backend_with(
                 }
             })
             .collect();
-        return names.join(" → ");
+        return format!("{}{barred}", names.join(" → "));
     }
 
     match answers_from(config, env_reader, dotenv_reader) {
         AnswersFrom::Off => "Off (this machine's setting)".to_string(),
-        AnswersFrom::Nothing => "None (set one with `ledgerful config models`)".to_string(),
-        AnswersFrom::Cloud { provider, ready } => format!(
-            "{} (Cloud{})",
-            provider.display_name(),
-            if ready {
-                ""
-            } else {
-                ", key or settings missing"
+        AnswersFrom::Nothing => {
+            // Under a forbidding policy `ask` no longer counts a cloud key, so
+            // name the service that would answer without the policy.
+            match forbidden
+                .filter(|_| egress::machine_answers().is_none())
+                .and_then(|cause| cloud_arm_answers(config).map(|answers| (answers, cause)))
+            {
+                Some((AnswersFrom::Cloud { provider, ready }, cause)) => {
+                    cloud_line(provider, ready, Some(cause))
+                }
+                _ => "None (set one with `ledgerful config models`)".to_string(),
             }
-        ),
+        }
+        AnswersFrom::Cloud { provider, ready } => cloud_line(provider, ready, forbidden),
         AnswersFrom::Local => {
             let url = crate::local_model::client::configured_local_url(&config.local_model);
-            let host = parse_url_host(url).unwrap_or_else(|| "127.0.0.1".to_string());
-            format!("Local ({host})")
+            match parse_url_host(url) {
+                Some(host) => format!("Local ({host})"),
+                None => "Local (no readable host in its address)".to_string(),
+            }
         }
     }
 }
+/// The host of a model address, with or without a scheme. Only the host is
+/// returned, never credentials or a path.
 pub(crate) fn parse_url_host(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))?;
-    let authority = without_scheme.split('/').next()?;
-    // Never show credentials that stand before the host.
-    let host = authority.rsplit('@').next()?.split(':').next()?;
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
+    let address = url.trim();
+    let (scheme, rest) = address.split_once("://").unwrap_or(("http", address));
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // The parser would read a host out of a path or out of a mistyped scheme.
+    if authority.is_empty() || authority.ends_with(':') {
+        return None;
     }
+    let parsed = url::Url::parse(&format!("{scheme}://{rest}")).ok()?;
+    parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .map(str::to_string)
 }
 
 #[cfg(test)]

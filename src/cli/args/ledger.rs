@@ -1,4 +1,5 @@
 use super::super::category_parser::{CATEGORY_LONG_HELP, CategoryValueParser};
+use super::super::free_text::FreeTextValueParser;
 use crate::ledger::types::Category;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -103,7 +104,7 @@ pub enum AdrSubcommands {
         /// ADR ID
         adr_id: String,
         /// Optional review notes
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         message: Option<String>,
     },
     /// List all ADRs in the ledger
@@ -154,7 +155,7 @@ pub enum RegisterCommands {
         #[arg(short, long, value_parser = CategoryValueParser, long_help = CATEGORY_LONG_HELP)]
         category: Category,
         /// Reason for prohibition
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         reason: String,
     },
     /// Register a commit validator script
@@ -204,7 +205,7 @@ pub enum LedgerCommands {
         #[arg(short, long, value_parser = CategoryValueParser, long_help = CATEGORY_LONG_HELP)]
         category: Category,
         /// Intent message for the change
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         message: String,
         /// Bypass pending-entity collision lock (not commit --force verification bypass)
         #[arg(long)]
@@ -215,10 +216,10 @@ pub enum LedgerCommands {
         /// Transaction ID to commit (optional, defaults to current)
         tx_id: Option<String>,
         /// Summary of the change
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         summary: String,
         /// Reason for the change (Architecture Decision)
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         reason: String,
         /// Mark as a breaking change
         #[arg(long)]
@@ -230,7 +231,7 @@ pub enum LedgerCommands {
         #[arg(long)]
         with_git: bool,
         /// Override the generated git commit message
-        #[arg(long, requires = "with_git")]
+        #[arg(long, requires = "with_git", allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         git_message: Option<String>,
         /// Skip adding a git Signed-off-by trailer
         #[arg(long, requires = "with_git")]
@@ -244,7 +245,7 @@ pub enum LedgerCommands {
         /// Transaction ID to rollback (optional, defaults to current)
         tx_id: Option<String>,
         /// Reason for the rollback
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         reason: String,
     },
     /// Record a surgical atomic change without a full session
@@ -255,10 +256,10 @@ pub enum LedgerCommands {
         #[arg(short, long, value_parser = CategoryValueParser, long_help = CATEGORY_LONG_HELP)]
         category: Category,
         /// Summary
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         summary: String,
         /// Reason
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         reason: String,
         /// Bypass verification gate enforcement
         #[arg(long)]
@@ -313,7 +314,7 @@ pub enum LedgerCommands {
         #[arg(long, conflicts_with = "promote")]
         abandon: bool,
         /// Required with --abandon: durable reason (never silent delete)
-        #[arg(long, short)]
+        #[arg(long, short, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         reason: Option<String>,
     },
     /// Register a new tech stack rule or commit validator
@@ -382,7 +383,7 @@ pub enum LedgerCommands {
         #[arg(long)]
         all: bool,
         /// Reason for reconciliation
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         reason: Option<String>,
     },
     /// Adopt drift as a new committed transaction
@@ -397,10 +398,10 @@ pub enum LedgerCommands {
         #[arg(short, long, value_parser = CategoryValueParser, long_help = CATEGORY_LONG_HELP)]
         category: Category,
         /// Summary for the new transaction
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         summary: String,
         /// Reason for the new transaction
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         reason: String,
     },
     /// Attest eligible legacy rows without rewriting their prev_hash links.
@@ -443,7 +444,7 @@ pub enum LedgerCommands {
         #[arg(required_unless_present = "message")]
         note: Option<String>,
         /// The note content (takes precedence over positional note)
-        #[arg(short, long)]
+        #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]
         message: Option<String>,
     },
     /// Read-only chain diagnosis. Exit 0 when the database was read.
