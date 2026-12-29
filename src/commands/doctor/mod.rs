@@ -553,7 +553,7 @@ fn apply_joined_network_probes(
                     .to_string(),
             };
             // A server that is configured but not used is not "not configured".
-            if crate::local_model::client::configured_local_url(&config.local_model).is_empty() {
+            if !crate::commands::ask::local_server_configured(config) {
                 findings.push(DoctorFinding::info(
                     "completion-not-configured",
                     DoctorCategory::Optional,

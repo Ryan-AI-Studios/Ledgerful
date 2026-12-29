@@ -380,6 +380,19 @@ pub(crate) fn listed_local_address(config: &Config) -> bool {
     listed_local_entry(config).is_some()
 }
 
+/// A local server with its address stands in the configuration, also in a
+/// project list that this machine's setting overrules.
+pub(crate) fn local_server_configured(config: &Config) -> bool {
+    let has_address = |url: &Option<String>| url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    !crate::local_model::client::configured_local_url(&config.local_model).is_empty()
+        || config
+            .ask
+            .providers
+            .priority
+            .iter()
+            .any(|entry| entry.backend == Provider::Local && has_address(&entry.base_url))
+}
+
 /// The project's whole list, with what forbids the cloud, when `ask` would
 /// reach a cloud service of that list if it were allowed.
 pub(crate) fn listed_cloud_refused(

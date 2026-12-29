@@ -36,8 +36,8 @@ impl TypedValueParser for FreeTextValueParser {
     }
 }
 
-/// `--name`, `--name=value` or `-n` of this command, or `--`. Text with a space
-/// is never taken for an option.
+/// `--name`, `--name=value`, `-n` or `-nvalue` of this command, or `--`. Text
+/// with a space is never taken for an option.
 fn is_option_of(cmd: &Command, text: &str) -> bool {
     if text == "--" {
         return true;
@@ -52,6 +52,6 @@ fn is_option_of(cmd: &Command, text: &str) -> bool {
         long.is_some_and(|long| arg.get_long() == Some(long))
             || arg
                 .get_short()
-                .is_some_and(|c| short.is_some_and(|s| s.len() == c.len_utf8() && s.starts_with(c)))
+                .is_some_and(|c| short.is_some_and(|s| s.starts_with(c)))
     })
 }

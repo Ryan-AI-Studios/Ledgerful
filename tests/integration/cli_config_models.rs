@@ -431,6 +431,23 @@ fn doctor_names_a_server_without_a_model_name() {
     );
 }
 
+/// 0830: a listed local server is configured, also where this machine's
+/// setting overrules the project's list.
+#[test]
+fn doctor_does_not_call_an_overruled_local_server_missing() {
+    let fx = fixture("");
+    std::fs::write(
+        fx.root.join(".ledgerful/config.toml"),
+        "[[ask.providers.priority]]\nbackend = \"local\"\nbase_url = \"http://127.0.0.1:9\"\n",
+    )
+    .expect("write config");
+    let out = run(&fx, &["config", "models", "--answers", "off"]);
+    assert!(out.status.success(), "{}", combined(&out));
+    let shown = combined(&run(&fx, &["doctor", "--json"]));
+    assert!(shown.contains("\"findings\""), "{shown}");
+    assert!(!shown.contains("completion-not-configured"), "{shown}");
+}
+
 /// 0830: a cloud service that may not be asked is said to be so, and by what.
 #[test]
 fn doctor_says_why_the_chosen_cloud_is_not_asked() {

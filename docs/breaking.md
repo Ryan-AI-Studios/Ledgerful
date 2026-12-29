@@ -23,10 +23,10 @@ This document tracks dependency and project-level compatibility concerns for the
 For scripts that read these texts:
 
 - `init` lists `Python (...)` and `Go (go.mod)` under `Detected Stack`, where it printed `None (Neutral)`.
-- `doctor`, `Active Ask Backend`: the host is the one of the address, or `Local (no readable host in its address)`. It no longer falls back to `127.0.0.1`. A cloud service that may not be asked reads `(Cloud, not asked here: <cause>)`, and a provider list reads `(cloud not asked here: <cause>)`.
+- `doctor`, `Active Ask Backend`: the host is the one of the address, or `Local (no readable host in its address)`. It no longer falls back to `127.0.0.1`. A cloud service that may not be asked reads `(Cloud, not asked here: <cause>)`, a provider list reads `(cloud not asked here: <cause>)`, and a machine setting with a backup reads `(backup, cloud not asked here: <cause>)`.
 - `doctor`, `Completion Model`: a cloud service that answers reads `<name> (Cloud, not probed)`. The finding `completion-not-configured` keeps its code. Its message is then `No local completion model configured`. It is not given where a local server is configured, also one that `ask` does not use.
 - `ledger audit --limit 0` prints `Not shown (--limit 0).` for its lists. JSON is the same.
-- A text option of a `ledger` command (`--message`, `--summary`, `--reason`, `--git-message`) takes the next word also when it begins with `-`. A word that is an option of the same command, or `--`, is still refused as a forgotten value, also when written as `--message=--force`. An unknown word such as `--mesage` is now taken as the text.
+- A text option of a `ledger` command (`--message`, `--summary`, `--reason`, `--git-message`) takes the next word also when it begins with `-`. A word that is an option of the same command, or `--`, is still refused as a forgotten value, also when written as `--message=--force`. A single word such as `-cFEATURE`, a short option of the command with its value, is refused too. An unknown word such as `--mesage` is now taken as the text.
 
 ### `riskLevel` follows the strongest reason (0819)
 

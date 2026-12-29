@@ -2145,9 +2145,10 @@ mod tests {
     #[test]
     fn ledger_free_text_that_was_forgotten_is_an_error() {
         on_large_stack(|| {
-            let cases: [&[&str]; 7] = [
+            let cases: [&[&str]; 8] = [
                 &["start", "x", "--message", "--category", "FEATURE"],
                 &["commit", "--summary", "s", "--reason", "--breaking"],
+                &["start", "x", "-c", "BUGFIX", "-m", "-cFEATURE"],
                 &["commit", "--summary", "--reason", "r"],
                 &["rollback", "--reason", "--"],
                 &["reconcile", "--reason", "--all"],
