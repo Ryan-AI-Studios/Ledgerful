@@ -560,7 +560,7 @@ fn python_place<'a>(
         .and_then(|rest| literal(rest, &['"', '\'']))
         .and_then(|(name, rest)| Some((name, after(rest, "]")?)))
     {
-        let next = rest.trim_start();
+        let next = skip_blanks(rest);
         let augmented = ["+=", "-=", "|=", "&=", "^=", "*=", "/=", "%="]
             .iter()
             .any(|operator| next.starts_with(operator));
@@ -1104,6 +1104,7 @@ mod tests {
             ("(os\n    .environ[\"A\"])", &["A:r"]),
             ("(os.\n    environ[\"A\"])", &["A:r"]),
             ("x = os \\\n    .environ \\\n    [\"A\"]", &["A:r"]),
+            ("os.environ[\"A\"] \\\n    = v", &["A:w"]),
             ("if x or \\\n    \"A\" in os.environ:", &["A:r"]),
             ("if \"A\" \\\n    not \\\n    in os.environ:", &["A:r"]),
             ("if prefix + \\\n    \"A\" in os.environ:", &[]),

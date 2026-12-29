@@ -311,7 +311,8 @@ pub(crate) fn incremental_index_with(
     // what each gives as a module. 0814: and the function that a module is.
     // 0815: and the methods that a script writes on its own names. 0818: and
     // which classes it gives out. 0822: and which declare their constructor.
-    // 0823: and Python files for the calls that a class makes on itself.
+    // 0823: and Python files for the calls that a class makes on itself. 0826:
+    // and forms that the grammar cannot read.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();

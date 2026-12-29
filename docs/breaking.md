@@ -60,7 +60,7 @@ A test file in Python, Go, Java, JavaScript, TypeScript, C or C++ also counts as
 
 ### A setting that is commented out in `.env.example` is declared (0834)
 
-`# NAME=value` in `.env.example` is the usual way to list an optional setting. It now declares `NAME`, so `config schema` lists it, and a change that reads it is told that the name is declared, instead of `New environment variable dependency: NAME`. The name must be in capitals with `=` right behind it, and only `#`, blanks and `export` may stand before it. `config schema` shows the new names after the next index run. `ledger audit --limit 0` says `Not shown (limit 0).` where it said `None.`, `No history yet.` or, for one file, `No exact committed entries found.`; its JSON is unchanged. In `testCoverage[].coveringTests` a test of two changed functions of one name in a file no longer gives two equal entries.
+`# NAME=value` in `.env.example` is the usual way to list an optional setting. It now declares `NAME`, so `config schema` lists it, and a change that reads it is told that the name is declared, instead of `New environment variable dependency: NAME`. The name must be in capitals with `=` right behind it, and only `#`, blanks and `export` may stand before it. `config schema` shows the new names after the next index run. `ledger audit --limit 0` says `Not shown (--limit 0).` where it said `None.`, `No history yet.` or, for one file, `No exact committed entries found.`; its JSON is unchanged. In `testCoverage[].coveringTests` a test of two changed functions of one name in a file no longer gives two equal entries.
 
 ### Script tests count without a named function (0833)
 
@@ -90,7 +90,7 @@ The ledger, verify, intent and post-commit blocks now use `>/dev/null 2>&1`, and
 
 For scripts that read these texts:
 
-- `init` lists `Python (...)` and `Go (go.mod)` under `Detected Stack`, where it printed `None (Neutral)`.
+- `init` lists `Python (...)` and `Go (go.mod)` under `Detected Stack`. Without another stack it printed `None (Neutral)`.
 - `doctor`, `Active Ask Backend`: the host is the one of the address, or `Local (no readable host in its address)`. It no longer falls back to `127.0.0.1`. A cloud service that may not be asked reads `(Cloud, not asked here: <cause>)`, a provider list reads `(cloud not asked here: <cause>)`, and a machine setting with a backup reads `(backup, cloud not asked here: <cause>)`.
 - `doctor`, `Completion Model`: a cloud service that answers reads `<name> (Cloud, not probed)`. The finding `completion-not-configured` keeps its code. Its message is then `No local completion model configured`. It is not given where a local server is configured, also one that `ask` does not use. A server that only the project names does not count where this machine's setting replaces it.
 - `ledger audit --limit 0` prints `Not shown (--limit 0).` for its lists. JSON is the same.
