@@ -1094,6 +1094,8 @@ pub fn populate_test_coverage(
         .into_iter()
         .map(|((changed_symbol, changed_file), mut covering_tests)| {
             covering_tests.sort_unstable();
+            // Two functions of one name in the file share this entry (0834).
+            covering_tests.dedup();
             TestCoverage {
                 changed_symbol,
                 changed_file,
@@ -1939,6 +1941,38 @@ mod tests {
             Some("test_seed")
         );
         assert!(hints.iter().any(|h| h.contains("test_seed")));
+    }
+
+    #[test]
+    fn a_test_of_two_functions_of_one_name_is_listed_once() {
+        let conn = setup_conn();
+        let seed_f = insert_file(&conn, "src/seed.rs");
+        let test_f = insert_file(&conn, "tests/seed_test.rs");
+        let test_sym = insert_symbol(&conn, test_f, "test_seed", "crate::test_seed");
+        let mut seeds = Vec::new();
+        for qualified in ["crate::one::add", "crate::two::add"] {
+            let symbol_id = insert_symbol(&conn, seed_f, "add", qualified);
+            conn.execute(
+                "INSERT INTO test_mapping
+                 (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id,
+                  confidence, mapping_kind, last_indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, 1.0, 'IMPORT', '2026-01-01T00:00:00Z')",
+                rusqlite::params![test_sym, test_f, symbol_id, seed_f],
+            )
+            .unwrap();
+            seeds.push(Seed {
+                symbol_id,
+                name: "add".into(),
+                file_path: "src/seed.rs".into(),
+                qualified_name: Some(qualified.into()),
+                change: None,
+            });
+        }
+
+        let (coverage, _) = populate_test_coverage(&conn, &seeds).unwrap();
+
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].covering_tests.len(), 1);
     }
 
     #[test]
