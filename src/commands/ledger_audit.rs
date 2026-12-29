@@ -1127,7 +1127,9 @@ fn audit_entity(
         entity.if_supports_color(Stream::Stdout, |s| s.cyan())
     );
 
-    if payload.exact.is_empty() {
+    if limit == 0 {
+        println!("  {}", nothing_listed(limit));
+    } else if payload.exact.is_empty() {
         println!("  No exact committed entries found.");
     } else {
         print_audit_entry_list_from_audit(&payload.exact)?;

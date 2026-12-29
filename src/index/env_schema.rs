@@ -547,13 +547,17 @@ mod cfg_test_modules {
     }
 }
 
-/// `NAME=value` of a comment that is a setting switched off: only `#` and blanks
-/// stand before the name, and the name is in capitals with `=` right behind it.
+/// `NAME=value` of a comment that is a setting switched off: only `#`, blanks and
+/// `export` stand before the name, and the name is in capitals with `=` right
+/// behind it.
 /// So neither prose nor an example inside a sentence is one.
 fn commented_setting(comment: &str) -> Option<&str> {
-    let setting = comment.trim_start_matches('#').trim_start();
+    let setting = comment.trim_start_matches(|c: char| c == '#' || c.is_whitespace());
+    let setting = match setting.strip_prefix("export") {
+        Some(rest) if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => setting,
+    };
     let (name, _) = setting.split_once('=')?;
-    let name = name.strip_prefix("export ").unwrap_or(name);
     let is_name = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
         && name
             .chars()
@@ -1240,6 +1244,10 @@ mod tests {
             "# API_URL=",
             "#API_URL=https://example.test",
             "  ## export API_URL=x",
+            "# # API_URL=x",
+            "#\t#API_URL=x",
+            "# export  API_URL=x",
+            "#export\tAPI_URL=x",
             "# API_URL=a\n# API_URL=b",
             "# API_URL=a\nAPI_URL=b",
             "API_URL=b\r\n# API_URL=a\r\n",
@@ -1250,6 +1258,7 @@ mod tests {
             "# Set API_URL=x to use another server",
             "# API_URL is optional",
             "# API_URL = x",
+            "# exportAPI_URL=x",
             "# url=x",
             "# ======",
             "# https://example.test/?A=1",
