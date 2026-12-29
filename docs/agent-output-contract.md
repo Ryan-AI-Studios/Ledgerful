@@ -2360,7 +2360,7 @@ Signature deltas and runtime usage deltas compare with the same version.
   `os.environ["X"]`, `.get`, `.setdefault`, `.pop`, `os.getenv` (also with
   `key=`), `"X" in os.environ` and `not in`, with `os` under another name, and
   `environ` or `getenv` alone when the file imports it from `os` or has
-  `environ = os.environ`. Rust:
+  `environ = os.environ` or `getenv = os.getenv`. Rust:
   `env::var`, `var_os`, `set_var`, `remove_var`, `env!` (also with a message),
   `option_env!`, and the four functions alone when the file imports them from
   `std::env`. Line breaks may stand between the parts. JavaScript and
