@@ -2329,13 +2329,14 @@ Signature deltas and runtime usage deltas compare with the same version.
   known, the reason is `Undeclared environment variable in a changed file: {name}`, and on
   prospective runs `Undeclared environment variable: {name}`. A file that reads
   a variable several times gives at most one line, and one
-  `envVarDeps` entry for it. When several files give the same line, each says its file: ` in {path}` at the end (0827).
+  `envVarDeps` entry for it. When several files give the same line, each says its file:
+  ` in {path}` at the end (0827).
 - `New environment variable references in {file} ({old} -> {new})` counts the
   names of a file. It appears only for new names that the lines above do not say,
-  also when the file has fewer names than before. It ends with `, declared: {names}` for new names that are declared, and with
-  `, not declared: {names}` for new names that are not declared and have no line
-  of their own, such as a name that only an inline Rust test module reads. When
-  no new name is known, the line has the count alone.
+  also when the file has fewer names than before. It ends with `, declared: {names}` for
+  new names that are declared, and with `, not declared: {names}` for new names that are
+  not declared and have no line of their own, such as a name that only an inline Rust
+  test module reads. When no new name is known, the line has the count alone.
 - `Environment variable identities changed in {file} (added: [..], removed: [..])`
   appears when a file has as many names as before but not the same ones. Its new
   names have no line of their own. For new names that are declared the line ends
