@@ -2345,7 +2345,8 @@ Signature deltas and runtime usage deltas compare with the same version.
 - A line that names a new variable of a file with a path weight below 0.5 is low,
   like the count line of that file, when the file has as many names as before or
   more.
-- On prospective runs the two file lines have no ending and leave no name out.
+- On prospective runs the two file lines are given as before 0831: the first only
+  when the file has more names than before, both without an ending.
 - `review` on a range compares each file with the merge base of the range, when
   the file on disk is the one of the range's head (line endings aside).
   `affectedSymbols` then lists the changed names in the order of `topSymbols`,
