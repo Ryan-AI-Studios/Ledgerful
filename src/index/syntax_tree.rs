@@ -2,6 +2,11 @@
 //!
 //! The extractors walk the tree by recursion, so a very deep tree overflows the
 //! stack and ends the run. Such a tree is not handed out.
+//!
+//! Some TypeScript that the grammar cannot read is read a second time (0826);
+//! see [`second_reading`].
+
+mod second_reading;
 
 use std::cell::RefCell;
 use tree_sitter::{Language, Node, Parser, Tree};
@@ -101,6 +106,11 @@ fn parse_anew(parser: &mut Parser, text: &[u8]) -> Result<Tree, NoTree> {
     let tree = parser.parse(text, None).ok_or(NoTree::Unparsed)?;
     if is_deeper_than(&tree, MAX_DEPTH) {
         return Err(NoTree::TooDeep);
+    }
+    if tree.root_node().has_error()
+        && let Some(second) = second_reading::read(parser, text, &tree)
+    {
+        return Ok(second);
     }
     Ok(tree)
 }
