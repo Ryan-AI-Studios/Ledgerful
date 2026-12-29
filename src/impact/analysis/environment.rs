@@ -1,6 +1,7 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact, RiskReason};
+use crate::impact::packet::{ImpactPacket, RiskImpact, RiskReason, primary_changes};
+use crate::index::test_mapping::is_test_path;
 use crate::policy::rules::Rules;
 use miette::Result;
 
@@ -34,7 +35,12 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 } else {
                     "Undeclared environment variable in a changed file"
                 };
-                reasons.push(RiskReason::medium(format!("{label}: {}", dep.var_name)));
+                // One that a production file reads too has its own entry there,
+                // and the stronger reason of one text stands.
+                let of_test = packet.change_basis.test_env_vars.contains(dep);
+                reasons.push(
+                    RiskReason::medium(format!("{label}: {}", dep.var_name)).for_test_code(of_test),
+                );
             }
         }
 
@@ -43,6 +49,11 @@ impl ImpactProvider for EnvironmentImpactProvider {
             let weight = config
                 .impact
                 .get_path_weight(std::path::Path::new(&delta.file_path));
+            let of_test = is_test_path(&delta.file_path)
+                || primary_changes(&packet.changes).into_iter().any(|change| {
+                    change.path.to_string_lossy() == delta.file_path.as_str()
+                        && packet.is_test_code(change)
+                });
             if delta.env_vars_current_count > delta.env_vars_previous_count {
                 reasons.push(
                     RiskReason::medium(format!(
@@ -51,6 +62,7 @@ impl ImpactProvider for EnvironmentImpactProvider {
                         delta.env_vars_previous_count,
                         delta.env_vars_current_count
                     ))
+                    .for_test_code(of_test)
                     .for_path_weight(weight),
                 );
             }
@@ -74,7 +86,7 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 reasons.push(RiskReason::medium(format!(
                     "Environment variable identities changed in {} (added: {:?}, removed: {:?})",
                     delta.file_path, added, removed
-                )).for_path_weight(weight));
+                )).for_test_code(of_test).for_path_weight(weight));
             }
             if delta.config_keys_current_count > delta.config_keys_previous_count {
                 reasons.push(
@@ -82,6 +94,7 @@ impl ImpactProvider for EnvironmentImpactProvider {
                         "Configuration key references changed in {}",
                         delta.file_path
                     ))
+                    .for_test_code(of_test)
                     .for_path_weight(weight),
                 );
             }
@@ -119,5 +132,37 @@ impl ImpactProvider for EnvironmentImpactProvider {
         }
 
         Ok(RiskImpact { reasons })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::impact::packet::{RiskLevel, RuntimeUsageDelta};
+
+    #[test]
+    fn references_read_in_a_test_file_are_low() {
+        for (path, expected) in [
+            ("src/app.py", RiskLevel::Medium),
+            ("src/tests.py", RiskLevel::Low),
+            ("conftest.py", RiskLevel::Low),
+            ("web/app.test.ts", RiskLevel::Low),
+        ] {
+            let packet = ImpactPacket {
+                runtime_usage_delta: vec![RuntimeUsageDelta {
+                    file_path: path.to_string(),
+                    env_vars_current_count: 1,
+                    env_vars_current: vec!["TOKEN".to_string()],
+                    config_keys_current_count: 1,
+                    ..RuntimeUsageDelta::default()
+                }],
+                ..ImpactPacket::default()
+            };
+            let impact = EnvironmentImpactProvider
+                .analyze(&packet, &Rules::default(), &Config::default())
+                .expect("analyze");
+            let levels: Vec<_> = impact.reasons.iter().map(|reason| reason.level).collect();
+            assert_eq!(levels, [expected, expected], "{path}");
+        }
     }
 }

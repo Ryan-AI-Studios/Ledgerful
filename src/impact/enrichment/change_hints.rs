@@ -340,7 +340,7 @@ fn adjacent_test_files(root: &Path, package_prefix: &str) -> Vec<String> {
                 Ok(r) => normalize_path(&r.to_string_lossy()),
                 Err(_) => continue,
             };
-            if is_test_path(&rel) {
+            if is_runnable_test(&rel) {
                 entries.push(rel);
             }
         }
@@ -353,6 +353,14 @@ fn adjacent_test_files(root: &Path, package_prefix: &str) -> Vec<String> {
         }
     }
     found.into_iter().take(ADJACENT_PER_PREFIX).collect()
+}
+
+/// A test file that can be suggested to run. A `conftest.py` outside a test
+/// folder holds only what other tests use.
+fn is_runnable_test(path: &str) -> bool {
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+    is_test_path(path)
+        && (!name.eq_ignore_ascii_case("conftest.py") || is_test_path(&format!("{folder}/x")))
 }
 
 fn strip_hint_to_path(hint: &str) -> String {
@@ -395,7 +403,7 @@ fn ranked_tests(
 
     let changed_tests: BTreeSet<&String> = present
         .iter()
-        .filter(|p| (is_source_like(p) && is_test_path(p)) || opts.test_only_files.contains(*p))
+        .filter(|p| (is_source_like(p) && is_runnable_test(p)) || opts.test_only_files.contains(*p))
         .collect();
     let mut mapped: BTreeSet<String> = opts
         .mapped_hint_paths
@@ -1127,5 +1135,23 @@ mod tests {
         assert_eq!(v["newPackagePrefixes"][0], "src/newpkg");
         assert_eq!(v["suggestedTests"][0]["kind"], "convention");
         assert_eq!(v["suggestedTests"][0]["path"], "tests/newpkg/mod.rs");
+    }
+}
+
+#[cfg(test)]
+mod runnable_test_tests {
+    use super::is_runnable_test;
+
+    #[test]
+    fn a_conftest_is_suggested_only_in_a_test_folder() {
+        for (path, expected) in [
+            ("tests.py", true),
+            ("app/test_a.py", true),
+            ("tests/conftest.py", true),
+            ("conftest.py", false),
+            ("app/conftest.py", false),
+        ] {
+            assert_eq!(is_runnable_test(path), expected, "{path}");
+        }
     }
 }

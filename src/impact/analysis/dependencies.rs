@@ -8,7 +8,6 @@ use crate::impact::packet::{
 use crate::impact::path_class::normalize_path;
 use crate::impact::temporal::TouchedPaths;
 use crate::index::call_graph::VALUE_EVIDENCE;
-use crate::index::test_mapping::is_test_path;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
@@ -40,11 +39,13 @@ fn by_name(edge: &BlastEdge) -> bool {
 /// A caller of the function `qualified` of `file` that is outside the change and
 /// no test, so the change did not update it (0819). A function handed over by
 /// name is no proof, nor is a call of a namesake in this or another file.
+/// With `tests_too` a caller that is a test counts as well (0824).
 pub(crate) fn outside_user<'a>(
     packet: &'a ImpactPacket,
     touched: &TouchedPaths,
     file: &ChangedFile,
     qualified: &str,
+    tests_too: bool,
 ) -> Option<&'a StructuralCoupling> {
     let in_file = |to_file: &str| {
         let to_file = normalize_path(to_file);
@@ -65,7 +66,8 @@ pub(crate) fn outside_user<'a>(
             || callee
                 .strip_suffix(name)
                 .is_some_and(|start| start.ends_with("::"));
-        if !named || coupling.caller_is_test || touched.contains(&coupling.caller_file_path) {
+        let left_out = coupling.caller_is_test && !tests_too;
+        if !named || left_out || touched.contains(&coupling.caller_file_path) {
             return false;
         }
         // It has no edge.
@@ -154,15 +156,6 @@ impl ImpactProvider for DependencyImpactProvider {
         // changed (0732). A path can be listed twice; it is compared once.
         let compared = packet.change_basis.surfaces.as_ref();
 
-        // A reason about the code of a test does not make a large change high.
-        let role = |change: &ChangedFile| {
-            if is_test_path(&normalize_path(&change.path.to_string_lossy())) {
-                ReasonRole::Other
-            } else {
-                ReasonRole::Code
-            }
-        };
-
         // 2. Data Contract Risk
         let mut counted = BTreeSet::new();
         for change in &packet.changes {
@@ -180,7 +173,12 @@ impl ImpactProvider for DependencyImpactProvider {
                                 // Nothing links a model to its users.
                                 RiskReason::medium(text)
                             };
-                            reasons.push(reason.with_role(role(change)).for_path_weight(weight));
+                            reasons.push(
+                                reason
+                                    .with_role(ReasonRole::Code)
+                                    .for_test_code(packet.is_test_code(change))
+                                    .for_path_weight(weight),
+                            );
                         }
                     }
                 }
@@ -192,7 +190,8 @@ impl ImpactProvider for DependencyImpactProvider {
                         );
                         reasons.push(
                             surface_of(change, text)
-                                .with_role(role(change))
+                                .with_role(ReasonRole::Code)
+                                .for_test_code(packet.is_test_code(change))
                                 .for_path_weight(weight),
                         );
                     }
@@ -222,7 +221,12 @@ impl ImpactProvider for DependencyImpactProvider {
                             } else {
                                 RiskReason::medium(text)
                             };
-                            reasons.push(reason.with_role(role(change)).for_path_weight(weight));
+                            reasons.push(
+                                reason
+                                    .with_role(ReasonRole::Code)
+                                    .for_test_code(packet.is_test_code(change))
+                                    .for_path_weight(weight),
+                            );
                         }
                     }
                 }
@@ -234,7 +238,8 @@ impl ImpactProvider for DependencyImpactProvider {
                         );
                         reasons.push(
                             surface_of(change, text)
-                                .with_role(role(change))
+                                .with_role(ReasonRole::Code)
+                                .for_test_code(packet.is_test_code(change))
                                 .for_path_weight(weight),
                         );
                     }
@@ -373,6 +378,53 @@ mod tests {
             impact.texts(),
             ["Structurally coupled: load (src/data.ts) calls load"]
         );
+    }
+
+    #[test]
+    fn routes_and_models_of_test_code_are_low() {
+        use crate::impact::packet::{ApiRoute, DataModel};
+        use crate::impact::packet::{ChangedFile, RiskLevel};
+        for (path, expected) in [
+            ("app/models.py", RiskLevel::Medium),
+            ("app/tests.py", RiskLevel::Low),
+            ("app/conftest.py", RiskLevel::Low),
+            ("tests/models.py", RiskLevel::Low),
+        ] {
+            let packet = ImpactPacket {
+                changes: vec![ChangedFile {
+                    path: PathBuf::from(path),
+                    status: "Modified".to_string(),
+                    data_models: vec![DataModel {
+                        model_name: "Cart".to_string(),
+                        model_kind: "STRUCT".to_string(),
+                        confidence: 1.0,
+                        evidence: None,
+                    }],
+                    api_routes: vec![ApiRoute {
+                        method: "GET".to_string(),
+                        path_pattern: "/cart".to_string(),
+                        handler_symbol_name: None,
+                        framework: "flask".to_string(),
+                        route_source: "DECORATOR".to_string(),
+                        mount_prefix: None,
+                        is_dynamic: false,
+                        route_confidence: 1.0,
+                        evidence: String::new(),
+                        auth_requirements: None,
+                        schema_refs: None,
+                        owning_service: None,
+                        consumers: None,
+                    }],
+                    ..ChangedFile::default()
+                }],
+                ..ImpactPacket::default()
+            };
+            let impact = DependencyImpactProvider
+                .analyze(&packet, &Rules::default(), &Config::default())
+                .expect("analyze");
+            let levels: Vec<_> = impact.reasons.iter().map(|reason| reason.level).collect();
+            assert_eq!(levels, [expected, expected], "{path}");
+        }
     }
 
     fn named(name: &str) -> Service {

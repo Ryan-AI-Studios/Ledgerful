@@ -155,6 +155,17 @@ impl RiskReason {
         self
     }
 
+    /// What the change edited in the code of a test asks for no more than low:
+    /// read it and run the tests (0824). What code outside the change can break
+    /// keeps its level, so it does not come through here.
+    pub fn for_test_code(mut self, of_test: bool) -> Self {
+        if of_test {
+            self.level = RiskLevel::Low;
+            self.role = ReasonRole::Other;
+        }
+        self
+    }
+
     /// A file with a path weight below one half (docs, generated files) asks
     /// for no more than low.
     pub fn for_path_weight(mut self, weight: f64) -> Self {
