@@ -195,7 +195,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39
         with:
           # This action revision fixes the tool version and download checksums.
           # scripts/binstall-launch-smoke.ps1 expects that version: change both.
