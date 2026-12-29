@@ -1,10 +1,14 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::packet::{ImpactPacket, RiskImpact, RiskReason, RuntimeUsageDelta};
+use crate::impact::packet::{
+    ImpactPacket, RiskImpact, RiskReason, RuntimeUsageDelta, primary_changes,
+};
+use crate::impact::path_class::normalize_path;
+use crate::index::test_mapping::is_test_path;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Provider that analyzes environment-related risk: Infra, Env Vars, ADRs, and Advisories.
 pub struct EnvironmentImpactProvider;
@@ -39,23 +43,31 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 } else {
                     "Undeclared environment variable in a changed file"
                 };
-                let mut reason = RiskReason::medium(format!("{label}: {}", dep.var_name));
-                let file = packet.change_basis.env_dep_files.get(dep);
-                if let Some(file) = file.map(PathBuf::as_path)
-                    && !prospective
-                {
-                    // The line of the swap names it, with the name it replaces.
-                    if swapped_in(packet, file, &dep.var_name) {
+                // One that a production file reads too has its own entry there,
+                // and each says its file (0827).
+                let of_test = packet.change_basis.test_env_vars.contains(dep);
+                let mut reason =
+                    RiskReason::medium(format!("{label}: {}", dep.var_name)).for_test_code(of_test);
+                if let Some(file) = packet.change_basis.env_dep_files.get(dep) {
+                    let added = packet
+                        .runtime_usage_delta
+                        .iter()
+                        .find(|delta| adds(delta, file, &dep.var_name));
+                    // The line of a swap names it, with the name it replaces.
+                    if !prospective && added.is_some_and(is_swap) {
                         continue;
                     }
-                    named.insert((file, dep.var_name.as_str()));
-                    // A line that stands for a part of a count line weighs
-                    // what that line weighs.
-                    if adds_to_a_line(packet, file, &dep.var_name) {
+                    // It stands for a part of the count line and weighs the same.
+                    if !prospective && added.is_some() {
                         reason = reason.for_path_weight(config.impact.get_path_weight(file));
                     }
+                    if !prospective {
+                        named.insert((file.as_path(), dep.var_name.as_str()));
+                    }
+                    let path = normalize_path(&file.to_string_lossy());
+                    reason = reason.about(&path, &dep.var_name, None);
                 }
-                push_once(&mut reasons, reason);
+                reasons.push(reason);
             }
         }
 
@@ -79,8 +91,17 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 .iter()
                 .copied()
                 .partition(|name| packet.change_basis.declared_env_vars.contains(*name));
-            if delta.env_vars_current_count > delta.env_vars_previous_count
-                && (added.is_empty() || !left.is_empty())
+            let of_test = is_test_path(&delta.file_path)
+                || primary_changes(&packet.changes).into_iter().any(|change| {
+                    normalize_path(&change.path.to_string_lossy())
+                        == normalize_path(&delta.file_path)
+                        && packet.is_test_code(change)
+                });
+            let grew = delta.env_vars_current_count > delta.env_vars_previous_count;
+            // A new name can also come while others go.
+            if !is_swap(delta)
+                && (grew || !prospective)
+                && (!left.is_empty() || (grew && added.is_empty()))
             {
                 let mut text = format!(
                     "New environment variable references in {} ({} -> {})",
@@ -94,7 +115,11 @@ impl ImpactProvider for EnvironmentImpactProvider {
                         text.push_str(&format!(", not declared: {}", undeclared.join(", ")));
                     }
                 }
-                reasons.push(RiskReason::medium(text).for_path_weight(weight));
+                reasons.push(
+                    RiskReason::medium(text)
+                        .for_test_code(of_test)
+                        .for_path_weight(weight),
+                );
             }
             if is_swap(delta) {
                 let removed: Vec<&str> = delta
@@ -110,7 +135,11 @@ impl ImpactProvider for EnvironmentImpactProvider {
                 if !prospective && !declared.is_empty() {
                     text.push_str(&format!(", declared: {}", declared.join(", ")));
                 }
-                reasons.push(RiskReason::medium(text).for_path_weight(weight));
+                reasons.push(
+                    RiskReason::medium(text)
+                        .for_test_code(of_test)
+                        .for_path_weight(weight),
+                );
             }
             if delta.config_keys_current_count > delta.config_keys_previous_count {
                 reasons.push(
@@ -118,6 +147,7 @@ impl ImpactProvider for EnvironmentImpactProvider {
                         "Configuration key references changed in {}",
                         delta.file_path
                     ))
+                    .for_test_code(of_test)
                     .for_path_weight(weight),
                 );
             }
@@ -165,29 +195,41 @@ fn is_swap(delta: &RuntimeUsageDelta) -> bool {
         && delta.env_vars_previous != delta.env_vars_current
 }
 
-/// Whether `file` has as many names as before and `name` is one of the new ones.
-fn swapped_in(packet: &ImpactPacket, file: &Path, name: &str) -> bool {
-    adds_to_a_line(packet, file, name)
-        && packet
-            .runtime_usage_delta
-            .iter()
-            .any(|delta| Path::new(&delta.file_path) == file && is_swap(delta))
+/// Whether `file` has `name` now and did not have it before.
+fn adds(delta: &RuntimeUsageDelta, file: &Path, name: &str) -> bool {
+    Path::new(&delta.file_path) == file
+        && delta.env_vars_current.iter().any(|v| v == name)
+        && !delta.env_vars_previous.iter().any(|v| v == name)
 }
 
-/// Whether a count or identities line of `file` would name `name` as added.
-fn adds_to_a_line(packet: &ImpactPacket, file: &Path, name: &str) -> bool {
-    packet.runtime_usage_delta.iter().any(|delta| {
-        Path::new(&delta.file_path) == file
-            && delta.env_vars_current_count >= delta.env_vars_previous_count
-            && delta.env_vars_current.iter().any(|v| v == name)
-            && !delta.env_vars_previous.iter().any(|v| v == name)
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::impact::packet::RiskLevel;
 
-/// Two files can give the same text: it is said once, at the stronger level.
-fn push_once(reasons: &mut Vec<RiskReason>, reason: RiskReason) {
-    match reasons.iter_mut().find(|known| known.text == reason.text) {
-        Some(known) => known.level = known.level.max(reason.level),
-        None => reasons.push(reason),
+    #[test]
+    fn references_read_in_a_test_file_are_low() {
+        for (path, expected) in [
+            ("src/app.py", RiskLevel::Medium),
+            ("src/tests.py", RiskLevel::Low),
+            ("conftest.py", RiskLevel::Low),
+            ("web/app.test.ts", RiskLevel::Low),
+        ] {
+            let packet = ImpactPacket {
+                runtime_usage_delta: vec![RuntimeUsageDelta {
+                    file_path: path.to_string(),
+                    env_vars_current_count: 1,
+                    env_vars_current: vec!["TOKEN".to_string()],
+                    config_keys_current_count: 1,
+                    ..RuntimeUsageDelta::default()
+                }],
+                ..ImpactPacket::default()
+            };
+            let impact = EnvironmentImpactProvider
+                .analyze(&packet, &Rules::default(), &Config::default())
+                .expect("analyze");
+            let levels: Vec<_> = impact.reasons.iter().map(|reason| reason.level).collect();
+            assert_eq!(levels, [expected, expected], "{path}");
+        }
     }
 }

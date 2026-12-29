@@ -115,6 +115,9 @@ impl EnrichmentProvider for EnvironmentProvider {
                         change.path.display()
                     ),
                 };
+                if packet.is_test_code(change) {
+                    packet.change_basis.test_env_vars.insert(dep.clone());
+                }
                 if untouched {
                     packet.change_basis.kept_env_vars.insert(dep.clone());
                 } else if is_new {
@@ -350,6 +353,72 @@ mod tests {
             impact.level(),
             Some(crate::impact::packet::RiskLevel::Medium)
         );
+    }
+
+    #[test]
+    fn a_variable_read_by_a_test_is_judged_by_a_production_reader() {
+        use crate::impact::analysis::ImpactProvider;
+        use crate::impact::analysis::environment::EnvironmentImpactProvider;
+        use crate::impact::packet::RiskLevel;
+
+        let cases: [(&[&str], RiskLevel); 3] = [
+            (&["tests.py"], RiskLevel::Low),
+            (&["app.py"], RiskLevel::Medium),
+            (&["app.py", "tests.py"], RiskLevel::Medium),
+        ];
+        for (files, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = Connection::open_in_memory().unwrap();
+            get_migrations().to_latest(&mut conn).unwrap();
+            let mut file_id_map = HashMap::new();
+            for file in files {
+                conn.execute(
+                    "INSERT INTO project_files (file_path, language, content_hash, file_size, last_indexed_at)
+                     VALUES (?1, 'Python', 'hash', 1, '2026-01-01T00:00:00Z')",
+                    [file],
+                )
+                .unwrap();
+                let file_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO env_references (file_id, var_name, reference_kind, last_indexed_at)
+                     VALUES (?1, 'TOKEN', 'READ', '2026-01-01T00:00:00Z')",
+                    [file_id],
+                )
+                .unwrap();
+                file_id_map.insert(PathBuf::from(file), file_id);
+            }
+            let storage = StorageManager::init_from_conn(conn);
+            let config = crate::config::model::Config::default();
+            let context = EnrichmentContext {
+                storage: &storage,
+                config: &config,
+                file_id_map,
+                project_root: dir.path().to_path_buf(),
+                warnings: Arc::new(Mutex::new(Vec::new())),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(120),
+                skip_git_history_enrichment: false,
+                history_budget: None,
+                overall_deadline: None,
+            };
+            let mut packet = ImpactPacket {
+                changes: files
+                    .iter()
+                    .map(|file| ChangedFile {
+                        path: PathBuf::from(file),
+                        status: "Modified".to_string(),
+                        ..ChangedFile::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+
+            EnvironmentProvider.enrich(&context, &mut packet).unwrap();
+            let impact = EnvironmentImpactProvider
+                .analyze(&packet, &Default::default(), &config)
+                .unwrap();
+
+            assert_eq!(impact.level(), Some(expected), "{files:?}");
+        }
     }
 
     #[test]
@@ -795,6 +864,18 @@ mod tests {
                     "Environment variable identities changed in a.ts (added: [\"MADE_UP_NEW\"], removed: [\"MADE_UP_OLD\"])"
                         .to_string(),
                 ],
+            ),
+            (
+                read(&["MADE_UP_A", "MADE_UP_B", "MADE_UP_C"]),
+                read(&["MADE_UP_A", "MADE_UP_NEW"]),
+                "MADE_UP_NEW=1\n",
+                vec![format!("{references} (3 -> 2), declared: MADE_UP_NEW")],
+            ),
+            (
+                read(&["MADE_UP_A", "MADE_UP_B", "MADE_UP_C"]),
+                read(&["MADE_UP_A", "MADE_UP_NEW"]),
+                "",
+                vec!["New environment variable dependency: MADE_UP_NEW".to_string()],
             ),
             (
                 read(&["MADE_UP_OLD"]),

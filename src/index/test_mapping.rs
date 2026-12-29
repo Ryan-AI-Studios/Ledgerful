@@ -575,10 +575,29 @@ fn insert_rows(conn: &rusqlite::Connection, rows: &[TestMappingRow]) -> Result<(
 /// `b.test.ts` or `b.spec.mjs`: a test by its name, in any script extension.
 pub(crate) fn is_script_test_name(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(stem, extension)| {
+        let stem = stem.to_ascii_lowercase();
         matches!(
-            extension,
+            extension.to_ascii_lowercase().as_str(),
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
         ) && (stem.ends_with(".test") || stem.ends_with(".spec"))
+    })
+}
+
+/// `test_a.py`, `a_test.py`, `tests.py` as in Django and pytest's `conftest.py`.
+fn is_python_test_name(file_name: &str) -> bool {
+    file_name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        extension.eq_ignore_ascii_case("py")
+            && (stem.starts_with("test_")
+                || stem.ends_with("_test")
+                || matches!(stem, "tests" | "conftest"))
+    })
+}
+
+/// `a_test.cc` or `a_unittest.cpp`.
+fn is_c_test_name(file_name: &str) -> bool {
+    file_name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        matches!(extension, "c" | "cc" | "cpp" | "cxx")
+            && (stem.ends_with("_test") || stem.ends_with("_unittest"))
     })
 }
 
@@ -586,7 +605,9 @@ pub(crate) fn is_script_test_name(path: &str) -> bool {
 ///
 /// Works with `language = None`. Includes directory layouts (`tests/`,
 /// `__tests__/`, …), co-located suffixes (`*_test.rs`, `*.test.ts`,
-/// `*_test.py`), and Go `*_test.go` / `_test.go` sibling convention.
+/// `*_test.py`, `*_test.cc`, `*_unittest.cc`), the Python names `test_*.py`,
+/// `tests.py` and `conftest.py`, and Go `*_test.go` / `_test.go` sibling
+/// convention.
 pub(crate) fn is_test_path(path: &str) -> bool {
     let normalized_path = path.replace('\\', "/");
     if normalized_path.starts_with("tests/")
@@ -602,16 +623,13 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     }
     if normalized_path.ends_with("_test.rs")
         || normalized_path.ends_with("_tests.rs")
-        || normalized_path.ends_with("_test.py")
         || normalized_path.ends_with("_test.go")
         || is_script_test_name(&normalized_path)
     {
         return true;
     }
-    // Python files named test_*.py (path segment after final /)
     if let Some(file_name) = normalized_path.rsplit('/').next()
-        && file_name.starts_with("test_")
-        && file_name.ends_with(".py")
+        && (is_python_test_name(file_name) || is_c_test_name(file_name))
     {
         return true;
     }
@@ -948,6 +966,38 @@ end_of_record
         assert!(!is_test_path("src/mytests.rs"));
         assert!(!is_test_path("src/Tests.rs"));
         assert!(!is_test_path("src/foo.rs"));
+    }
+
+    #[test]
+    fn is_test_path_knows_names_of_python_c_and_scripts() {
+        for (path, expected) in [
+            ("tests.py", true),
+            ("billing/tests.py", true),
+            (r"billing\conftest.py", true),
+            ("billing/conftest.PY", true),
+            ("billing/test_core.PY", true),
+            ("src/core_test.c", true),
+            ("src/core_test.cc", true),
+            ("src/core_test.cpp", true),
+            ("src/core_unittest.cxx", true),
+            ("src/core_unittest.cc", true),
+            ("web/foo.TEST.mjs", true),
+            ("web/foo.spec.TS", true),
+            ("latest.py", false),
+            ("contest.py", false),
+            ("contests.py", false),
+            ("mytests.py", false),
+            ("app/myconftest.py", false),
+            ("src/latest.cc", false),
+            ("src/contest.c", false),
+            ("src/unittest.cc", false),
+            ("src/core_test.h", false),
+            ("src/test.rs", false),
+            ("web/latest.mjs", false),
+            ("web/contest.ts", false),
+        ] {
+            assert_eq!(is_test_path(path), expected, "{path}");
+        }
     }
 
     #[test]

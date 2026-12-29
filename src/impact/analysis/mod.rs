@@ -1,5 +1,5 @@
 use crate::config::model::Config;
-use crate::impact::packet::{ImpactPacket, RiskImpact};
+use crate::impact::packet::{ImpactPacket, RiskImpact, say_where};
 use crate::policy::rules::Rules;
 use miette::Result;
 
@@ -55,10 +55,13 @@ impl AnalysisRegistry {
     }
 
     pub fn run(&self, packet: &mut ImpactPacket, rules: &Rules, config: &Config) -> Result<()> {
+        let mut reasons = Vec::new();
         for provider in &self.providers {
-            let impact = provider.analyze(packet, rules, config)?;
-            packet.apply_risk_impact(impact);
+            reasons.extend(provider.analyze(packet, rules, config)?.reasons);
         }
+        // Before they are listed: the list takes equal texts for one reason.
+        say_where(&mut reasons);
+        packet.apply_risk_impact(RiskImpact { reasons });
 
         // Honesty: exclusions from the default list (0173 + 0502).
         // Provider weight still follows should_demote_pair on temporal_couplings.
@@ -130,6 +133,40 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("Protected path hit"))
         );
+    }
+
+    #[test]
+    fn reasons_about_one_name_in_two_files_say_the_file() {
+        let load = crate::index::symbols::Symbol {
+            name: "load".to_string(),
+            kind: crate::index::symbols::SymbolKind::Function,
+            is_public: true,
+            cognitive_complexity: None,
+            cyclomatic_complexity: None,
+            line_start: None,
+            line_end: None,
+            qualified_name: None,
+            byte_start: None,
+            byte_end: None,
+            entrypoint_kind: None,
+            metadata: Default::default(),
+        };
+        let mut packet = files("src", 2);
+        for change in &mut packet.changes {
+            change.symbols = Some(vec![load.clone()]);
+        }
+
+        analyze_risk(&mut packet, &Rules::default(), &Config::default()).expect("risk");
+
+        let expected = [
+            "Public symbol in a changed file: load in src/file_0.rs",
+            "Public symbol in a changed file: load in src/file_1.rs",
+        ];
+        assert_eq!(packet.risk_reasons, expected);
+        // Each has its own level under its own text.
+        for text in expected {
+            assert_eq!(packet.reason_level(text), RiskLevel::Medium, "{text}");
+        }
     }
 
     #[test]

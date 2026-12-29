@@ -142,6 +142,31 @@ fn cases(language: Language) -> Vec<Case> {
         ),
         case("name removed", vec![o(&["MADE_UP_KNOWN"])], vec![]),
         case(
+            "a declared name while others go",
+            vec![
+                o(&["MADE_UP_NEW"]),
+                (
+                    ".env.example".to_string(),
+                    "MADE_UP_KNOWN=1\nMADE_UP_NEW=1\n".to_string(),
+                ),
+            ],
+            vec![format!(
+                "New environment variable references in {} (2 -> 1), declared: MADE_UP_NEW",
+                language.path("o")
+            )],
+        ),
+        case(
+            "one new name in two files",
+            vec![
+                a(&["MADE_UP_NEW"]),
+                o(&["MADE_UP_OLD", "MADE_UP_KNOWN", "MADE_UP_NEW"]),
+            ],
+            vec![
+                format!("{} in {}", new("MADE_UP_NEW"), language.path("a")),
+                format!("{} in {}", new("MADE_UP_NEW"), language.path("o")),
+            ],
+        ),
+        case(
             "file deleted",
             vec![(language.path("o"), String::new())],
             vec![],
