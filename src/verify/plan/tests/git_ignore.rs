@@ -39,6 +39,9 @@ fn git_ignore_is_a_document_for_every_fast_planner() {
         assert!(!readme.refused, "{language}: {readme:?}");
         assert!(readme.steps.is_empty(), "{language}: {readme:?}");
 
+        let packaged = plan(vec![modified(source), modified("packaging/.gitignore")]);
+        assert!(packaged.refused, "{language}: {packaged:?}");
+
         for ignore in [".gitignore", "sub/dir/.gitignore"] {
             for status in ["Modified", "Added", "Deleted"] {
                 let change = || py_change(ignore, status, None);
