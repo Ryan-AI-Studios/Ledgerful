@@ -11,7 +11,7 @@ use crate::index::module_path::derive_module_path;
 use crate::index::orchestrator::{BINARY_EXTENSIONS, ProjectIndexer, SUPPORTED_EXTENSIONS};
 use crate::index::resolve::{
     FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput, RustFacts,
-    build_resolve_maps, file_facts, resolve_candidate_from_row, rust_method_call,
+    build_resolve_maps, file_facts, has_method, resolve_candidate_from_row, rust_method_call,
 };
 use crate::index::rows::{
     FileIdAllocator, delete_file_index_dependents, get_file_id_by_path, insert_symbol_row,
@@ -500,12 +500,14 @@ impl IncrementalSyncEngine {
                 let (receiver, hidden) = receivers.of(call);
                 let given = receivers.of_plain(call);
                 let (class_from, shadowed) = receivers.of_class(call);
+                let made = receivers.made(call, |method| has_method(&symbol_maps.by_bare, method));
                 let mut reach = Reach::of(&symbol_maps.rust_facts, call, &around);
                 reach.receiver = &receiver;
                 reach.hidden = hidden;
                 reach.given = &given;
                 reach.class_from = &class_from;
                 reach.hidden.class |= shadowed;
+                reach.made = made.as_ref();
                 if sight.hides(&call.callee_name, call.at, all_written) {
                     reach.unseen = Some(&call.callee_name);
                 }

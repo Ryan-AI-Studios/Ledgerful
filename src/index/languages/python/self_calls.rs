@@ -7,7 +7,7 @@
 use super::calls::{imported_names, parameter_names};
 use crate::index::call_graph::{SUPER_EVIDENCE, THIS_EVIDENCE};
 use crate::index::module_exports::constructors::{PythonClasses, python_bases};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
 /// How many classes are followed above the one around the code.
@@ -82,7 +82,7 @@ struct At<'c> {
 
 /// The classes of a file with their methods, read once.
 #[derive(Default)]
-pub(super) struct SelfClasses<'c> {
+pub(crate) struct SelfClasses<'c> {
     content: &'c str,
     root: usize,
     classes: Vec<Class<'c>>,
@@ -492,6 +492,36 @@ impl<'c> SelfClasses<'c> {
 
     pub(super) fn name(&self, class: usize) -> Option<&'c str> {
         self.classes.get(class).map(|class| class.name)
+    }
+
+    /// The mark of `self.name()` in the only class `class` of the file, which
+    /// is also what a call on an object of it reaches (0845).
+    pub(crate) fn mark_of(&self, class: &str, name: &str) -> Option<String> {
+        let index = (*self.named.get(class)?)?;
+        self.mark(index, name, false)
+    }
+
+    /// By class name, what the body or a method gives a value, or the file
+    /// assigns as `Class.name`: a call of it on an object is not surely the
+    /// `def` of the name. No entry where several classes have the name, or the
+    /// class answers calls in its own way (0845).
+    pub(crate) fn object_values(&self) -> HashMap<&'c str, BTreeSet<&'c str>> {
+        let mut found = HashMap::new();
+        for (&name, &class) in &self.named {
+            let Some(class) = class else {
+                continue;
+            };
+            if self.lines.get(class).is_none_or(|line| line.closed) {
+                continue;
+            }
+            let own = &self.classes[class];
+            let mut values: BTreeSet<&'c str> =
+                own.values.iter().chain(&own.attributes).copied().collect();
+            let patched = self.patched.iter().filter(|(of, _)| *of == name);
+            values.extend(patched.map(|(_, attribute)| *attribute));
+            found.insert(name, values);
+        }
+        found
     }
 
     /// The mark of `self.name()` in a method of the class `start`, or with

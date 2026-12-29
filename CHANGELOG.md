@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in JavaScript, TypeScript and Python `kit.run()` on a variable that holds `new Kit()` or `Kit()`, and Python's `Kit().run()`, are now calls of the method `run` of `Kit`. Before, `kit.run()` had no target and `Kit().run()` was linked by the name `run` alone, so a changed method could miss its callers. More callers can raise `riskLevel`. Only a sure class and method count. Run `ledgerful index --analyze-graph` to read the script and Python files again and rebuild the call graph. Details in `docs/breaking.md` (0845).
+
 ### Changed
 
 - Dashboard: the embedded dashboard is current again, with updated packages (lucide-react 1.96.0). (0844)

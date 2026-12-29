@@ -8,8 +8,8 @@
 use crate::index::languages;
 use crate::index::resolve::{
     Family, ResolveInput, ResolveResult, file_family, is_callable_kind, resolve_constructed,
-    resolve_constructor, resolve_given, resolve_loaded, resolve_module_call, resolve_value,
-    unlinked_call,
+    resolve_constructor, resolve_given, resolve_loaded, resolve_made, resolve_module_call,
+    resolve_value, unlinked_call,
 };
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -148,7 +148,8 @@ fn resolve_use(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     // `x().name()`: only `require('./x').name()` and `new X().name()` say which
     // `name` it is.
     if call.call_kind == CallKind::MethodCall && call.evidence.starts_with("method_call:") {
-        return resolve_loaded(&input, &call.evidence)
+        return resolve_made(&input)
+            .or_else(|| resolve_loaded(&input, &call.evidence))
             .or_else(|| {
                 let owner = constructed(&call.evidence)?;
                 resolve_module_call(&input).or_else(|| resolve_constructed(&input, owner))

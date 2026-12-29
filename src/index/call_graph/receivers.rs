@@ -9,10 +9,12 @@ use super::types::{
     VALUE_EVIDENCE, constructed, init_mark, this_mark,
 };
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
-use crate::index::languages::python::{capture_names, parameter_names, target_names};
-use crate::index::languages::typescript::select_ts_language;
+use crate::index::languages::python::{
+    SelfClasses, capture_names, parameter_names, read_self_classes, target_names,
+};
+use crate::index::languages::typescript::{ScriptClasses, select_ts_language};
 use crate::index::module_exports::suppresses;
-use crate::index::resolve::{Family, Hidden, ModuleRef, file_family};
+use crate::index::resolve::{Family, Hidden, Made, ModuleRef, file_family};
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -63,6 +65,33 @@ enum Left {
     },
     Other,
     Nothing,
+}
+
+/// `name = Class(..)` of Python or `name = new Class(..)` of a script (0845).
+#[derive(Debug, Clone, Copy)]
+struct Construction<'c> {
+    class: &'c str,
+    /// Where the binding stands.
+    at: usize,
+    /// Where the object is made.
+    made_at: usize,
+}
+
+/// What a file says of the objects that it makes (0845).
+#[derive(Default)]
+struct Objects<'c> {
+    /// By scope and variable, the last of each.
+    variables: HashMap<(usize, &'c str), Construction<'c>>,
+    /// `Class(..).name(..)` of Python, by where the outer call starts and ends:
+    /// the class and where the object is made.
+    calls: HashMap<(usize, usize), (&'c str, usize)>,
+    /// `object.name = ..` anywhere in the file.
+    patched: HashSet<(&'c str, &'c str)>,
+    /// A script's `Object.prototype.name = ..`.
+    prototyped: HashSet<(&'c str, &'c str)>,
+    /// Python's names under `global`, `nonlocal` or `del`, and a script's
+    /// `(name as T) = ..`: no variable of theirs is followed.
+    dropped: HashSet<&'c str>,
 }
 
 /// What one scope says of a name.
@@ -148,6 +177,9 @@ enum Kind {
 struct Scope<'c> {
     start: usize,
     end: usize,
+    /// Where the body of a function of Python starts. What stands before it, such
+    /// as a default value, runs where the function is written (0845).
+    body: usize,
     parent: Option<usize>,
     kind: Kind,
     names: HashMap<&'c str, Name>,
@@ -156,6 +188,14 @@ struct Scope<'c> {
     nonlocals: HashSet<&'c str>,
     /// `a` and `a.b` of `import a.b`.
     dotted: HashSet<&'c str>,
+}
+
+impl Scope<'_> {
+    /// Whether the code at `at` runs when a function is called, and not where the
+    /// function is written.
+    fn runs_later(&self, at: usize) -> bool {
+        self.kind == Kind::Function && at >= self.body
+    }
 }
 
 /// A binding as it is found: the scope, the name, what and where.
@@ -174,6 +214,9 @@ struct Scopes<'c> {
     reassigned: HashSet<&'c str>,
     /// The classes and functions that some scope of a script declares.
     own: HashSet<&'c str>,
+    /// Those that a script declares more than once.
+    twice: HashSet<&'c str>,
+    objects: Objects<'c>,
     python: bool,
 }
 
@@ -184,6 +227,11 @@ pub(crate) struct Receivers<'c> {
     /// Whether the file can import something.
     imports: OnceCell<bool>,
     read: OnceCell<Option<Scopes<'c>>>,
+    /// Whether a script has a `new` at all.
+    constructs: OnceCell<bool>,
+    /// The classes of the file with their methods, for those above one (0845).
+    python_classes: OnceCell<Option<SelfClasses<'c>>>,
+    script_classes: OnceCell<Option<ScriptClasses<'c>>>,
 }
 
 impl<'c> Receivers<'c> {
@@ -193,7 +241,148 @@ impl<'c> Receivers<'c> {
             content,
             imports: OnceCell::new(),
             read: OnceCell::new(),
+            constructs: OnceCell::new(),
+            python_classes: OnceCell::new(),
+            script_classes: OnceCell::new(),
         }
+    }
+
+    /// The method that `call` calls on an object of a class that the code
+    /// surely names: `kit.run()` after `kit = Kit()` or `const kit = new
+    /// Kit()`, and Python's `Kit().run()` (0845). The class is looked up where
+    /// the object is made. `has_method` says whether the project has a method
+    /// of the name; else the file is not read for this.
+    pub(crate) fn made(
+        &self,
+        call: &CallEdge,
+        has_method: impl FnOnce(&str) -> bool,
+    ) -> Option<Made> {
+        let text = call.evidence.strip_prefix("method_call:")?;
+        if this_mark(&call.evidence).is_some()
+            || init_mark(&call.evidence).is_some()
+            || constructed(&call.evidence).is_some()
+        {
+            return None;
+        }
+        let at = call.at?;
+        let python = match file_family(self.path)? {
+            Family::Python => true,
+            Family::Script => false,
+            _ => return None,
+        };
+        let (variable, method) = match call.callee_name.split_once('.') {
+            Some((variable, method)) if !method.contains('.') => (Some(variable), method),
+            // Python keeps `Kit().run()` as `run`.
+            None if python => (None, call.callee_name.as_str()),
+            _ => return None,
+        };
+        // The grammar does not read a line break after `new`. Looked for once, as
+        // a long file has many calls.
+        let constructs = || {
+            *self
+                .constructs
+                .get_or_init(|| self.content.contains("new ") || self.content.contains("new\t"))
+        };
+        if !has_method(method) || (!python && !constructs()) {
+            return None;
+        }
+        let scopes = self
+            .read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()?;
+        let (class, made_at) = match variable {
+            Some(variable) => {
+                let found = scopes.variable(variable, at)?;
+                if scopes.objects.patched.contains(&(variable, method)) {
+                    return None;
+                }
+                found
+            }
+            None => *scopes.objects.calls.get(&(at, at + text.len()))?,
+        };
+        if scopes.objects.patched.contains(&(class, method)) {
+            return None;
+        }
+        let (declared_at, from) = scopes.class_at(class, made_at)?;
+        // The file replaces a method of a class from elsewhere. For one of its
+        // own, the row of the file says it.
+        if declared_at.is_none() && scopes.objects.prototyped.contains(&(class, method)) {
+            return None;
+        }
+        let mut made = Made {
+            method: method.to_string(),
+            own: declared_at.map(|_| class.to_string()),
+            above: None,
+            from,
+        };
+        if let Some(declared_at) = declared_at {
+            self.above(&mut made, scopes, class, (declared_at, made_at))?;
+        }
+        Some(made)
+    }
+
+    /// The class above `class` of the file that `this.name` or `self.name` in it
+    /// would reach (0816, 0823), by the same rules. `at` is where the class is
+    /// declared and where the object is made. `None` when the call has no
+    /// target: the class has the name for itself only, as `static`, and no
+    /// class above it has it.
+    fn above(
+        &self,
+        made: &mut Made,
+        scopes: &Scopes<'c>,
+        class: &str,
+        at: (usize, usize),
+    ) -> Option<()> {
+        let (declared_at, made_at) = at;
+        // The marks know which names are private, to the class only.
+        let mut static_only = false;
+        let mark = if scopes.python {
+            self.python_classes
+                .get_or_init(|| read_self_classes(self.content))
+                .as_ref()
+                .and_then(|classes| classes.mark_of(class, &made.method))
+        } else {
+            self.script_classes
+                .get_or_init(|| ScriptClasses::read(self.path, self.content))
+                .as_ref()
+                .and_then(|classes| {
+                    static_only = classes.static_only(declared_at, &made.method);
+                    classes.mark_of(declared_at, &made.method)
+                })
+        };
+        let mut found = false;
+        match mark.as_deref().and_then(this_mark) {
+            Some(ThisMark::Own(name)) => {
+                if let Some((owner, _)) = name.rsplit_once('.')
+                    && owner != class
+                    && !scopes
+                        .objects
+                        .patched
+                        .contains(&(owner, made.method.as_str()))
+                {
+                    found = true;
+                    // A `static` name of the class is not asked.
+                    if static_only {
+                        made.own = Some(owner.to_string());
+                    } else {
+                        made.above = Some(owner.to_string());
+                    }
+                }
+            }
+            Some(ThisMark::Base(base)) => {
+                found = true;
+                made.from = if scopes.python {
+                    scopes.find_top(base)
+                } else {
+                    scopes.find(base, made_at)
+                };
+                if static_only {
+                    made.own = None;
+                }
+            }
+            None => {}
+        }
+        (found || !static_only).then_some(())
     }
 
     /// The modules, or names of modules, that the receiver of `call` can be;
@@ -323,7 +512,83 @@ impl<'c> Receivers<'c> {
     }
 }
 
-impl Scopes<'_> {
+impl<'c> Scopes<'c> {
+    /// The class and the place of the construction that the variable `name`
+    /// surely holds at `at`: its nearest binding is that construction and the
+    /// only binding of its scope (0845). A class body of Python is not read, and
+    /// for code that runs there a name of it hides the ones around it.
+    fn variable(&self, name: &str, at: usize) -> Option<(&'c str, usize)> {
+        if self.objects.dropped.contains(name) || (!self.python && self.reassigned.contains(name)) {
+            return None;
+        }
+        let mut open = self.innermost(at);
+        let mut in_function = false;
+        while let Some(i) = open {
+            let scope = &self.scopes[i];
+            if self.python && scope.kind == Kind::Class {
+                if !in_function && scope.names.contains_key(name) {
+                    return None;
+                }
+            } else if let Some((&key, bound)) = scope.names.get_key_value(name) {
+                let made = self.objects.variables.get(&(i, key))?;
+                let only = bound.places.len() == 1
+                    && bound.places[0].0 == made.at
+                    && bound.modules.is_empty()
+                    && bound.lifted_other.is_none();
+                // In the same run of the code, the object is made first.
+                let before = in_function || made.at < at;
+                return (only && before).then_some((made.class, made.made_at));
+            }
+            in_function |= scope.runs_later(at);
+            open = scope.parent;
+        }
+        None
+    }
+
+    /// What the class `name` is at `at`: where it is declared when the file
+    /// declares it, else the imports that it can be (0845). `None` for anything
+    /// else.
+    fn class_at(&self, name: &str, at: usize) -> Option<(Option<usize>, Vec<ModuleRef>)> {
+        if !self.python && self.reassigned.contains(name) {
+            return None;
+        }
+        let first = self.innermost(at);
+        let mut open = first;
+        let mut in_function = false;
+        while let Some(i) = open {
+            let scope = &self.scopes[i];
+            if self.python && i != 0 && scope.globals.contains(name) {
+                open = Some(0);
+                continue;
+            }
+            let around = scope.kind == Kind::Class && first != Some(i);
+            if around && !in_function && scope.names.contains_key(name) {
+                return None;
+            }
+            if !around && let Some(bound) = scope.names.get(name) {
+                if !bound.modules.is_empty() {
+                    let from = self.find(name, at);
+                    return (!from.is_empty()).then_some((None, from));
+                }
+                // Python's rows of the file say whether it is a plain class. They
+                // do not see `:=` or `except .. as` of the name.
+                let own = if self.python {
+                    i == 0 && bound.places.len() == 1
+                } else {
+                    bound.own
+                        && !bound.loaded
+                        && bound.places.len() == 1
+                        && !self.twice.contains(name)
+                };
+                let declared_at = bound.places.first().filter(|_| own)?.0;
+                return Some((Some(declared_at), Vec::new()));
+            }
+            in_function |= scope.runs_later(at);
+            open = scope.parent;
+        }
+        None
+    }
+
     /// The modules that the name of a Python file is outside any function and class.
     fn find_top(&self, name: &str) -> Vec<ModuleRef> {
         self.scopes[0]
@@ -453,6 +718,7 @@ struct Walk<'c> {
     scopes: Vec<Scope<'c>>,
     found: Vec<Found<'c>>,
     reassigned: HashSet<&'c str>,
+    objects: Objects<'c>,
 }
 
 impl<'c> Walk<'c> {
@@ -460,6 +726,7 @@ impl<'c> Walk<'c> {
         self.scopes.push(Scope {
             start: node.start_byte(),
             end: node.end_byte(),
+            body: node.start_byte(),
             parent,
             kind,
             names: HashMap::new(),
@@ -532,6 +799,7 @@ impl<'c> Walk<'c> {
             .map(|found| found.name)
             .collect();
         let mut own = HashSet::new();
+        let mut twice = HashSet::new();
         for found in std::mem::take(&mut self.found) {
             let mut scope = found.scope;
             if python && self.scopes[scope].globals.contains(found.name) {
@@ -551,8 +819,8 @@ impl<'c> Walk<'c> {
             if let To::Value(given) = &found.to {
                 name.own |= given.own;
                 name.loaded |= given.loaded || given.from.iter().any(|of| imported.contains(of));
-                if given.own {
-                    own.insert(found.name);
+                if given.own && !own.insert(found.name) {
+                    twice.insert(found.name);
                 }
             }
             match found.to {
@@ -608,6 +876,10 @@ impl<'c> Walk<'c> {
                 name.other = true;
             }
         }
+        for scope in &self.scopes {
+            let declared = scope.globals.iter().chain(&scope.nonlocals);
+            self.objects.dropped.extend(declared.copied());
+        }
         let mut order: Vec<usize> = (0..self.scopes.len()).collect();
         order.sort_unstable_by_key(|&i| (self.scopes[i].start, Reverse(self.scopes[i].end), i));
         Scopes {
@@ -615,6 +887,8 @@ impl<'c> Walk<'c> {
             order,
             reassigned: self.reassigned,
             own,
+            twice,
+            objects: self.objects,
             python,
         }
     }
@@ -645,6 +919,7 @@ fn read<'c>(path: &str, content: &'c str) -> Option<Scopes<'c>> {
         scopes: Vec::new(),
         found: Vec::new(),
         reassigned: HashSet::new(),
+        objects: Objects::default(),
     };
     let root = tree.root_node();
     let module = walk.open(root, None, Kind::Module);
@@ -673,6 +948,9 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     walk.bind(scope, text(name, content), To::Other, at);
                 }
                 inside = walk.open(node, Some(scope), Kind::Function);
+                if let Some(body) = node.child_by_field_name("body") {
+                    walk.scopes[inside].body = body.start_byte();
+                }
                 if let Some(parameters) = node.child_by_field_name("parameters") {
                     let names = parameter_names(parameters, content);
                     walk.others(inside, names, at);
@@ -692,9 +970,24 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
             }
             "import_statement" => import_python(walk, node, scope, until),
             "import_from_statement" => from_python(walk, node, scope, until),
-            "assignment" => assignment_python(walk, node, scope, until == usize::MAX),
+            "assignment" => {
+                assignment_python(walk, node, scope, until == usize::MAX);
+                if let Some(left) = node.child_by_field_name("left") {
+                    patched_python(walk, left);
+                }
+            }
+            "call" => constructed_call(walk, node),
+            "delete_statement" => {
+                for target in parts(node) {
+                    let mut names = Vec::new();
+                    target_names(target, content, &mut names);
+                    walk.objects.dropped.extend(names);
+                    patched_python(walk, target);
+                }
+            }
             "augmented_assignment" | "for_statement" | "for_in_clause" => {
                 if let Some(left) = node.child_by_field_name("left") {
+                    patched_python(walk, left);
                     let mut names = Vec::new();
                     target_names(left, content, &mut names);
                     walk.others(scope, names, at);
@@ -717,6 +1010,8 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     let mut names = Vec::new();
                     target_names(alias, content, &mut names);
                     walk.others(scope, names, at);
+                    // `with .. as kit.run`
+                    patched_python(walk, alias);
                 }
             }
             "case_clause" => {
@@ -850,6 +1145,121 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
         };
         walk.bind(scope, name, to, node.start_byte());
     }
+    // `kit = Kit(..)` and `kit: Kit = Kit(..)` (0845).
+    if left.kind() == "identifier"
+        && node.child_by_field_name("right") == Some(value)
+        && value.kind() == "call"
+        && let Some(class) = value.child_by_field_name("function")
+        && class.kind() == "identifier"
+    {
+        let made = Construction {
+            class: text(class, content),
+            at: node.start_byte(),
+            made_at: value.start_byte(),
+        };
+        walk.objects
+            .variables
+            .insert((scope, text(left, content)), made);
+    }
+}
+
+/// `Class(..).name(..)`, also with the object in brackets (0845).
+fn constructed_call(walk: &mut Walk<'_>, node: Node) {
+    let content = walk.content;
+    let Some(callee) = node.child_by_field_name("function") else {
+        return;
+    };
+    if callee.kind() != "attribute" {
+        return;
+    }
+    let Some(mut object) = callee.child_by_field_name("object") else {
+        return;
+    };
+    while object.kind() == "parenthesized_expression"
+        && let Some(inner) = parts(object).first().copied()
+    {
+        object = inner;
+    }
+    if object.kind() == "call"
+        && let Some(class) = object.child_by_field_name("function")
+        && class.kind() == "identifier"
+        && text(class, content) != "super"
+    {
+        walk.objects.calls.insert(
+            (node.start_byte(), node.end_byte()),
+            (text(class, content), object.start_byte()),
+        );
+    }
+}
+
+/// The `name.attribute` that an assignment target of Python gives a value (0845).
+fn patched_python(walk: &mut Walk<'_>, target: Node) {
+    let content = walk.content;
+    let mut nodes = vec![target];
+    while let Some(node) = nodes.pop() {
+        // By the fields, as the target of `as` can have another kind.
+        if let Some(object) = node.child_by_field_name("object")
+            && let Some(attribute) = node.child_by_field_name("attribute")
+        {
+            if object.kind() == "identifier" {
+                let patched = (text(object, content), text(attribute, content));
+                walk.objects.patched.insert(patched);
+            }
+        } else if !matches!(node.kind(), "identifier" | "subscript") {
+            nodes.extend(parts(node));
+        }
+    }
+}
+
+/// The `name.member` or `name['member']` that a script assigns, also in a
+/// destructuring pattern, and a name that it assigns as `(name as T)` (0845).
+fn patched_script(walk: &mut Walk<'_>, target: Node) {
+    let content = walk.content;
+    let mut nodes = vec![target];
+    while let Some(node) = nodes.pop() {
+        let node = unwrapped(node);
+        let member = match node.kind() {
+            "identifier" => {
+                walk.objects.dropped.insert(text(node, content));
+                None
+            }
+            "member_expression" => node
+                .child_by_field_name("property")
+                .map(|property| text(property, content)),
+            "subscript_expression" => node
+                .child_by_field_name("index")
+                .and_then(|index| string_of(index, content)),
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
+                nodes.extend(parts(node));
+                None
+            }
+            "pair_pattern" => {
+                nodes.extend(node.child_by_field_name("value"));
+                None
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                nodes.extend(node.child_by_field_name("left"));
+                None
+            }
+            _ => None,
+        };
+        if let Some(member) = member
+            && let Some(object) = node.child_by_field_name("object")
+        {
+            let object = unwrapped(object);
+            if object.kind() == "identifier" {
+                walk.objects.patched.insert((text(object, content), member));
+            } else if object.kind() == "member_expression"
+                && let Some(property) = object.child_by_field_name("property")
+                && text(property, content) == "prototype"
+                && let Some(class) = object.child_by_field_name("object")
+                && class.kind() == "identifier"
+            {
+                let replaced = (text(class, content), member);
+                walk.objects.prototyped.insert(replaced);
+            }
+        }
+    }
 }
 
 /// Without recursion. With each node, its block and its function.
@@ -908,7 +1318,11 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                             walk.others(function, names, at);
                         }
                         Some(_) => walk.others(inside.0, names, at),
-                        None => walk.reassigned.extend(names),
+                        // `for (kit.run of xs)` (0845).
+                        None => {
+                            walk.reassigned.extend(names);
+                            patched_script(walk, left);
+                        }
                     }
                 }
             }
@@ -936,13 +1350,15 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                 if let Some(left) = node.child_by_field_name("left") {
                     let names = pattern_names(left, content);
                     walk.reassigned.extend(names);
+                    patched_script(walk, left);
                 }
             }
             "update_expression" => {
-                if let Some(argument) = node.child_by_field_name("argument")
-                    && argument.kind() == "identifier"
-                {
-                    walk.reassigned.insert(text(argument, content));
+                if let Some(argument) = node.child_by_field_name("argument") {
+                    if argument.kind() == "identifier" {
+                        walk.reassigned.insert(text(argument, content));
+                    }
+                    patched_script(walk, argument);
                 }
             }
             _ => {}
@@ -987,6 +1403,15 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                 }
             }
             _ => {
+                // `const kit = new Kit(..)` (0845).
+                if name.kind() == "identifier"
+                    && let Some((class, made_at)) = value.and_then(|value| new_of(value, content))
+                {
+                    let made = Construction { class, at, made_at };
+                    walk.objects
+                        .variables
+                        .insert((scope, text(name, content)), made);
+                }
                 let given = given(value, content);
                 for name in pattern_names(name, content) {
                     walk.bind(scope, name, To::Value(given.clone()), at);
@@ -994,6 +1419,25 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
             }
         }
     }
+}
+
+/// The class of `new Kit(..)` and where it stands, also in brackets, with
+/// `as T`, `satisfies T` or `!`. No `await`: a `then` can give anything.
+fn new_of<'c>(mut value: Node, content: &'c str) -> Option<(&'c str, usize)> {
+    while matches!(
+        value.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) {
+        value = *parts(value).first()?;
+    }
+    if value.kind() != "new_expression" {
+        return None;
+    }
+    let class = value.child_by_field_name("constructor")?;
+    (class.kind() == "identifier").then(|| (text(class, content), value.start_byte()))
 }
 
 /// The module and the name of `require('./a').b` or `require('./a')['b']`.
@@ -1472,6 +1916,197 @@ mod tests {
             ),
         ] {
             assert_eq!(module_at("a.ts", content, "ns"), expected, "{content}");
+        }
+    }
+
+    /// The class that `kit` surely holds at `@`, `-` for none or when
+    /// `kit.run` is assigned (0845).
+    fn held(file: &str, content: &str) -> String {
+        let at = content.find('@').unwrap();
+        let content = content.replacen('@', "", 1);
+        read(file, &content)
+            .and_then(|scopes| {
+                if scopes.objects.patched.contains(&("kit", "run")) {
+                    return None;
+                }
+                scopes
+                    .variable("kit", at)
+                    .map(|(class, _)| class.to_string())
+            })
+            .unwrap_or_else(|| "-".to_string())
+    }
+
+    #[test]
+    fn a_variable_of_python_that_surely_holds_an_object() {
+        for content in [
+            "kit = Kit()\n@kit.run()\n",
+            "kit: Kit = Kit(1)\n@kit.run()\n",
+            "def f():\n    kit = Kit()\n    @kit.run()\n",
+            "def f():\n    @kit.run()\nkit = Kit()\n",
+            "kit = Kit()\ndef f():\n    def g():\n        @kit.run()\n",
+            "def f():\n    kit = Kit()\n    return lambda: @kit.run()\n",
+            "kit = Kit()\n[kit for kit in xs]\n@kit.run()\n",
+            "if x:\n    kit = Kit()\n    @kit.run()\n",
+            "class A:\n    kit = other()\n    def f(self):\n        @kit.run()\nkit = Kit()\n",
+        ] {
+            assert_eq!(held("a.py", content), "Kit", "{content}");
+        }
+    }
+
+    #[test]
+    fn a_variable_of_python_that_is_bound_in_another_way_too() {
+        let top = |more: &str| format!("kit = Kit()\n{more}@kit.run()\n");
+        for more in [
+            "for kit in xs:\n    pass\n",
+            "for a, kit in xs:\n    pass\n",
+            "try:\n    pass\nexcept E as kit:\n    pass\n",
+            "with open(p) as kit:\n    pass\n",
+            "(kit := other())\n",
+            "kit, a = x\n",
+            "*kit, a = x\n",
+            "kit += 1\n",
+            "import kit\n",
+            "import os as kit\n",
+            "from m import kit\n",
+            "def kit():\n    pass\n",
+            "class kit:\n    pass\n",
+            "match x:\n    case kit:\n        pass\n",
+            "kit = other()\n",
+            "kit = None\n",
+            "del kit\n",
+            "def g():\n    global kit\n",
+            "kit.run = other\n",
+            "kit.run, a = x\n",
+            "try:\n    pass\nexcept* E as kit:\n    pass\n",
+            "with ctx() as kit.run:\n    pass\n",
+        ] {
+            let content = top(more);
+            assert_eq!(held("a.py", &content), "-", "{content}");
+        }
+        for content in [
+            "kit = Kit()\ndef f(kit):\n    @kit.run()\n",
+            "kit = Kit()\nf = lambda kit: @kit.run()\n",
+            "kit = Kit()\n[@kit.run() for kit in xs]\n",
+            "def f():\n    kit = Kit()\n    @kit.run()\n    kit = other()\n",
+            "def f():\n    kit = Kit()\n    def g():\n        nonlocal kit\n    @kit.run()\n",
+            "with Kit() as kit:\n    @kit.run()\n",
+            "class A:\n    kit = Kit()\n    @kit.run()\n",
+            "@kit.run()\nkit = Kit()\n",
+            "kit = lib.Kit()\n@kit.run()\n",
+            "kit = make().Kit()\n@kit.run()\n",
+        ] {
+            assert_eq!(held("a.py", content), "-", "{content}");
+        }
+    }
+
+    #[test]
+    fn a_variable_of_a_script_that_surely_holds_an_object() {
+        for content in [
+            "const kit = new Kit();\n@kit.run();\n",
+            "let kit = new Kit(1);\n@kit.run();\n",
+            "var kit = new Kit;\n@kit.run();\n",
+            "const kit = (new Kit());\n@kit.run();\n",
+            "const kit = new Kit() as T;\n@kit.run();\n",
+            "const kit = new Kit() satisfies T;\n@kit.run();\n",
+            "const kit = new Kit()!;\n@kit.run();\n",
+            "function f() { @kit.run(); }\nconst kit = new Kit();\n",
+            "const kit = new Kit();\nfunction f() { return () => @kit.run(); }\n",
+            "function f() { if (x) { var kit = new Kit(); } @kit.run(); }\n",
+        ] {
+            assert_eq!(held("a.ts", content), "Kit", "{content}");
+        }
+    }
+
+    #[test]
+    fn a_variable_of_a_script_that_is_bound_in_another_way_too() {
+        let top = |more: &str| format!("let kit = new Kit();\n{more}\n@kit.run();\n");
+        for more in [
+            "[kit] = x;",
+            "({ kit } = x);",
+            "({ a: kit } = x);",
+            "for (kit of xs) {}",
+            "kit ||= x;",
+            "kit++;",
+            "kit = other;",
+            "function g() { kit = other; }",
+            "const h = () => { kit = other; };",
+            "function kit() {}",
+            "var kit = x;",
+            "kit.run = other;",
+            "kit['run'] = other;",
+            "({ run: kit.run } = obj);",
+            "[kit.run] = xs;",
+            "[a, ...kit.run] = xs;",
+            "for (kit.run of xs) {}",
+        ] {
+            let content = top(more);
+            assert_eq!(held("a.ts", &content), "-", "{content}");
+        }
+        for content in [
+            "const kit = new Kit();\nfunction f(kit) { @kit.run(); }\n",
+            "const kit = new Kit();\nconst f = kit => @kit.run();\n",
+            "const kit = new Kit();\n{ const { kit } = x; @kit.run(); }\n",
+            "const kit = new Kit();\ntry {} catch (kit) { @kit.run(); }\n",
+            "const kit = new Kit();\nfor (const kit of xs) { @kit.run(); }\n",
+            "const kit = new Kit();\nfor (const kit in xs) { @kit.run(); }\n",
+            "@kit.run();\nconst kit = new Kit();\n",
+            "const kit = await new Kit();\n@kit.run();\n",
+            "const kit = new ns.Kit();\n@kit.run();\n",
+            "const kit = make(new Kit());\n@kit.run();\n",
+            "{ const kit = new Kit(); }\n@kit.run();\n",
+        ] {
+            assert_eq!(held("a.ts", content), "-", "{content}");
+        }
+    }
+
+    /// A default value and the names of a comprehension in a class body (0845).
+    #[test]
+    fn code_that_runs_in_a_class_body_of_python() {
+        let top = "kit = Kit()\nclass C:\n    kit = Other()\n";
+        for (code, expected) in [
+            ("    def f(self, x=@kit.run()):\n        pass\n", "-"),
+            ("    def f(self) -> @kit.run():\n        pass\n", "-"),
+            ("    f = lambda x=@kit.run(): x\n", "-"),
+            ("    xs = [x for x in @kit.run()]\n", "-"),
+            ("    def f(self):\n        @kit.run()\n", "Kit"),
+            ("    f = lambda: @kit.run()\n", "Kit"),
+        ] {
+            assert_eq!(held("a.py", &format!("{top}{code}")), expected, "{code}");
+        }
+        // Where the class body has no such name, and the object is made before.
+        let plain = "class C:\n    def f(self, x=@kit.run()):\n        pass\n";
+        assert_eq!(held("a.py", &format!("kit = Kit()\n{plain}")), "Kit");
+        assert_eq!(held("a.py", &format!("{plain}kit = Kit()\n")), "-");
+        let local = "class Kit:\n    pass\nclass C:\n    Kit = other\n";
+        assert!(!own_class(&format!(
+            "{local}    def f(x=@Kit()):\n        pass\n"
+        )));
+        assert!(own_class(&format!(
+            "{local}    def f(x):\n        @Kit()\n"
+        )));
+    }
+
+    /// Whether `Kit` at `@` is surely a class that the file declares (0845).
+    fn own_class(content: &str) -> bool {
+        let at = content.find('@').unwrap();
+        let content = content.replacen('@', "", 1);
+        read("a.py", &content).is_some_and(|scopes| {
+            scopes
+                .class_at("Kit", at)
+                .is_some_and(|(own, _)| own.is_some())
+        })
+    }
+
+    #[test]
+    fn a_python_class_whose_name_the_module_binds_again() {
+        let class = "class Kit:\n    pass\n";
+        assert!(own_class(&format!("{class}@Kit()\n")));
+        for more in [
+            "(Kit := make())\n",
+            "try:\n    pass\nexcept E as Kit:\n    pass\n",
+        ] {
+            let content = format!("{class}{more}@Kit()\n");
+            assert!(!own_class(&content), "{content}");
         }
     }
 }

@@ -18,6 +18,8 @@ const MAX_STEPS: usize = 5;
 /// What a class declaration says of its members.
 struct Class<'c> {
     name: &'c str,
+    /// The byte where the declaration starts.
+    start: usize,
     /// The id of the block or file that declares it.
     scope: usize,
     /// The name after `extends`, when it is a plain one.
@@ -39,6 +41,8 @@ pub(super) struct Classes<'c> {
     root: usize,
     /// By the id of the declaration.
     all: HashMap<usize, Class<'c>>,
+    /// The id of each declaration by the byte where it starts.
+    starts: HashMap<usize, usize>,
     /// The class that a scope declares under a name; `None` when the name is, or
     /// can be, something else there.
     declared: HashMap<(usize, &'c str), Option<usize>>,
@@ -215,6 +219,7 @@ impl<'c> Classes<'c> {
         };
         let mut class = Class {
             name: text(name, content),
+            start: node.start_byte(),
             scope,
             base: None,
             functions: HashSet::new(),
@@ -280,6 +285,7 @@ impl<'c> Classes<'c> {
             .entry((scope, class.name))
             .and_modify(|other| *other = None)
             .or_insert(Some(node.id()));
+        self.starts.insert(class.start, node.id());
         self.all.insert(node.id(), class);
     }
 
@@ -357,6 +363,23 @@ impl<'c> Classes<'c> {
             (Owner::Class(id), false) => self.constructor(id, true),
             _ => None,
         }
+    }
+
+    /// The mark of `this.name` in the class that is declared at the byte `at`,
+    /// which is also what a call on an object of it reaches (0845).
+    pub(super) fn mark_of(&self, at: usize, name: &str) -> Option<String> {
+        let &id = self.starts.get(&at)?;
+        self.mark(Owner::Class(id), false, name, false)
+    }
+
+    /// Whether the class declared at the byte `at` has a function `name` for
+    /// itself and none for its objects (0845).
+    pub(super) fn static_only(&self, at: usize, name: &str) -> bool {
+        let class = self.starts.get(&at).and_then(|id| self.all.get(id));
+        // `functions` also holds `Kit.name = function ..` (0815).
+        class.is_some_and(|class| {
+            class.functions.contains(&(name, true)) && !class.functions.contains(&(name, false))
+        })
     }
 
     /// The mark for the member `name` of `this`, or of `super`.
