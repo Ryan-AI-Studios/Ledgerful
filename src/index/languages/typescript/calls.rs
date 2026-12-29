@@ -241,6 +241,13 @@ fn collect_ts_call_edges<'t>(
                                     format!("dynamic:{text}"),
                                 ),
                             };
+                        // `super(..)` calls the constructor above (0822).
+                        let mut evidence = evidence;
+                        if callee.kind() == "super"
+                            && let Some(mark) = scopes.super_constructed(node, above)
+                        {
+                            evidence.push_str(&mark);
+                        }
                         edges.push(CallEdge {
                             caller_name,
                             caller_file: path.to_path_buf(),
@@ -266,9 +273,18 @@ fn collect_ts_call_edges<'t>(
             let name = ctor.utf8_text(content.as_bytes()).unwrap_or("").to_string();
             if !name.is_empty() {
                 let (mark, callee) = itself_mark(node, above, &name, scopes);
-                let evidence = format!("new_expr:new {name}(){mark}");
+                let mut evidence = format!("new_expr:new {name}(){mark}");
                 // `new Name()` of a local class is none of the module (0801).
-                let (call_kind, resolution_status) = if declared_local(above, &name, scopes) {
+                let local = declared_local(above, &name, scopes);
+                // `new Name()` of a class of the file (0822).
+                if mark.is_empty()
+                    && !local
+                    && ctor.kind() == "identifier"
+                    && let Some(init) = scopes.classes.constructed(&name, above)
+                {
+                    evidence.push_str(&init);
+                }
+                let (call_kind, resolution_status) = if local {
                     (CallKind::Dynamic, ResolutionStatus::Unresolved)
                 } else {
                     (CallKind::MethodCall, ResolutionStatus::Resolved)
@@ -637,6 +653,15 @@ impl<'c> Scopes<'c> {
     ) -> Option<(String, String)> {
         self.classes
             .marked(member, at, above, &self.written, self.content)
+    }
+
+    /// See [`Classes::super_constructed`].
+    fn super_constructed<'t>(
+        &self,
+        call: tree_sitter::Node<'t>,
+        above: &[tree_sitter::Node<'t>],
+    ) -> Option<String> {
+        self.classes.super_constructed(call, above, &self.written)
     }
 
     fn bound(&mut self, scope: tree_sitter::Node, name: &str) -> Bound {

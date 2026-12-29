@@ -388,7 +388,8 @@ five classes. `super.name()` starts there. This works for a plain name after `ex
   from another one.
 
 `extends React.Component`, a call such as `extends mix(A)` and a parameter or variable after
-`extends` are not followed. A field of the name without a function, also one that a
+`extends` are not followed, and neither is a name that the file binds more than once, in any
+scope and in any way (0822). A field of the name without a function, also one that a
 constructor parameter such as `private save: F` makes, ends the search. The method that the
 code names is the target, even when a subclass can override it. Assignments such as
 `this.name = ..` are not read, so a method of a base class can be linked although the object
@@ -417,6 +418,60 @@ linked with the next `index`, and so is a call when the file between, `export { 
 
 `ledgerful index --incremental` reads the script files of an older index once more. Run
 `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### Constructors (0822)
+
+`new Kit(..)` in TypeScript and JavaScript is a call of `Kit.constructor`, and `Kit(..)` in
+Python a call of `Kit.__init__`, when the code surely names one class of the project that
+declares it. A change of the constructor then names its users. No link goes to the class
+itself.
+
+The class is found by the rules that exist:
+
+- a class that the file declares;
+- what an import or a `require` gives, also under another name, as default, as
+  `module.exports` and through files that pass it on, as for
+  [a method of a class](#a-method-of-a-class-0818);
+- `new ns.Kit()` with `import * as ns` or `const ns = require(..)`, and `lib.Kit()` of an
+  imported Python module. In Python `from a import Kit [as K]`, also through `__init__.py`.
+
+A class of the calling file that has no constructor of its own uses the one of the class that
+it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
+classes, and of an imported base only its own constructor. An imported class without its own
+constructor is not linked. `super(..)` in a constructor of a script is a call of the
+constructor above. `super().__init__(..)` and `super(Kit, self).__init__(..)` of Python are
+too, when the class has one base beside `object`.
+
+For a class of the calling file, and for the base class of every `super` call, the file may
+bind the name only once, in any scope and in any way, and in Python not inside a function: a second class, a variable, a
+parameter, an import, a loop or an assignment of that name anywhere in the file gives no
+link, also where the code means the class.
+
+Not linked:
+
+- a name that a parameter, a local or another binding has there;
+- a class expression (`const K = class {}`), a class inside a function or a class
+  (`Outer.Inner()`), and a `declare class`;
+- a name that two classes of one file have, or that the file assigns again;
+- `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
+- in Python a class with a decorator or a written `metaclass=`, a class with `__new__` and no
+  `__init__`, a class without `__init__` that has several bases or a base written with a dot
+  (`lib.Base`), and a name that only `from a import *` gives.
+
+A metaclass that a base class has is not seen, and neither is a constructor that returns
+another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,
+C and C++, `cls(..)`, `type(self)(..)`, and classes without a written `__init__`, such as
+dataclasses and named tuples. A link that a call already had stays: `new load()` of a function
+is a call of the function. A `super().__init__()` whose base is not known keeps the rules by
+name, which can pick another `__init__`.
+
+`index` and `index --incremental` build the call graph anew, also when a class gains or loses
+its constructor or its base. `watch` does not read the callers again: it drops the link of a
+constructor that is gone, and a new constructor, or a class that now has a decorator, is seen
+with the next `index`.
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
 ### A module that is one function (0814)
 
@@ -613,7 +668,7 @@ assignment in an enclosing function, except a `global` name or a nested `def`.
 More bindings count from 0801 on. TypeScript and JavaScript: `for (var name of ..)` and
 `for (var name in ..)` for the whole function; a `class`, `enum` or `namespace` of a
 block; the own name of a named function or class expression, inside it. `new Name()`
-of such a local class is not linked either. Python: the names that a `case` pattern
+of such a local class is not linked either, also not to its constructor. Python: the names that a `case` pattern
 captures, not a dotted name, the class of `Point(..)` or the keyword of `a=name`; and
 `import name` inside a function. After `from m import name` inside a function, a call
 there follows the import, never a function of the calling file.

@@ -10,7 +10,8 @@ use super::imports::{Imports, function_of_module, functions};
 use super::{
     Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
 };
-use crate::index::module_exports::{GIVEN, GIVEN_ITSELF, GIVEN_NAME, GIVEN_STAR};
+use crate::index::call_graph::{InitMark, init_mark};
+use crate::index::module_exports::{GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_NAME, GIVEN_STAR};
 use std::collections::HashSet;
 
 /// How many files are followed behind one name.
@@ -53,6 +54,9 @@ struct Search<'s, 'a> {
     /// Whether [`Self::method_of`] has found the class, with the method or not,
     /// or was led out of the project (0818).
     settled: bool,
+    /// The method is a constructor: only a class that surely declares it has it
+    /// (0822).
+    constructs: bool,
 }
 
 /// The module `member` below the Python module `module`.
@@ -217,6 +221,10 @@ impl<'a> Search<'_, 'a> {
             if name == "default" {
                 return self.method_of_itself(file_id, method);
             }
+            // `*` of Python leaves out private names.
+            if self.python && name.starts_with('_') {
+                return answer;
+            }
             for module in self
                 .row(file_id, GIVEN_STAR)
                 .into_iter()
@@ -267,6 +275,9 @@ impl<'a> Search<'_, 'a> {
     /// The method `owner.method` of the file `file_id`.
     fn method_in(&mut self, file_id: i64, owner: &str, method: &str) -> Answer<'a> {
         self.settled = true;
+        if self.constructs && self.row(file_id, &format!("{GIVEN_CTOR}{owner}")).is_none() {
+            return Answer::Doubt;
+        }
         let input: &ResolveInput<'a> = self.input;
         let named = input
             .candidates_by_qualified
@@ -328,6 +339,7 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         python,
         asked: HashSet::new(),
         settled: false,
+        constructs: false,
     };
     let mut answer = Answer::Nothing;
     // Several places, as with `try: import fast as m`: one function at most.
@@ -365,6 +377,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         python: false,
         asked: HashSet::new(),
         settled: false,
+        constructs: false,
     };
     let mut answer = Answer::Nothing;
     for of in given {
@@ -399,6 +412,7 @@ pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<Re
         python: false,
         asked: HashSet::new(),
         settled: false,
+        constructs: false,
     };
     let mut answer = Answer::Nothing;
     for of in receiver {
@@ -425,6 +439,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         python: false,
         asked: HashSet::new(),
         settled: false,
+        constructs: false,
     };
     for of in reach.receiver {
         search.asked.clear();
@@ -449,5 +464,74 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
         [] => None,
         [one] => Some(resolved(one)),
         _ => Some(ambiguous(input.callee_name)),
+    }
+}
+
+/// The constructor that `new Kit()` of a script or `Kit()` of Python runs, also
+/// `super(..)` and `super().__init__()` (0822): that of the class that the code
+/// names, when it surely is one class of the project that declares it. Which
+/// class that is follows the rules of a method of a class. `None` for every
+/// other call and in doubt.
+pub(crate) fn resolve_constructor(
+    input: &ResolveInput<'_>,
+    evidence: &str,
+) -> Option<ResolveResult> {
+    let reach = input.reach?;
+    let (python, method) = match input.family(input.caller_file_id)? {
+        Family::Python => (true, "__init__"),
+        Family::Script => (false, "constructor"),
+        _ => return None,
+    };
+    let mark = init_mark(evidence);
+    if let Some(InitMark::Own(name)) = mark {
+        if reach.hidden.class {
+            return None;
+        }
+        let named = input.candidates_by_qualified.get(name)?;
+        let mut found = input.callable(named);
+        found.retain(|c| c.file_id == input.caller_file_id);
+        return match found.as_slice() {
+            [one] => Some(resolved(one)),
+            _ => None,
+        };
+    }
+    // The class of `lib.Kit()` is in the module `lib`; a base class is marked.
+    let dotted = match mark {
+        Some(_) => None,
+        None => input.callee_name.rsplit_once('.'),
+    };
+    let classes = match dotted {
+        Some(_) if python && evidence.starts_with("method_call:") => reach.receiver,
+        _ => reach.class_from,
+    };
+    if classes.is_empty() {
+        return None;
+    }
+    let mut search = Search {
+        input,
+        imports: input.imports?,
+        python,
+        asked: HashSet::new(),
+        settled: false,
+        constructs: true,
+    };
+    let mut answer = Answer::Nothing;
+    for of in classes {
+        search.asked.clear();
+        let next = match dotted {
+            Some((_, class)) => match search.module(input.caller_file_id, of, 0) {
+                Some(file) => {
+                    search.asked.clear();
+                    search.method_given(file, class, method, 0)
+                }
+                None => Answer::Nothing,
+            },
+            None => search.method_of(input.caller_file_id, of, method),
+        };
+        answer = answer.and(next);
+    }
+    match answer {
+        Answer::One(target) => Some(resolved(target)),
+        _ => None,
     }
 }

@@ -34,6 +34,7 @@ mod cli_config;
 mod cli_config_models;
 mod cli_config_set;
 mod cli_configure;
+mod cli_constructor_calls;
 mod cli_coupling_direction;
 mod cli_cwd_honesty;
 mod cli_data_models_populated;

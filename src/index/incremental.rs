@@ -499,10 +499,13 @@ impl IncrementalSyncEngine {
                 let around = around_call(&callers, call.at, inline, &nesting, all_written);
                 let (receiver, hidden) = receivers.of(call);
                 let given = receivers.of_plain(call);
+                let (class_from, shadowed) = receivers.of_class(call);
                 let mut reach = Reach::of(&symbol_maps.rust_facts, call, &around);
                 reach.receiver = &receiver;
                 reach.hidden = hidden;
                 reach.given = &given;
+                reach.class_from = &class_from;
+                reach.hidden.class |= shadowed;
                 if sight.hides(&call.callee_name, call.at, all_written) {
                     reach.unseen = Some(&call.callee_name);
                 }

@@ -240,9 +240,12 @@ pub(crate) fn let_go(conn: &Connection, paths: &[&str]) -> Result<Vec<IncomingCa
             calls.push(IncomingCall {
                 edge_id: row.get(0).into_diagnostic()?,
                 caller_file_id,
-                plain: evidence.as_deref().is_some_and(|text| {
-                    text.starts_with("call_expr:") || text.starts_with("new_expr:")
-                }),
+                // A constructor is reached through its class, never shared by
+                // its name (0822).
+                plain: (symbol_name != "constructor" || !qualified_name.contains('.'))
+                    && evidence.as_deref().is_some_and(|text| {
+                        text.starts_with("call_expr:") || text.starts_with("new_expr:")
+                    }),
                 callee_file_id: file_id,
                 source: symbol_urn(NodeKind::Symbol, &caller_path, &caller_name),
                 target: symbol_urn(NodeKind::Symbol, &callee_path, &qualified_name),

@@ -5,7 +5,7 @@
 //! [`SUPER_EVIDENCE`]. Without a mark the call stays as it was.
 
 use crate::index::call_facts::loaded;
-use crate::index::call_graph::{SUPER_EVIDENCE, THIS_EVIDENCE};
+use crate::index::call_graph::{INIT_BASE_EVIDENCE, INIT_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -26,6 +26,10 @@ struct Class<'c> {
     functions: HashSet<(&'c str, bool)>,
     /// Fields without a function: the name is taken, also from a base class.
     values: HashSet<(&'c str, bool)>,
+    /// It declares a `constructor` with a body (0822).
+    constructor: bool,
+    /// `declare class`, which runs no code of the project.
+    ambient: bool,
 }
 
 /// The classes of a file, read once.
@@ -42,6 +46,9 @@ pub(super) struct Classes<'c> {
     outer: HashMap<usize, usize>,
     /// What 0815 writes on an owner: owner, name and whether it is static.
     written: HashSet<(&'c str, &'c str, bool)>,
+    /// How often the file binds each name, in any scope and in any way, see
+    /// [`bound_names`].
+    bound: HashMap<&'c str, usize>,
 }
 
 /// What `this` is in some code.
@@ -118,13 +125,21 @@ impl<'c> Classes<'c> {
             root: root.id(),
             ..Self::default()
         };
-        if !content.contains("this") && !content.contains("super") {
+        if !["this", "super", "new"]
+            .iter()
+            .any(|word| content.contains(word))
+        {
             return read;
         }
         // Without recursion: a generated file can nest deeper than the stack.
         let mut cursor = root.walk();
         let mut nodes = vec![(root, root.id())];
+        let mut names = Vec::new();
         while let Some((node, mut scope)) = nodes.pop() {
+            bound_names(node, content, &mut names);
+            for name in names.drain(..) {
+                *read.bound.entry(name).or_default() += 1;
+            }
             match node.kind() {
                 "statement_block" | "switch_body" => read.open(node.id(), &mut scope),
                 kind if is_function(kind) => {
@@ -204,6 +219,10 @@ impl<'c> Classes<'c> {
             base: None,
             functions: HashSet::new(),
             values: HashSet::new(),
+            constructor: false,
+            ambient: node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "ambient_declaration"),
         };
         let mut cursor = node.walk();
         for heritage in node.named_children(&mut cursor) {
@@ -227,7 +246,9 @@ impl<'c> Classes<'c> {
             let name = text(name, content);
             let statics = has_child(member, &["static"]);
             match member.kind() {
-                "method_definition" if name == "constructor" => {
+                // Also `'constructor'() {}`.
+                "method_definition" if name.trim_matches(['"', '\'']) == "constructor" => {
+                    class.constructor = true;
                     // `constructor(private save: F)` makes a field.
                     let Some(list) = member.child_by_field_name("parameters") else {
                         continue;
@@ -273,6 +294,71 @@ impl<'c> Classes<'c> {
         }
     }
 
+    /// Whether the file binds `name` to more than one thing. Which of them code
+    /// means is not asked: then no constructor and no base class is linked by that
+    /// name (0822).
+    fn several(&self, name: &str) -> bool {
+        self.bound.get(name).is_some_and(|&count| count > 1)
+    }
+
+    /// The mark for the constructor that the class with the id `id` runs, or
+    /// with `above` the one that its `super(..)` runs (0822).
+    fn constructor(&self, mut id: usize, mut above: bool) -> Option<String> {
+        for _ in 0..=MAX_STEPS {
+            let class = self.all.get(&id)?;
+            if !above {
+                if class.ambient {
+                    return None;
+                }
+                if class.constructor {
+                    return (!self.several(class.name))
+                        .then(|| format!("{INIT_EVIDENCE}{}.constructor", class.name));
+                }
+            }
+            above = false;
+            let base = class.base.filter(|base| !self.several(base))?;
+            match self.local(class.scope, base) {
+                Some(Some(next)) => id = next,
+                Some(None) => return None,
+                None => return Some(format!("{INIT_BASE_EVIDENCE}{base}")),
+            }
+        }
+        None
+    }
+
+    /// The mark of `new name()` below the nodes `above`, when the file declares
+    /// the class `name` there.
+    pub(super) fn constructed(&self, name: &str, above: &[Node]) -> Option<String> {
+        if self.several(name) {
+            return None;
+        }
+        let mut scope = above
+            .iter()
+            .rev()
+            .map(Node::id)
+            .find(|id| self.outer.contains_key(id))
+            .unwrap_or(self.root);
+        loop {
+            if let Some(&found) = self.declared.get(&(scope, name)) {
+                return self.constructor(found?, false);
+            }
+            scope = *self.outer.get(&scope)?;
+        }
+    }
+
+    /// The mark of `super(..)` at `call`.
+    pub(super) fn super_constructed<'t>(
+        &self,
+        call: Node<'t>,
+        above: &[Node<'t>],
+        written: &ScriptMethods<'c>,
+    ) -> Option<String> {
+        match this_of(call, above, written)? {
+            (Owner::Class(id), false) => self.constructor(id, true),
+            _ => None,
+        }
+    }
+
     /// The mark for the member `name` of `this`, or of `super`.
     fn mark(&self, owner: Owner, statics: bool, name: &str, is_super: bool) -> Option<String> {
         let id = match owner {
@@ -302,7 +388,7 @@ impl<'c> Classes<'c> {
                     return None;
                 }
             }
-            let base = class.base?;
+            let base = class.base.filter(|base| !self.several(base))?;
             match self.local(class.scope, base) {
                 Some(Some(next)) if !seen.contains(&next) => {
                     seen.push(next);
@@ -338,6 +424,54 @@ impl<'c> Classes<'c> {
         let (owner, statics) = this_of(at, above, written)?;
         let mark = self.mark(owner, statics, name, object == "super")?;
         Some((format!("{object}.{name}"), mark))
+    }
+}
+
+/// The names that `node` itself binds to a value, whatever the scope: what it
+/// declares, takes as a parameter, imports or assigns.
+fn bound_names<'c>(node: Node, content: &'c str, names: &mut Vec<&'c str>) {
+    let field = |name: &str| node.child_by_field_name(name);
+    let pattern = match node.kind() {
+        "class_declaration"
+        | "abstract_class_declaration"
+        | "class"
+        | "enum_declaration"
+        | "internal_module"
+        | "module"
+        | "function_declaration"
+        | "generator_function_declaration"
+        | "function_expression"
+        | "generator_function" => {
+            // `namespace a.b` and `module "a"` have no plain name.
+            names.extend(
+                field("name")
+                    .filter(|name| matches!(name.kind(), "identifier" | "type_identifier"))
+                    .map(|name| text(name, content)),
+            );
+            return;
+        }
+        "import_clause" | "namespace_import" | "import_alias" | "import_require_clause" => {
+            let mut cursor = node.walk();
+            // The first name: `K` of `import K = a.b`.
+            let first = node
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "identifier");
+            names.extend(first.map(|name| text(name, content)));
+            return;
+        }
+        "import_specifier" => field("alias").or_else(|| field("name")),
+        "variable_declarator" => field("name"),
+        // `K => 1`, and `catch (K)`.
+        "arrow_function" | "catch_clause" => field("parameter"),
+        "required_parameter" | "optional_parameter" => field("pattern").or_else(|| field("name")),
+        "for_in_statement" | "assignment_expression" | "augmented_assignment_expression" => {
+            field("left")
+        }
+        "update_expression" => field("argument"),
+        _ => None,
+    };
+    if let Some(pattern) = pattern {
+        pattern_names(pattern, content, names);
     }
 }
 
@@ -547,6 +681,16 @@ mod tests {
                 &[],
             ),
             (
+                "class B { a() {} } function f() { const B = require('./b'); \
+                 class A extends B { m() { this.a(); super.a(); } } }",
+                &[],
+            ),
+            (
+                "class B { a() {} } function f() { function B() {} \
+                 class A extends B { m() { this.a(); super.a(); } } }",
+                &[],
+            ),
+            (
                 "function f(B) { class A extends B { m() { this.a(); } } }",
                 &[],
             ),
@@ -592,6 +736,90 @@ mod tests {
              on(this.n); on(this.none); } h() {} }",
             &["m value:this.h #this:A.h", "m value:this.h #this:A.h"],
         )]);
+    }
+
+    #[test]
+    fn a_construction_of_a_class_of_the_file_is_marked() {
+        let content = "class A { constructor() {} } class B extends A {} \
+             class C extends A { constructor() { super(); } } \
+             import D from './d'; class E extends D { constructor() { super(); } } \
+             class F {} function f() { new A(); new B(); new F(); new G(); }";
+        let found: Vec<String> = extract_calls(Path::new("a.ts"), content, &[])
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.evidence.contains(" #init"))
+            .map(|e| e.evidence)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "dynamic:super #init:A.constructor",
+                "dynamic:super #initbase:D",
+                "new_expr:new A() #init:A.constructor",
+                "new_expr:new B() #init:A.constructor",
+            ]
+        );
+    }
+
+    /// Whatever else the file calls `K`, and wherever: no constructor by that name.
+    #[test]
+    fn a_class_name_that_is_bound_twice_marks_nothing() {
+        let class = "class K { constructor() {} } ";
+        let uses = "class M extends K { constructor() { super(); } } new K(); new M();";
+        let marks = |content: &str| {
+            extract_calls(Path::new("a.ts"), content, &[])
+                .unwrap()
+                .iter()
+                .filter(|e| e.evidence.contains(" #init:K."))
+                .count()
+        };
+        assert_eq!(marks(&format!("{class}{uses}")), 2);
+        for other in [
+            "function f() { const K = require('./k'); }",
+            "function f() { if (x) { var K = make(); } }",
+            "function f() { function K() {} }",
+            "function f() { class K {} }",
+            "function f() { enum K { A } }",
+            "function f(K) {}",
+            "function f({ a: K }) {}",
+            "function f(...K) {}",
+            "const f = K => 1;",
+            "const f = (K = 1) => 1;",
+            "const f = function K() {};",
+            "const f = class K {};",
+            "class L { m(K) {} }",
+            "class L { constructor(private K: any) {} }",
+            "for (const K of x) {}",
+            "for (var K in x) {}",
+            "for (let K = 0; K < 1; K++) {}",
+            "try {} catch (K) {}",
+            "try {} catch ({ K }) {}",
+            "namespace K { export const a = 1; }",
+            "namespace N { import K = O.K; }",
+            "const { K } = x;",
+            "const [K] = x;",
+            "K = x;",
+            "[K] = x;",
+            "({ K } = x);",
+            "for (K of x) {}",
+            "K++;",
+            "import K from './k';",
+            "import { K } from './k';",
+            "import { a as K } from './k';",
+            "import * as K from './k';",
+        ] {
+            assert_eq!(marks(&format!("{class}{other}; {uses}")), 0, "{other}");
+        }
+        // These bind nothing else.
+        for same in [
+            "export { K };",
+            "interface K { a: number }",
+            "x.K = K; f(K); const o = { K: 1 };",
+            "import { K as a } from './k';",
+            "K.a = 1;",
+        ] {
+            assert_eq!(marks(&format!("{class}{same} {uses}")), 2, "{same}");
+        }
     }
 
     #[test]

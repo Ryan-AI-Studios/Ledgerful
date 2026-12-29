@@ -11,7 +11,11 @@
 //! - `attr <holder> <name>`: Python's `f = m.f`;
 //! - `same <name>`: another name of this file;
 //! - `class <name>`: a class that a script declares (0818);
-//! - `other`: a class of Python or a value that is no function.
+//! - `class <name>`: also a class of Python (0822);
+//! - `other`: a value that is no function.
+//!
+//! A row [`GIVEN_CTOR`] with a name says that the class of this name surely
+//! declares its constructor, see [`constructors`] (0822).
 //!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
@@ -23,6 +27,7 @@
 //! - `expr <own> <name>`: a function written there, with its own name and that
 //!   of `exports.name = ..` around it, each perhaps empty.
 
+pub(crate) mod constructors;
 pub(crate) mod offered;
 
 use crate::index::bindings::FileBinding;
@@ -37,6 +42,7 @@ pub(crate) const GIVEN: &str = "#out";
 pub(crate) const GIVEN_NAME: &str = "#out:";
 pub(crate) const GIVEN_STAR: &str = "#out:*";
 pub(crate) const GIVEN_ITSELF: &str = "#itself";
+pub(crate) const GIVEN_CTOR: &str = "#ctor:";
 /// The kind of these rows.
 const KIND: &str = "given_out";
 
@@ -89,6 +95,20 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         row(format!("{GIVEN_NAME}{name}"), lines.join("\n"))
     }));
     rows.extend(itself.map(|line| row(GIVEN_ITSELF.to_string(), line)));
+    let built: Vec<&str> = if python {
+        constructors::python_classes(root, content)
+            .declaring()
+            .collect()
+    } else {
+        constructors::script_classes(root, content)
+            .into_iter()
+            .collect()
+    };
+    rows.extend(
+        built
+            .into_iter()
+            .map(|name| row(format!("{GIVEN_CTOR}{name}"), String::new())),
+    );
     rows
 }
 
@@ -107,7 +127,8 @@ fn read_python(root: Node, content: &str, given: &mut Given) {
             }
             "class_definition" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    bind(given, text(name, content), "other".to_string(), branch);
+                    let name = text(name, content);
+                    bind(given, name, format!("class\t{name}"), branch);
                 }
             }
             "decorated_definition" => {
@@ -1433,7 +1454,7 @@ f = c.f
             given("lib.py", content),
             [
                 "*=.more",
-                "Box=other",
+                "Box=class Box",
                 "alias=same work",
                 "box=other",
                 "c=mod a.b",
