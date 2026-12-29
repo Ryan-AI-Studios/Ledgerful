@@ -22,6 +22,8 @@ const MAX_DEPTH: usize = 8;
 const MAX_LINKS: usize = 64;
 /// Words that are added to the search for importers.
 const MAX_NEEDLES: usize = 300;
+/// Configurations that are read for them.
+const MAX_CONFIGS: usize = 200;
 
 /// What one configuration file holds of what is asked here.
 struct Config {
@@ -142,9 +144,18 @@ impl<'a> Aliases<'a> {
         gone: &BTreeSet<String>,
     ) -> BTreeSet<String> {
         let mut needles = BTreeSet::new();
+        // A Python or Rust file has a path that `without_extension` keeps.
+        let gone: Vec<&String> = gone
+            .iter()
+            .filter(|path| without_extension(path) != path.as_str())
+            .collect();
+        if gone.is_empty() {
+            return needles;
+        }
         let configs = files
             .iter()
-            .filter(|path| CONFIGS.contains(&path.rsplit('/').next().unwrap_or(path)));
+            .filter(|path| CONFIGS.contains(&path.rsplit('/').next().unwrap_or(path)))
+            .take(MAX_CONFIGS);
         for config in configs {
             let Some(effective) = self.effective(config) else {
                 continue;
@@ -157,7 +168,7 @@ impl<'a> Aliases<'a> {
                     let Some(template) = template else {
                         continue;
                     };
-                    for path in gone {
+                    for path in &gone {
                         needles.extend(needle(key, without_extension(&template), path));
                     }
                 }
