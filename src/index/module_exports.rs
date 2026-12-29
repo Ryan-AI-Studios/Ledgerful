@@ -14,8 +14,10 @@
 //! - `class <name>`: also a class of Python (0822);
 //! - `other`: a value that is no function.
 //!
-//! A row [`GIVEN_TYPE`] with an exported name gives the name of the interface
-//! of the file behind it, which only a written type follows (0847).
+//! A row [`GIVEN_TYPE`] with an exported name is for a written type only
+//! (0847): the name of the interface with a method, or of the class exported as
+//! a type only, that the file declares, or `from\tmodule\tmember` for a name
+//! from elsewhere that is imported or exported as a type only.
 //!
 //! A row [`GIVEN_CTOR`] with a name says that the class of this name surely
 //! declares its constructor, see [`constructors`] (0822).
@@ -59,8 +61,7 @@ pub(crate) const GIVEN_ITSELF: &str = "#itself";
 pub(crate) const GIVEN_CTOR: &str = "#ctor:";
 pub(crate) const GIVEN_OBJECT: &str = "#obj:";
 pub(crate) const GIVEN_MEMBER: &str = "#member:";
-/// An exported interface of a script that declares a method, with its own name
-/// (0847).
+/// What a written type can take from a script beside its values (0847).
 pub(crate) const GIVEN_TYPE: &str = "#type:";
 /// The kind of these rows.
 const KIND: &str = "given_out";
@@ -117,9 +118,9 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     rows.extend(itself.map(|line| row(GIVEN_ITSELF.to_string(), line)));
     if !python {
         rows.extend(
-            interfaces(root, content)
+            exported_types(root, content)
                 .into_iter()
-                .map(|(exported, local)| row(format!("{GIVEN_TYPE}{exported}"), local.to_string())),
+                .map(|(exported, line)| row(format!("{GIVEN_TYPE}{exported}"), line)),
         );
     }
     rows.extend(
@@ -154,19 +155,63 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     rows
 }
 
-/// The interfaces with a method that a script exports, each with the name under
-/// which it does and its own name (0847).
-fn interfaces<'c>(root: Node, content: &'c str) -> BTreeMap<&'c str, &'c str> {
+/// What a written type can take from a script beside its values (0847), by the
+/// name under which the script gives it: the own name of an exported interface
+/// with a method, or of a class that is exported as a type only, and
+/// `from\tmodule\tmember` for a name from elsewhere that is imported or
+/// exported as a type only.
+fn exported_types(root: Node, content: &str) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
-    if !content.contains("interface") {
+    if !content.contains("interface") && !content.contains("type") {
         return found;
     }
     let text = |node: Node| node.utf8_text(content.as_bytes()).unwrap_or_default();
+    let module_of = |statement: Node| {
+        statement
+            .child_by_field_name("source")
+            .and_then(|source| string_of(source, content))
+    };
     let mut cursor = root.walk();
     let statements: Vec<Node> = root.named_children(&mut cursor).collect();
-    let mut declared = BTreeSet::new();
-    let mut exported: Vec<(&'c str, &'c str)> = Vec::new();
+    // What the file declares that can be given as a type, each with whether it
+    // is an interface.
+    let mut declared: HashMap<&str, bool> = HashMap::new();
+    // What an import takes from elsewhere, each with whether as a type only.
+    let mut taken: HashMap<&str, (String, bool)> = HashMap::new();
+    // The name it is given as, its own name and whether as a type only.
+    let mut exported: Vec<(&str, &str, bool)> = Vec::new();
     for statement in statements {
+        if statement.kind() == "import_statement" {
+            let Some(module) = module_of(statement) else {
+                continue;
+            };
+            let all = is_type(statement);
+            let mut cursor = statement.walk();
+            for clause in statement.named_children(&mut cursor) {
+                if clause.kind() != "import_clause" {
+                    continue;
+                }
+                let mut cursor = clause.walk();
+                for part in clause.named_children(&mut cursor) {
+                    if part.kind() == "identifier" {
+                        let line = format!("from\t{module}\tdefault");
+                        taken.insert(text(part), (line, all));
+                    }
+                    if part.kind() != "named_imports" {
+                        continue;
+                    }
+                    let mut cursor = part.walk();
+                    for specifier in part.named_children(&mut cursor) {
+                        if let Some(name) = specifier.child_by_field_name("name") {
+                            let bound = specifier.child_by_field_name("alias").unwrap_or(name);
+                            let line = format!("from\t{module}\t{}", text(name));
+                            taken.insert(text(bound), (line, all || is_type(specifier)));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let exports = statement.kind() == "export_statement";
         let mut cursor = statement.walk();
         let default = statement
@@ -178,47 +223,75 @@ fn interfaces<'c>(root: Node, content: &'c str) -> BTreeMap<&'c str, &'c str> {
             Some(statement)
         };
         if let Some(declaration) = declaration
-            && declaration.kind() == "interface_declaration"
             && let Some(name) = declaration.child_by_field_name("name")
-            && let Some(body) = declaration.child_by_field_name("body")
         {
-            let mut cursor = body.walk();
-            if body
-                .named_children(&mut cursor)
-                .any(|member| member.kind() == "method_signature")
-            {
-                let name = text(name);
-                declared.insert(name);
-                if exports {
-                    exported.push((if default { "default" } else { name }, name));
+            let name = text(name);
+            let interface = declaration.kind() == "interface_declaration";
+            let class = matches!(
+                declaration.kind(),
+                "class_declaration" | "abstract_class_declaration"
+            );
+            let has_method = || {
+                declaration.child_by_field_name("body").is_some_and(|body| {
+                    let mut cursor = body.walk();
+                    body.named_children(&mut cursor)
+                        .any(|member| member.kind() == "method_signature")
+                })
+            };
+            if class || (interface && has_method()) {
+                declared.insert(name, interface);
+                if exports && interface {
+                    exported.push((if default { "default" } else { name }, name, false));
                 }
             }
         }
-        if !exports || statement.child_by_field_name("source").is_some() {
+        if !exports {
             continue;
         }
+        // `export type { .. }`.
+        let all = is_type(statement);
+        let module = module_of(statement);
         // `export default I`.
         if default && let Some(value) = statement.child_by_field_name("value") {
-            exported.push(("default", text(value)));
+            exported.push(("default", text(value), false));
         }
         let mut cursor = statement.walk();
-        let clauses: Vec<Node> = statement
-            .named_children(&mut cursor)
-            .filter(|child| child.kind() == "export_clause")
-            .collect();
-        for clause in clauses {
+        for clause in statement.named_children(&mut cursor) {
+            if clause.kind() != "export_clause" {
+                continue;
+            }
             let mut cursor = clause.walk();
             for specifier in clause.named_children(&mut cursor) {
-                if let Some(name) = specifier.child_by_field_name("name") {
-                    let alias = specifier.child_by_field_name("alias").unwrap_or(name);
-                    exported.push((text(alias), text(name)));
+                let Some(name) = specifier.child_by_field_name("name") else {
+                    continue;
+                };
+                let alias = specifier.child_by_field_name("alias").unwrap_or(name);
+                let only_type = all || is_type(specifier);
+                match module {
+                    // A value that is passed on has its own row.
+                    Some(module) if only_type => {
+                        let line = format!("from\t{module}\t{}", text(name));
+                        found.insert(text(alias).to_string(), line);
+                    }
+                    Some(_) => {}
+                    None => exported.push((text(alias), text(name), only_type)),
                 }
             }
         }
     }
-    for (as_name, name) in exported {
-        if declared.contains(name) {
-            found.insert(as_name, name);
+    for (as_name, name, only_type) in exported {
+        let line = match declared.get(name) {
+            // A class that is exported as a value has its own row.
+            Some(&interface) if interface || only_type => Some(name.to_string()),
+            Some(_) => None,
+            // A value that is imported and exported as one has its own row.
+            None => taken
+                .get(name)
+                .filter(|(_, type_only)| *type_only || only_type)
+                .map(|(line, _)| line.clone()),
+        };
+        if let Some(line) = line {
+            found.insert(as_name.to_string(), line);
         }
     }
     found
@@ -1556,6 +1629,67 @@ mod tests {
                 format!("{}={lines}", &row.bound_name[GIVEN_NAME.len()..])
             })
             .collect()
+    }
+
+    /// The rows of `m.ts` for a written type only.
+    fn typed(content: &str) -> Vec<String> {
+        let language =
+            crate::index::languages::typescript::select_ts_language(Some(Path::new("m.ts")));
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = crate::index::syntax_tree::parse(&mut parser, content).unwrap();
+        rows(false, tree.root_node(), content)
+            .into_iter()
+            .filter(|row| row.bound_name.starts_with(GIVEN_TYPE))
+            .map(|row| {
+                let line = row.source_path.replace('\t', " ");
+                format!("{}={line}", &row.bound_name[GIVEN_TYPE.len()..])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_script_gives_what_only_a_written_type_takes() {
+        for (content, expected) in [
+            ("export interface I { run(): void }", vec!["I=I"]),
+            (
+                "export default interface I { run(): void }",
+                vec!["default=I"],
+            ),
+            (
+                "interface I { run(): void }\nexport { I as J };",
+                vec!["J=I"],
+            ),
+            (
+                "interface I { run(): void }\nexport default I;",
+                vec!["default=I"],
+            ),
+            ("export interface I { a: string }", vec![]),
+            ("class K {}\nexport type { K as L };", vec!["L=K"]),
+            ("class K {}\nexport { type K };", vec!["K=K"]),
+            ("class K {}\nexport { K };", vec![]),
+            ("export type { a as b } from './a';", vec!["b=from ./a a"]),
+            ("export { type a, c } from './a';", vec!["a=from ./a a"]),
+            (
+                "import type { a as b } from './a';\nexport { b };",
+                vec!["b=from ./a a"],
+            ),
+            (
+                "import { type a } from './a';\nexport { a };",
+                vec!["a=from ./a a"],
+            ),
+            (
+                "import type a from './a';\nexport { a };",
+                vec!["a=from ./a default"],
+            ),
+            (
+                "import { a } from './a';\nexport type { a };",
+                vec!["a=from ./a a"],
+            ),
+            ("import { a } from './a';\nexport { a };", vec![]),
+        ] {
+            assert_eq!(typed(content), expected, "{content}");
+        }
     }
 
     #[test]

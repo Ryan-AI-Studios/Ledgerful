@@ -86,6 +86,9 @@ pub(super) struct TypeNames<'c> {
     hidden: HashMap<&'c str, Vec<(usize, usize)>>,
     /// The interfaces outside any block of a script, by where they start.
     interfaces: HashMap<&'c str, usize>,
+    /// What `import type` and `{ type Kit }` outside any block give a name, and
+    /// where. Only a written type means it.
+    imports: HashMap<&'c str, Vec<(ModuleRef, usize)>>,
 }
 
 impl<'c> TypeNames<'c> {
@@ -306,6 +309,68 @@ fn python_says<'c>(
         }
         _ => Says::Unsure,
     }
+}
+
+/// The names of `import type Kit from ..` and `import type { Kit } from ..` in
+/// the block `scope`.
+pub(super) fn type_statement(walk: &mut Walk<'_>, node: Node, scope: usize) {
+    let content = walk.content;
+    let at = node.start_byte();
+    let source = node
+        .child_by_field_name("source")
+        .and_then(|source| string_of(source, content));
+    let Some(module) = source else {
+        return;
+    };
+    for clause in parts(node) {
+        if clause.kind() != "import_clause" {
+            continue;
+        }
+        for part in parts(clause) {
+            match part.kind() {
+                "identifier" => {
+                    let name = text(part, content);
+                    type_import(walk, scope, name, (module, "default"), at);
+                }
+                "named_imports" => {
+                    for specifier in parts(part) {
+                        if let Some(name) = specifier.child_by_field_name("name") {
+                            let bound = specifier.child_by_field_name("alias").unwrap_or(name);
+                            let of = (module, text(name, content));
+                            type_import(walk, scope, text(bound, content), of, at);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// `name` is the member `of.1` of the module `of.0` as a type only. In a block
+/// it is not followed and hides the name.
+pub(super) fn type_import<'c>(
+    walk: &mut Walk<'c>,
+    scope: usize,
+    name: &'c str,
+    of: (&str, &str),
+    at: usize,
+) {
+    if scope != 0 {
+        let range = (walk.scopes[scope].start, walk.scopes[scope].end);
+        walk.objects.types.hide(name, range);
+        return;
+    }
+    let of = ModuleRef {
+        module: of.0.to_string(),
+        member: Some(of.1.to_string()),
+    };
+    walk.objects
+        .types
+        .imports
+        .entry(name)
+        .or_default()
+        .push((of, at));
 }
 
 /// The class `name` of Python and its type parameters.
@@ -956,11 +1021,36 @@ impl<'c> Scopes<'c> {
         None
     }
 
+    /// What a type only import gives `name` at `at`, when no scope binds the
+    /// name in any other way.
+    fn imported_type(&self, name: &str, at: usize) -> Option<ModuleRef> {
+        let [(of, imported_at)] = self.objects.types.imports.get(name)?.as_slice() else {
+            return None;
+        };
+        let mut open = self.innermost(at);
+        while let Some(i) = open {
+            if let Some(bound) = self.scopes[i].names.get(name) {
+                // `import { type Kit }` binds the name itself.
+                let itself = i == 0
+                    && bound.modules.is_empty()
+                    && matches!(bound.places.as_slice(), [(place, _)] if place == imported_at);
+                if !itself {
+                    return None;
+                }
+            }
+            open = self.scopes[i].parent;
+        }
+        Some(of.clone())
+    }
+
     /// The class that the written type `name` at `at` means, as
     /// [`Self::class_at`] says it; also an interface of a script file.
     fn type_at(&self, name: &str, at: usize) -> Option<(Option<usize>, Vec<ModuleRef>)> {
         if self.objects.types.hides(name, at) {
             return None;
+        }
+        if let Some(of) = self.imported_type(name, at) {
+            return Some((None, vec![of]));
         }
         if let Some(found) = self.class_at(name, at) {
             return Some(found);
@@ -1334,11 +1424,48 @@ mod tests {
             "import B from './b'; class A extends B { f() { ~this.repo.run(); } }",
         ]);
         each("a.ts", "-", other);
+    }
+
+    #[test]
+    fn a_call_stored_by_one_name_takes_one_step_only() {
         check(
             "a.ts",
             "-",
             &[
+                "class A { b: Kit; f() { ~this.a!.b.run(); } }",
+                "class A { b: Kit; f() { ~this.a?.b!.run(); } }",
+                "function f(a: Kit) { ~a!.b!.run(); }",
+                "import type { Kit } from './kit';\nfunction f<Kit>(kit: Kit) { ~kit.run(); }",
+                "import type { Kit } from './kit';\nclass A<Kit> { repo: Kit; f() { ~this.repo.run(); } }",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_type_only_import_counts_for_a_written_type_only() {
+        check(
+            "a.ts",
+            "Kit?",
+            &[
                 "import type { Kit } from './kit';\nclass A { repo: Kit; f() { ~this.repo.run(); } }",
+                "import { type Kit } from './kit';\nfunction f(kit: Kit) { ~kit.run(); }",
+            ],
+        );
+        // The class has the name under which the module gives it.
+        check(
+            "a.ts",
+            "Other?",
+            &["import type { Other as Kit } from './kit';\nfunction f(kit: Kit) { ~kit.run(); }"],
+        );
+        check(
+            "a.ts",
+            "-",
+            &[
+                "import type { Kit } from './kit';\nclass A { repo = new Kit(); f() { ~this.repo.run(); } }",
+                "import type { Kit } from './kit';\nconst kit = new Kit();\n~kit.run();",
+                "import type { Kit } from './kit';\nfunction f(Kit, kit: Kit) { ~kit.run(); }",
+                "import type * as Kit from './kit';\nfunction f(kit: Kit) { ~kit.run(); }",
+                "function g() { import type { Kit } from './kit'; }\nfunction f(kit: Kit) { ~kit.run(); }",
             ],
         );
     }

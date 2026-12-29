@@ -202,7 +202,7 @@ export function generic<Kit>(x: Kit) { x.run(); }
 export function partial(x: Partial<Kit>) { x.run(); }
 "#;
 
-const TS_LINKS: [&str; 13] = [
+const TS_LINKS: [&str; 14] = [
     "app.ts:Assigned.go -> kit.ts:Kit.run",
     "app.ts:Below.go -> kit.ts:Kit.run",
     "app.ts:Declared.go -> kit.ts:Kit.run",
@@ -210,6 +210,7 @@ const TS_LINKS: [&str; 13] = [
     "app.ts:Param.go -> kit.ts:Kit.get",
     "app.ts:Passed.go -> kit.ts:Kit.run",
     "app.ts:Private.go -> kit.ts:Kit.get",
+    "app.ts:Typeonly.go -> kit.ts:Kit.run",
     "app.ts:abstractly -> runner.ts:Base.run",
     "app.ts:asserted -> kit.ts:Kit.get",
     "app.ts:chained -> kit.ts:Kit.get",
@@ -379,6 +380,154 @@ fn an_incremental_index_of_an_interface_links_as_a_full_one__slow() {
         (exported, &linked[..]),
     ] {
         write(&root, "runner.ts", content);
+        ledgerful(&root, &["index", "--incremental"]);
+        assert_eq!(links(&root), expected, "incremental: {content}");
+        ledgerful(&root, &["index", "--analyze-graph"]);
+        assert_eq!(links(&root), expected, "full: {content}");
+    }
+}
+
+/// Calls that are stored by the method name alone, on a sure field, on an unsure
+/// one and on a parameter.
+const BARE_TS: &str = r#"import { Kit } from './kit';
+
+export class Sure {
+  repo: Kit;
+  #own = new Kit();
+  optional() { this.repo?.run(); }
+  private_() { this.#own.run(); }
+}
+export function asserted(client: Kit) { client!.run(); }
+export class Unsure {
+  repo;
+  #own;
+  reset(x) { this.repo = x; this.#own = x; }
+  optional_unsure() { this.repo?.run(); }
+  private_unsure() { this.#own.run(); }
+}
+export function asserted_unsure(client) { client!.run(); }
+"#;
+
+#[test]
+#[allow(non_snake_case)]
+fn a_call_stored_by_its_method_name_goes_to_the_sure_class_first__slow() {
+    let (_tmp, root) = project(&[
+        ("kit.ts", KIT_TS),
+        ("other.ts", OTHER_TS),
+        ("app.ts", BARE_TS),
+    ]);
+    assert_eq!(
+        links(&root),
+        [
+            "app.ts:Sure.optional -> kit.ts:Kit.run",
+            "app.ts:Sure.private_ -> kit.ts:Kit.run",
+            "app.ts:asserted -> kit.ts:Kit.run",
+        ]
+    );
+    let stored = "SELECT s.qualified_name || ' ' || e.unresolved_callee || ' ' \
+                         || e.resolution_status \
+                  FROM structural_edges e \
+                  JOIN project_symbols s ON s.id = e.caller_symbol_id \
+                  WHERE e.unresolved_callee = 'run'";
+    assert_eq!(
+        rows(&root, stored),
+        [
+            "Unsure.optional_unsure run AMBIGUOUS",
+            "Unsure.private_unsure run AMBIGUOUS",
+            "asserted_unsure run AMBIGUOUS",
+        ]
+    );
+}
+
+/// With one method of the name, a call that is stored by it keeps the link by
+/// name where the class is not sure.
+#[test]
+#[allow(non_snake_case)]
+fn a_call_stored_by_its_method_name_keeps_the_answer_by_name__slow() {
+    let unrelated = "export class Unrelated { run() {} }\n";
+    let app = "import { External } from 'outside';\n\
+        export class Use {\n\
+        repo: External;\n\
+        #own: External;\n\
+        optional() { this.repo?.run(); }\n\
+        private_() { this.#own.run(); }\n\
+        }\n\
+        export function asserted(client: External) { client!.run(); }\n";
+    let (_tmp, root) = project(&[("kit.ts", unrelated), ("app.ts", app)]);
+    assert_eq!(
+        links(&root),
+        [
+            "app.ts:Use.optional -> kit.ts:Unrelated.run",
+            "app.ts:Use.private_ -> kit.ts:Unrelated.run",
+            "app.ts:asserted -> kit.ts:Unrelated.run",
+        ]
+    );
+}
+
+/// Every way to import or pass on a name as a type only.
+const TYPED_TS: &str = r#"import type { Kit } from './kit';
+import { type Other } from './other';
+import type Main from './main';
+import type { Kit as Passed, Own, Face } from './barrel';
+
+export function named(a: Kit) { a.run(); }
+export function inline(b: Other) { b.run(); }
+export function by_default(c: Main) { c.run(); }
+export function passed(d: Passed) { d.run(); }
+export function own(e: Own) { e.run(); }
+export function face(f: Face) { f.run(); }
+export function value() { const g = new Kit(); g.run(); }
+"#;
+
+const MAIN_TS: &str = "export default class Main {\n  run() {}\n}\n";
+
+const BARREL_TS: &str = "import type { Kit as Taken } from './kit';\n\
+    export { Taken as Kit };\n\
+    class Local { run() {} }\n\
+    export type { Local as Own };\n\
+    export type { Runner as Face } from './runner';\n";
+
+#[test]
+#[allow(non_snake_case)]
+fn a_type_only_import_counts_for_a_written_type_only__slow() {
+    let (_tmp, root) = project(&[
+        ("kit.ts", KIT_TS),
+        ("other.ts", OTHER_TS),
+        ("main.ts", MAIN_TS),
+        ("runner.ts", RUNNER_TS),
+        ("barrel.ts", BARREL_TS),
+        ("app.ts", TYPED_TS),
+    ]);
+    assert_eq!(
+        links(&root),
+        [
+            "app.ts:by_default -> main.ts:Main.run",
+            "app.ts:face -> runner.ts:Runner.run",
+            "app.ts:inline -> other.ts:Other.run",
+            "app.ts:named -> kit.ts:Kit.run",
+            "app.ts:own -> barrel.ts:Local.run",
+            "app.ts:passed -> kit.ts:Kit.run",
+        ]
+    );
+}
+
+/// The only import of the class file is `import type`.
+#[test]
+#[allow(non_snake_case)]
+fn an_incremental_index_follows_a_type_only_import__slow() {
+    let app = "import type { Kit } from './kit';\n\
+        export function go(kit: Kit) { kit.run(); }\n";
+    let without = "export class Kit {\n  stop() {}\n}\n";
+    let linked = ["app.ts:go -> kit.ts:Kit.run"];
+    let (_tmp, root) = project(&[("kit.ts", without), ("app.ts", app), ("other.ts", OTHER_TS)]);
+    assert_eq!(links(&root), Vec::<String>::new());
+
+    for (content, expected) in [
+        (KIT_TS, &linked[..]),
+        (without, &[][..]),
+        (KIT_TS, &linked[..]),
+    ] {
+        write(&root, "kit.ts", content);
         ledgerful(&root, &["index", "--incremental"]);
         assert_eq!(links(&root), expected, "incremental: {content}");
         ledgerful(&root, &["index", "--analyze-graph"]);

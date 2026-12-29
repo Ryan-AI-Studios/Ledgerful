@@ -342,25 +342,22 @@ impl<'c> Receivers<'c> {
             .as_ref()?;
         let span = (at, at + text.len());
         let receiver = scopes.objects.receivers.get(&span).copied();
-        let mut made = match receiver {
+        match receiver {
             Some(fields::Receiver::Field { class, name }) => {
-                self.on_field(scopes, class, name, method)?
+                self.on_field(scopes, class, name, method)
             }
-            Some(fields::Receiver::Name(name)) => self.on_variable(scopes, name, at, method)?,
+            Some(fields::Receiver::Name(name)) => self.on_variable(scopes, name, at, method),
             None => match (self_field, variable) {
-                (Some(field), _) => self.on_self_field(scopes, at, field, method)?,
-                (None, Some(variable)) => self.on_variable(scopes, variable, at, method)?,
+                (Some(field), _) => self.on_self_field(scopes, at, field, method),
+                (None, Some(variable)) => self.on_variable(scopes, variable, at, method),
                 (None, None) if python && bare => {
                     let &(class, made_at) = scopes.objects.calls.get(&span)?;
                     let found = scopes.class_at(class, made_at)?;
-                    return self.method_on(scopes, class, found, made_at, method);
+                    self.method_on(scopes, class, found, made_at, method)
                 }
-                (None, None) => return None,
+                (None, None) => None,
             },
-        };
-        // A callee of one name can already be linked by it.
-        made.late = bare;
-        Some(made)
+        }
     }
 
     /// The call of `method` on the object that the variable `name` holds at `at`.
@@ -419,7 +416,6 @@ impl<'c> Receivers<'c> {
             above: None,
             from,
             typed: false,
-            late: false,
             otherwise: None,
         };
         if let Some(declared_at) = declared_at {
@@ -1689,6 +1685,7 @@ fn import_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
     // `import type * as ns` gives no value.
     let mut cursor = node.walk();
     if node.children(&mut cursor).any(|part| part.kind() == "type") {
+        fields::type_statement(walk, node, scope);
         return;
     }
     let source = node
@@ -1736,7 +1733,13 @@ fn import_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                             Some(module) if !is_type => {
                                 walk.member(scope, bound, (module, text(name, content)), at);
                             }
-                            _ => walk.bind(scope, bound, To::Other, at),
+                            _ => {
+                                if let Some(module) = source {
+                                    let of = (module, text(name, content));
+                                    fields::type_import(walk, scope, bound, of, at);
+                                }
+                                walk.bind(scope, bound, To::Other, at);
+                            }
                         }
                     }
                 }

@@ -47,9 +47,6 @@ pub struct Made {
     /// The class comes from a written type, so an interface is followed too
     /// (0847).
     pub(crate) typed: bool,
-    /// The callee is one name, which other rules can link: this counts only
-    /// when they leave the call unresolved (0847).
-    pub(crate) late: bool,
     /// What to try when this gives no method: the written type behind the call
     /// of a function (0847).
     pub(crate) otherwise: Option<Box<Made>>,
@@ -254,12 +251,18 @@ impl<'a> Search<'_, 'a> {
             return Answer::Nothing;
         }
         let mut answer = Answer::Nothing;
-        // An interface is no value, so it has a row of its own. A written type
-        // means it also where a value has the name.
+        // What is a type only has a row of its own. A written type means it
+        // also where a value has the name.
         if self.written
-            && let Some(local) = self.row(file_id, &format!("{GIVEN_TYPE}{name}"))
+            && let Some(line) = self.row(file_id, &format!("{GIVEN_TYPE}{name}"))
         {
-            return self.method_in(file_id, local, method);
+            return match line.split('\t').collect::<Vec<_>>().as_slice() {
+                ["from", module, member] => match self.file_of(file_id, module) {
+                    Some(file) => self.method_given(file, member, method, depth + 1),
+                    None => self.outside(),
+                },
+                _ => self.method_in(file_id, line, method),
+            };
         }
         let Some(rows) = self.row(file_id, &format!("{GIVEN_NAME}{name}")) else {
             if name == "default" {

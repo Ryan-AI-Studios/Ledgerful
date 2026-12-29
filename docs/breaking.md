@@ -31,11 +31,12 @@ In JavaScript and TypeScript, after `Card.Header = Header;` a `<Card.Header />`,
 
 ### A method called on a field or a typed parameter names its class (0847)
 
-In Python, `self.db.fetch()` after `self.db = Database()` is now linked to `Database.fetch`. So is `this.repo.save()` in TypeScript and JavaScript after `private repo: Repo` or `this.repo = new Repo()`, and `client.get()` on a parameter or variable with a written type in Python and TypeScript. Before, these calls were stored `UNRESOLVED`, so a changed method did not name these callers.
+In Python, `self.db.fetch()` after `self.db = Database()` is now linked to `Database.fetch`. So is `this.repo.save()` in TypeScript and JavaScript after `private repo: Repo` or `this.repo = new Repo()`, and `client.get()` on a parameter or variable with a written type in Python and TypeScript. Before, these calls had no sure target, so a changed method could miss these callers.
 
 - A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
 - A written type of an interface, a `Protocol` or an abstract class links to the method of that type, not to the methods of the classes that implement it.
-- Only calls that were `UNRESOLVED` change. Calls stored by the method name alone, such as `this.repo?.save()` and `client!.get()`, often are linked by that name already and stay as they were.
+- A call that is stored with its object, such as `this.repo.save`, changes only when it was `UNRESOLVED`. `this.#repo.save()`, `this.repo?.save()`, `this.repo!.save()` and `client!.get()` are stored by the method name alone. With a sure class they now go to its method, also when they were linked by name to another method or were `AMBIGUOUS`. So another method can lose callers. Without a sure class they keep the answer by name.
+- `import type` and `{ type Kit }` count for a written type only.
 - `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
 
 What is linked and what is not: `docs/Call-Resolution.md`, "A method called on a field or a typed name".
