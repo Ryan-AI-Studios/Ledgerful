@@ -355,16 +355,16 @@ A method that only a base class of `X` has is not found this way; inside a class
 [`this.name()`](#thisname-and-supername-0816). An `import` that leads to a file without the
 method, or to a package, leaves `X.name()` unlinked; after a `require` the next rule holds.
 
-Without such a name the only method of the project with the name is meant:
-`expression.name()` goes to the only method `name`, `X.name()` to the only `X.name`. Not
-when `name` is one that arrays, strings, maps, promises or other built-ins have too, such as
-`push`, `get`, `join` or `then` (the list is in `src/index/std_methods.rs`):
-`parts.map(..).join()` is no call of a method `join` of the project. This leaves out true
-calls of such a method on a value, as in `makeList().push(x)`. `X.push()` still counts when a
-module gives `X` in a form that is not followed: `const X = require('./x') || {}`, or a file
-that passes it on in such a form, `module.exports = { ...models }` or
-`module.exports = require('./x')`. `require('./file').name()`
-still goes to a method of that file.
+Without such a name, and in Python without a sure class and method of `Kit().name()` (0845,
+below), the only method of the project with the name is meant: `expression.name()` goes to
+the only method `name`, `X.name()` to the only `X.name`. Not when `name` is one that arrays,
+strings, maps, promises or other built-ins have too, such as `push`, `get`, `join` or `then`
+(the list is in `src/index/std_methods.rs`): `parts.map(..).join()` is no call of a method
+`join` of the project. This leaves out true calls of such a method on a value, as in
+`makeList().push(x)`. `X.push()` still counts when a module gives `X` in a form that is not
+followed: `const X = require('./x') || {}`, or a file that passes it on in such a form,
+`module.exports = { ...models }` or `module.exports = require('./x')`.
+`require('./file').name()` still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of
 its name has no known target, or stands outside the functions that have a name.
@@ -408,8 +408,10 @@ by them:
   as the two share one entry in the index;
 - in Python a property, a nested class or a name that the body or a method gives a value
   (`self.run = ..`); a class with a written `metaclass=`, or with a decorator other than
-  `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final`
-  or `typing.final`;
+  `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`,
+  `final` or `typing.final`, itself or on the base in the file that has the method; a class
+  that closes `self.name()` as a whole, as with `__getattribute__`
+  ([below](#selfname-clsname-and-supername-in-python-0823));
 - a `Kit` that is a parameter or a local, in Python a `Kit` that is a function, or a Python
   class whose name the module binds again;
 - `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories;
@@ -417,10 +419,12 @@ by them:
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
 
-Not seen: `setattr`, `Object.assign`, `Object.defineProperty`, a Python `type Kit = ..`
-alias, a `__new__` that returns another object, and a prototype method of an imported class
-that another file replaces, or that the calling file replaces through an alias. A class with
-`__new__` keeps its link, as most of them, such as singletons, return their own.
+Not seen: `setattr`, `Object.assign`, `Object.defineProperty`, `Kit.prototype['run'] = ..`,
+a Python `type Kit = ..` alias, a `__new__` that returns another object, a prototype method
+of an imported class that another file replaces, or that the calling file replaces through
+an alias, and a Python class whose own file binds its name again by `:=` or `except .. as`,
+for a file that imports it. A class with `__new__` keeps its link, as most of them, such as
+singletons, return their own.
 
 `Kit().run()` in Python keeps the answer that it had before when its class or method is not
 sure; that rule goes by the name `run` alone.

@@ -177,6 +177,9 @@ enum Kind {
 struct Scope<'c> {
     start: usize,
     end: usize,
+    /// Where the body of a function of Python starts. What stands before it, such
+    /// as a default value, runs where the function is written (0845).
+    body: usize,
     parent: Option<usize>,
     kind: Kind,
     names: HashMap<&'c str, Name>,
@@ -185,6 +188,14 @@ struct Scope<'c> {
     nonlocals: HashSet<&'c str>,
     /// `a` and `a.b` of `import a.b`.
     dotted: HashSet<&'c str>,
+}
+
+impl Scope<'_> {
+    /// Whether the code at `at` runs when a function is called, and not where the
+    /// function is written.
+    fn runs_later(&self, at: usize) -> bool {
+        self.kind == Kind::Function && at >= self.body
+    }
 }
 
 /// A binding as it is found: the scope, the name, what and where.
@@ -523,18 +534,18 @@ impl<'c> Receivers<'c> {
 impl<'c> Scopes<'c> {
     /// The class and the place of the construction that the variable `name`
     /// surely holds at `at`: its nearest binding is that construction and the
-    /// only binding of its scope (0845). A class body of Python is not read.
+    /// only binding of its scope (0845). A class body of Python is not read, and
+    /// for code that runs there a name of it hides the ones around it.
     fn variable(&self, name: &str, at: usize) -> Option<(&'c str, usize)> {
         if self.objects.dropped.contains(name) || (!self.python && self.reassigned.contains(name)) {
             return None;
         }
-        let first = self.innermost(at);
-        let mut open = first;
+        let mut open = self.innermost(at);
         let mut in_function = false;
         while let Some(i) = open {
             let scope = &self.scopes[i];
             if self.python && scope.kind == Kind::Class {
-                if first == Some(i) && scope.names.contains_key(name) {
+                if !in_function && scope.names.contains_key(name) {
                     return None;
                 }
             } else if let Some((&key, bound)) = scope.names.get_key_value(name) {
@@ -547,7 +558,7 @@ impl<'c> Scopes<'c> {
                 let before = in_function || made.at < at;
                 return (only && before).then_some((made.class, made.made_at));
             }
-            in_function |= scope.kind == Kind::Function;
+            in_function |= scope.runs_later(at);
             open = scope.parent;
         }
         None
@@ -562,15 +573,18 @@ impl<'c> Scopes<'c> {
         }
         let first = self.innermost(at);
         let mut open = first;
+        let mut in_function = false;
         while let Some(i) = open {
             let scope = &self.scopes[i];
             if self.python && i != 0 && scope.globals.contains(name) {
                 open = Some(0);
                 continue;
             }
-            if (scope.kind != Kind::Class || first == Some(i))
-                && let Some(bound) = scope.names.get(name)
-            {
+            let around = scope.kind == Kind::Class && first != Some(i);
+            if around && !in_function && scope.names.contains_key(name) {
+                return None;
+            }
+            if !around && let Some(bound) = scope.names.get(name) {
                 if !bound.modules.is_empty() {
                     let from = self.find(name, at);
                     return (!from.is_empty()).then_some((None, from));
@@ -588,6 +602,7 @@ impl<'c> Scopes<'c> {
                 let declared_at = bound.places.first().filter(|_| own)?.0;
                 return Some((Some(declared_at), Vec::new()));
             }
+            in_function |= scope.runs_later(at);
             open = scope.parent;
         }
         None
@@ -747,6 +762,7 @@ impl<'c> Walk<'c> {
         self.scopes.push(Scope {
             start: node.start_byte(),
             end: node.end_byte(),
+            body: node.start_byte(),
             parent,
             kind,
             names: HashMap::new(),
@@ -968,6 +984,9 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     walk.bind(scope, text(name, content), To::Other, at);
                 }
                 inside = walk.open(node, Some(scope), Kind::Function);
+                if let Some(body) = node.child_by_field_name("body") {
+                    walk.scopes[inside].body = body.start_byte();
+                }
                 if let Some(parameters) = node.child_by_field_name("parameters") {
                     let names = parameter_names(parameters, content);
                     walk.others(inside, names, at);
@@ -2074,6 +2093,33 @@ mod tests {
         ] {
             assert_eq!(held("a.ts", content), "-", "{content}");
         }
+    }
+
+    /// A default value and the names of a comprehension in a class body (0845).
+    #[test]
+    fn code_that_runs_in_a_class_body_of_python() {
+        let top = "kit = Kit()\nclass C:\n    kit = Other()\n";
+        for (code, expected) in [
+            ("    def f(self, x=@kit.run()):\n        pass\n", "-"),
+            ("    def f(self) -> @kit.run():\n        pass\n", "-"),
+            ("    f = lambda x=@kit.run(): x\n", "-"),
+            ("    xs = [x for x in @kit.run()]\n", "-"),
+            ("    def f(self):\n        @kit.run()\n", "Kit"),
+            ("    f = lambda: @kit.run()\n", "Kit"),
+        ] {
+            assert_eq!(held("a.py", &format!("{top}{code}")), expected, "{code}");
+        }
+        // Where the class body has no such name, and the object is made before.
+        let plain = "class C:\n    def f(self, x=@kit.run()):\n        pass\n";
+        assert_eq!(held("a.py", &format!("kit = Kit()\n{plain}")), "Kit");
+        assert_eq!(held("a.py", &format!("{plain}kit = Kit()\n")), "-");
+        let local = "class Kit:\n    pass\nclass C:\n    Kit = other\n";
+        assert!(!own_class(&format!(
+            "{local}    def f(x=@Kit()):\n        pass\n"
+        )));
+        assert!(own_class(&format!(
+            "{local}    def f(x):\n        @Kit()\n"
+        )));
     }
 
     /// Whether `Kit` at `@` is surely a class that the file declares (0845).

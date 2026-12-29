@@ -31,7 +31,7 @@ In JavaScript and TypeScript, after `Card.Header = Header;` a `<Card.Header />`,
 
 ### A method called on a variable names its class (0845)
 
-In TypeScript, JavaScript and Python, `kit.run()` after `kit = new Kit()` or `kit = Kit()` is now linked to `Kit.run`, and so is Python's `Kit().run()`. Before, such a call was stored as `kit.run` `UNRESOLVED`, and a change of `Kit.run` named no caller.
+In TypeScript, JavaScript and Python, `kit.run()` after `kit = new Kit()` or `kit = Kit()` is now linked to `Kit.run`, and so is Python's `Kit().run()`. Before, `kit.run()` was stored as `kit.run` `UNRESOLVED`, and `Kit().run()` as `run`, linked by that name alone, so a change of `Kit.run` could miss its callers.
 
 - A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
 - A Python `Kit().run()` that was `AMBIGUOUS`, or linked to another `run`, now goes to the `run` of `Kit`.
