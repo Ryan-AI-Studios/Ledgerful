@@ -149,8 +149,8 @@ that did would stop every commit and push for good. It still fails on a damaged
 local entry.
 
 A `PEER` entry without a signature, or without its author and signature version
-(see below), is not checked and is not a failure. The last line of the check
-says how many entries were not checked and why. The local rules
+(see below), is not checked and is not a failure. A check that
+finds no damage ends with how many entries were not checked and why. The local rules
 (`require_signing`, `min_sig_version`, pinned keys) are not applied to synced
 entries. `policy check` and `ledger re-sign` judge local entries
 only.

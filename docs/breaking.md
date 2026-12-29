@@ -23,7 +23,7 @@ This document tracks dependency and project-level compatibility concerns for the
 - A `PEER` entry whose stored values no longer match its signature now makes `verify --signatures` (also with `--chain` or `--json`) fail with exit code 1. Before, it was skipped and the command said that all signatures passed. This machine cannot sign the entry again; compare it with the entry on the device it came from.
 - `ledger status --verify-signatures`, which the Git hooks that `init` installs run, names such an entry but does not fail on it and no longer says that all signatures passed. It still fails on a damaged local entry.
 - In the summary line and in `--json`, a synced entry that verifies now counts as `valid`, not as `federated-skip` / `federatedSkip`. That number is now the entries that were not checked.
-- When entries were not checked, the last line no longer says `All signature validations passed successfully!`. It says how many and why.
+- When entries were not checked, a run that finds no damage no longer says `All signature validations passed successfully!`. It says how many and why.
 - A ledger with local entries only gives the same output as before.
 
 ### A changed `.gitignore` no longer stops the fast check on Go, Python, Node and Deno projects (0840)

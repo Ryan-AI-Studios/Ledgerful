@@ -57,7 +57,7 @@ fn check_and_report_foreign(
     let short: String = entry.tx_id.chars().take(8).collect();
     match check {
         ForeignCheck::Verified => {
-            tracing::debug!(target: "cli_summary", "  [VALID (synced)] TX {}", short);
+            tracing::debug!(target: "cli_summary", "  [VALID (synced)] TX {}", short.escape_debug());
             SigEntryClass::Valid
         }
         ForeignCheck::Damaged => {
