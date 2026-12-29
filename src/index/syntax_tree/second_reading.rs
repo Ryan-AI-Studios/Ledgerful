@@ -116,8 +116,10 @@ fn same_shape(text: &[u8], other: &[u8]) -> bool {
 struct Fault {
     start: usize,
     end: usize,
-    /// The kind of the node above it.
-    parent: &'static str,
+    /// Directly in a string.
+    in_string: bool,
+    /// Directly in a JSX element.
+    in_element: bool,
     in_type_parameters: bool,
 }
 
@@ -131,7 +133,8 @@ fn faults(tree: &Tree) -> Vec<Fault> {
             found.push(Fault {
                 start: node.start_byte(),
                 end: node.end_byte(),
-                parent,
+                in_string: parent == "string",
+                in_element: parent == "jsx_element",
                 in_type_parameters: inside,
             });
             continue;
@@ -465,7 +468,8 @@ impl Rewrite<'_> {
         let whole = [Fault {
             start: 0,
             end: text.len(),
-            parent: "",
+            in_string: false,
+            in_element: false,
             in_type_parameters: false,
         }];
         let faults = if reach == Reach::Text {
@@ -492,10 +496,10 @@ impl Rewrite<'_> {
                 // `&&` and `&=` are code, unless the error is in an element.
                 let operator = self.byte_before(at) == Some(b'&')
                     || matches!(self.byte(at + 1), Some(b'&' | b'='));
-                if operator && reach == Reach::Errors && fault.parent != "jsx_element" {
+                if operator && reach == Reach::Errors && !fault.in_element {
                     continue;
                 }
-                if fault.parent != "string" {
+                if !fault.in_string {
                     let marks = marks.get_or_insert_with(|| {
                         text.iter()
                             .enumerate()
