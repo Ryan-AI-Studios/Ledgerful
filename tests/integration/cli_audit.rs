@@ -339,6 +339,15 @@ fn audit_history_no_check_rows_are_not_pass() {
     );
     assert!(!human.contains("SECRET"), "{human}");
     assert!(!human.contains("No history yet."), "{human}");
+    let (hidden, _, code) = run_bin(root, &["ledger", "audit", "--limit", "0"]);
+    assert_eq!(code, 0, "{hidden}");
+    assert!(!hidden.contains("No history yet."), "{hidden}");
+    // Files, hotspots, CI runs and entries.
+    assert_eq!(
+        hidden.matches("Not shown (limit 0).").count(),
+        4,
+        "{hidden}"
+    );
     let old_at = human.find("NO CHECKS (unknown)").expect(&human);
     let pass_at = human.find("PASS").expect(&human);
     let new_at = human.find("NO CHECKS (documents-only)").expect(&human);

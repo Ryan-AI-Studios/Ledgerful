@@ -547,16 +547,35 @@ mod cfg_test_modules {
     }
 }
 
+/// `NAME=value` of a comment that is a setting switched off: only `#` and blanks
+/// stand before the name, and the name is in capitals with `=` right behind it.
+/// So neither prose nor an example inside a sentence is one.
+fn commented_setting(comment: &str) -> Option<&str> {
+    let setting = comment.trim_start_matches('#').trim_start();
+    let (name, _) = setting.split_once('=')?;
+    let name = name.strip_prefix("export ").unwrap_or(name);
+    let is_name = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    is_name.then_some(setting)
+}
+
 pub struct EnvSchemaExtractor;
 
 impl EnvSchemaExtractor {
+    /// `# NAME=value` declares an optional name (0834). A name that has a line
+    /// of its own as well, or several such comments, gets one declaration.
     pub fn extract_from_dotenv(content: &str) -> Vec<EnvDeclaration> {
-        let mut declarations = Vec::new();
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
+        let mut declarations: Vec<EnvDeclaration> = Vec::new();
+        let (comments, lines): (Vec<&str>, Vec<&str>) = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .partition(|line| line.starts_with('#'));
+        let plain_lines = lines.len();
+        let optional = comments.into_iter().filter_map(commented_setting);
+        for (number, trimmed) in lines.into_iter().chain(optional).enumerate() {
             if let Some(eq_pos) = trimmed.find('=') {
                 let key = trimmed[..eq_pos]
                     .trim()
@@ -569,7 +588,9 @@ impl EnvSchemaExtractor {
                     .trim_matches('"')
                     .trim_matches('\'')
                     .to_string();
-                if key.is_empty() {
+                if key.is_empty()
+                    || (number >= plain_lines && declarations.iter().any(|d| d.var_name == key))
+                {
                     continue;
                 }
                 let default_value_redacted = if value.is_empty() {
@@ -1205,6 +1226,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_setting_in_a_comment_is_declared_once() {
+        let names = |content: &str| -> Vec<String> {
+            EnvSchemaExtractor::extract_from_dotenv(content)
+                .into_iter()
+                .map(|d| d.var_name)
+                .collect()
+        };
+        for line in [
+            "# API_URL=",
+            "#API_URL=https://example.test",
+            "  ## export API_URL=x",
+            "# API_URL=a\n# API_URL=b",
+            "# API_URL=a\nAPI_URL=b",
+            "API_URL=b\r\n# API_URL=a\r\n",
+        ] {
+            assert_eq!(names(line), ["API_URL"], "{line}");
+        }
+        for line in [
+            "# Set API_URL=x to use another server",
+            "# API_URL is optional",
+            "# API_URL = x",
+            "# url=x",
+            "# ======",
+            "# https://example.test/?A=1",
+            "# 1A=x",
+        ] {
+            assert!(names(line).is_empty(), "{line}");
+        }
+        let kept = EnvSchemaExtractor::extract_from_dotenv("# API_URL=a\nAPI_URL=\n");
+        assert_eq!(
+            kept[0].default_value_redacted.as_deref(),
+            Some(EMPTY_DEFAULT)
+        );
     }
 
     #[test]

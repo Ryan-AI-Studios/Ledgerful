@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A setting that is commented out in `.env.example` is declared (0834)
+
+`# NAME=value` in `.env.example` is the usual way to list an optional setting. It now declares `NAME`, so `config schema` lists it, and a change that reads it no longer gives `New environment variable dependency: NAME` but a line that ends with `, declared: NAME`. The name must be in capitals with `=` right behind it, and only `#` and blanks may stand before it. `config schema` shows the new names after the next index run. `ledger audit --limit 0` says `Not shown (limit 0).` where it said `None.` or `No history yet.`; its JSON is unchanged.
+
 ### Script tests count without a named function (0833)
 
 A test file in JavaScript or TypeScript that uses a function outside any named function, such as in the callback of `test(..)`, is now a test of that function and of its file. So `mappedCount` and `fileMappedCount` of `testCoverage` and `testGaps` can be higher, `unmapped` shorter, and a status that was `empty_mapping` can be `available`. Such a link has the kind `FILE_USE` and names no test. In `blast.testHints` it is the bare file path, without `::`. In `testCoverage[].coveringTests` of the impact report `testSymbol` is left out. In `tests --json` its `test` is the file path, and `location.symbol` and `selector` are left out. A reader that needs these fields must allow for their absence. `verify` can predict such a test file and can add the commands of a rule that matches its path. It does not select tests by these links. `dead-code` and `index --check` count them too. The structural note of the test gaps names `FILE_USE`, so a tool that matches the whole note must be updated. A library caller finds `MappedTest.symbol` and `CoveringTest.test_symbol` as `Option<String>`. `schemaVersion` is unchanged and no index rebuild is needed.

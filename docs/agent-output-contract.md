@@ -2316,7 +2316,8 @@ Signature deltas and runtime usage deltas compare with the same version.
   is now, also when the index is behind or does not hold the file. The index
   answers only when the file cannot be read, and on prospective runs. A deleted
   file has no names.
-  `.env.example` also counts as it is on disk now; without it, and on prospective
+  `.env.example` also counts as it is on disk now, and a setting that is switched off
+  there (`# NAME=value`) is declared too (0834); without it, and on prospective
   runs, the index says what is declared. A declared name has no `envVarDeps`
   entry.
 - `New environment variable dependency: {name}` means the previous version of a
