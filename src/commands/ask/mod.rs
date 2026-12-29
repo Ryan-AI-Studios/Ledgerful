@@ -10,7 +10,8 @@ pub(crate) mod render;
 // Re-export the public API surface so existing `crate::commands::ask::*`
 // import paths keep working after the split.
 pub(crate) use backend::{
-    AnswersFrom, answers_from, asks_local_server, listed_cloud_ready, listed_local_address,
+    AnswersFrom, answers_from, asks_local_server, cloud_arm_answers, cloud_that_answers,
+    listed_cloud_ready, listed_cloud_refused, listed_local_address, listed_local_entry,
     listed_name, listed_providers,
 };
 pub use backend::{

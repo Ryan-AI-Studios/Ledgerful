@@ -1,6 +1,7 @@
 pub mod args;
 pub mod category_parser;
 pub mod dispatch;
+pub mod free_text;
 
 pub use args::*;
 pub use category_parser::{CATEGORY_LONG_HELP, CategoryValueParser};
@@ -2104,5 +2105,59 @@ mod tests {
             ),
             other => panic!("expected Security, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn ledger_free_text_may_begin_with_a_dash() {
+        on_large_stack(|| {
+            for text in ["--paths y", "-1 is returned", "--paths", "-x"] {
+                let cli = Cli::try_parse_from([
+                    "ledgerful",
+                    "ledger",
+                    "start",
+                    "x",
+                    "--category",
+                    "FEATURE",
+                    "--message",
+                    text,
+                ])
+                .expect(text);
+                match cli.command {
+                    Commands::Ledger {
+                        command: LedgerCommands::Start { message, .. },
+                    } => assert_eq!(message, text),
+                    other => panic!("expected ledger start, got {other:?}"),
+                }
+            }
+            let parsed = Cli::try_parse_from([
+                "ledgerful",
+                "ledger",
+                "commit",
+                "--summary",
+                "--limit 0 works",
+                "--reason",
+                "--message is text",
+            ]);
+            assert!(parsed.is_ok(), "{parsed:?}");
+        });
+    }
+
+    #[test]
+    fn ledger_free_text_that_was_forgotten_is_an_error() {
+        on_large_stack(|| {
+            let cases: [&[&str]; 7] = [
+                &["start", "x", "--message", "--category", "FEATURE"],
+                &["commit", "--summary", "s", "--reason", "--breaking"],
+                &["commit", "--summary", "--reason", "r"],
+                &["rollback", "--reason", "--"],
+                &["reconcile", "--reason", "--all"],
+                &["note", "x", "--message", "-m"],
+                &["adr", "review", "x", "--message", "--help"],
+            ];
+            for case in cases {
+                let args = ["ledgerful", "ledger"].iter().chain(case);
+                assert!(Cli::try_parse_from(args).is_err(), "{case:?}");
+            }
+        });
     }
 }

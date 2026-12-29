@@ -28,6 +28,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `init` names Python and Go under `Detected Stack` when their project files stand in the root. Before, such a project read `None (Neutral)`. What `verify` plans is the same
+- `doctor` shows the host of the model address also without a scheme (`box:9`), with `HTTP://` and for IPv6 (`[::1]`). Before, it could show `127.0.0.1` or `[`. An address without a readable host is said to have none
+- `doctor` says when the cloud service that would answer may not be asked, and by what: `Gemini (Cloud, not asked here: LEDGERFUL_NO_NETWORK)`
+- `doctor` no longer reads `Completion Model: Not configured` when a local server of the project's provider list or a cloud service answers
+- `ledger audit --limit 0` says `Not shown (--limit 0).` for its lists, instead of `None.` and `No history yet.`
+- The text options of the `ledger` commands (`--message`, `--summary`, `--reason`, `--git-message`) take text that begins with `-`
 - In JavaScript and TypeScript a call such as `[1, 2].join(', ')` or `rows.map(f).filter(g)` is no longer linked to a class of the project that happens to have the only method `join` or `filter`. So `change-context` and impact no longer list callers that do not exist. A method with the name of a built-in one is linked when the code names its class: `List.from()`, `new List().push(1)`. `dead-code` does not call a script method unused when an unlinked `x.name()` can be a call of it
 - In JavaScript and TypeScript the function of `module.exports = function () {}`, `= (a) => a` or `= function load() {}` is now in the index, so search, `change-context` and the calls in its body see it. It goes by its own name or `default`. A call of the module as a value is now linked, whatever the caller calls it: `const x = require('./lib/load'); x()`, `import x from './lib/load'`, `require('./lib/load')()`, `new x()`, `<X />` and a handed-over `x`, also for `module.exports = load;` with a declared function. Before, such a call was not linked, or only when the names matched. Run `ledgerful index --analyze-graph` to read the script files again and rebuild the call graph
 - A Rust function that only a serde or clap attribute names, such as `#[serde(default = "default_port")]` or `#[arg(value_parser = parse_level)]`, now counts as used. Before, `dead-code` could name it as unused and a change of it listed no one who uses it. Only a sure target of the project counts. Run `ledgerful index --analyze-graph` to rebuild the call graph

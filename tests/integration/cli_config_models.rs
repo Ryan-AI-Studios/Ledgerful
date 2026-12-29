@@ -397,6 +397,20 @@ fn doctor_names_a_server_without_a_model_name() {
         "{shown}"
     );
 
+    // A server named only in the provider list is named and probed.
+    std::fs::write(
+        &config,
+        "[[ask.providers.priority]]\nbackend = \"local\"\nbase_url = \"http://127.0.0.1:9\"\n",
+    )
+    .expect("write config");
+    let shown = combined(&run(&fx, &["doctor"]));
+    assert!(
+        !shown.contains("Completion Model:    Not configured"),
+        "{shown}"
+    );
+    let shown = combined(&run(&fx, &["doctor", "--json"]));
+    assert!(!shown.contains("completion-not-configured"), "{shown}");
+
     // With only a Gemini key `ask` does not use that server.
     let probe = ConnProbe::start();
     std::fs::write(
@@ -412,9 +426,50 @@ fn doctor_names_a_server_without_a_model_name() {
         .expect("spawn doctor");
     let shown = combined(&out);
     assert!(
-        shown.contains("Completion Model:    Not configured"),
+        shown.contains("Completion Model:    Gemini (Cloud, not probed)"),
         "{shown}"
     );
+}
+
+/// 0830: a cloud service that may not be asked is said to be so, and by what.
+#[test]
+fn doctor_says_why_the_chosen_cloud_is_not_asked() {
+    let fx = fixture("");
+    let config = fx.root.join(".ledgerful/config.toml");
+    let gemini: &[(&str, &str)] = &[("GEMINI_API_KEY", "test-key-not-real")];
+    let openrouter: &[(&str, &str)] = &[
+        ("OPENROUTER_API_KEY", "test-key-not-real"),
+        ("OPENROUTER_MODEL", "my-model"),
+    ];
+    let listed = "[[ask.providers.priority]]\nbackend = \"gemini\"\n";
+    for (project, keys, service) in [
+        ("", gemini, "Gemini (Cloud, not asked here: "),
+        ("", openrouter, "OpenRouter (Cloud, not asked here: "),
+        (listed, gemini, "(cloud not asked here: "),
+    ] {
+        std::fs::write(&config, project).expect("write config");
+        for (name, value, by) in [
+            (
+                "LEDGERFUL_CLOUD_POLICY",
+                "forbidden",
+                "LEDGERFUL_CLOUD_POLICY=forbidden",
+            ),
+            ("LEDGERFUL_NO_NETWORK", "1", "LEDGERFUL_NO_NETWORK"),
+        ] {
+            let out = ledgerful(&fx)
+                .arg("doctor")
+                .envs(keys.iter().copied())
+                .env(name, value)
+                .output()
+                .expect("spawn doctor");
+            let shown = combined(&out);
+            assert!(shown.contains(&format!("{service}{by})")), "{shown}");
+            assert!(
+                shown.contains("Completion Model:    Not configured"),
+                "{shown}"
+            );
+        }
+    }
 }
 
 /// 0757: without any model, the advice is not another `--backend` that fails.

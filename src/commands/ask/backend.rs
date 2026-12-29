@@ -3,6 +3,7 @@ use crate::config::machine::AnswersMode;
 use crate::config::model::Config;
 use crate::config::model::Provider;
 use crate::gemini::DEFAULT_GEMINI_TIMEOUT_SECS;
+use crate::local_model::cloud_policy::ForbiddenCause;
 use std::env;
 
 /// Short default for OllamaCloud / OpenRouter primary when CLI `--timeout` is omitted.
@@ -101,6 +102,15 @@ pub fn resolve_provider_entries(
     config: &Config,
     explicit: Option<Backend>,
 ) -> std::result::Result<Vec<crate::config::model::ProviderEntry>, String> {
+    let forbidden = crate::local_model::CloudPolicy::from_env().is_forbidden();
+    provider_entries(config, explicit, forbidden)
+}
+
+fn provider_entries(
+    config: &Config,
+    explicit: Option<Backend>,
+    forbidden: bool,
+) -> std::result::Result<Vec<crate::config::model::ProviderEntry>, String> {
     use crate::config::model::{Provider, ProviderEntry};
 
     let env_reader = |name: &str| env::var(name).ok();
@@ -143,7 +153,7 @@ pub fn resolve_provider_entries(
     if entries.is_empty() {
         // 0073 F-001: Forbidden must force Local-only even on the legacy early-return
         // path (defense-in-depth for any resolve_provider_entries caller).
-        if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+        if forbidden {
             return Ok(vec![ProviderEntry {
                 backend: Provider::Local,
                 model: Some(config.local_model.generation_model.clone()),
@@ -267,7 +277,7 @@ pub fn resolve_provider_entries(
 
     // 0073: under CloudPolicy::Forbidden the resolved list is pure Local-only
     // (truncate priority cloud tail + ignore LEDGERFUL_ASK_PROVIDER_* cloud slots).
-    if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+    if forbidden {
         entries.retain(|e| e.backend == Provider::Local);
         if entries.is_empty() {
             entries.push(ProviderEntry {
@@ -286,7 +296,9 @@ pub fn resolve_provider_entries(
 /// Whether a plain `ask` can send its question to the configured local server,
 /// decided by the functions that `ask` itself uses.
 pub(crate) fn asks_local_server(config: &Config) -> bool {
-    if crate::local_model::client::configured_local_url(&config.local_model).is_empty() {
+    if crate::local_model::client::configured_local_url(&config.local_model).is_empty()
+        && !listed_local_address(config)
+    {
         return false;
     }
     if crate::local_model::egress::has_backup() {
@@ -352,18 +364,74 @@ pub(crate) fn listed_providers(
         .filter(|entries| !entries.is_empty())
 }
 
-/// The project's list names a local model with its own address, and the list
-/// decides. It can be the only address there is.
-pub(crate) fn listed_local_address(config: &Config) -> bool {
-    listed_providers(config).is_some_and(|entries| {
-        entries.iter().any(|entry| {
-            entry.backend == Provider::Local
-                && entry
-                    .base_url
-                    .as_deref()
-                    .is_some_and(|url| !url.trim().is_empty())
-        })
+/// The entry of the project's list that names a local model with its own
+/// address, when the list decides. It can be the only address there is.
+pub(crate) fn listed_local_entry(config: &Config) -> Option<crate::config::model::ProviderEntry> {
+    listed_providers(config)?.into_iter().find(|entry| {
+        entry.backend == Provider::Local
+            && entry
+                .base_url
+                .as_deref()
+                .is_some_and(|url| !url.trim().is_empty())
     })
+}
+
+pub(crate) fn listed_local_address(config: &Config) -> bool {
+    listed_local_entry(config).is_some()
+}
+
+/// The project's whole list, with what forbids the cloud, when `ask` would
+/// reach a cloud service of that list if it were allowed.
+pub(crate) fn listed_cloud_refused(
+    config: &Config,
+) -> Option<(Vec<crate::config::model::ProviderEntry>, ForbiddenCause)> {
+    if config.ask.providers.priority.is_empty()
+        || crate::local_model::egress::machine_answers().is_some()
+    {
+        return None;
+    }
+    let cause = crate::local_model::CloudPolicy::forbidden_cause()?;
+    let entries = provider_entries(config, None, false).ok()?;
+    entries
+        .iter()
+        .any(|entry| entry.backend != Provider::Local)
+        .then_some((entries, cause))
+}
+
+/// The cloud service that answers a plain `ask` now, with its key and
+/// settings there and the policy allowing it.
+pub(crate) fn cloud_that_answers(config: &Config) -> Option<Provider> {
+    use crate::local_model::client::{CloudArm, resolve_cloud_arm};
+
+    if crate::local_model::CloudPolicy::from_env().is_forbidden() {
+        return None;
+    }
+    if let Some(entries) = listed_providers(config) {
+        return entries
+            .iter()
+            .find(|entry| match entry.backend {
+                Provider::Local => false,
+                Provider::Gemini => crate::config::model::credentials::gemini_api_key(
+                    config.gemini.api_key.as_deref(),
+                )
+                .is_some(),
+                provider => matches!(
+                    resolve_cloud_arm(provider, &crate::commands::ask::entry_config(config, entry)),
+                    CloudArm::Ready(_)
+                ),
+            })
+            .map(|entry| entry.backend);
+    }
+    let answers = answers_from(config, &|name| env::var(name).ok(), &|name| {
+        crate::config::model::dotenv_key(name)
+    });
+    match answers {
+        AnswersFrom::Cloud {
+            provider,
+            ready: true,
+        } => Some(provider),
+        _ => None,
+    }
 }
 
 /// A cloud entry of the project's list has its key and settings, its own model
@@ -390,7 +458,7 @@ pub(crate) fn answers_from(
     env_reader: &dyn Fn(&str) -> Option<String>,
     dotenv_reader: &dyn Fn(&str) -> Option<String>,
 ) -> AnswersFrom {
-    use crate::local_model::client::{CloudArm, cloud_key_missing, resolve_cloud_arm};
+    use crate::local_model::client::cloud_key_missing;
 
     let gemini_ready = || {
         crate::config::model::credentials::gemini_api_key_with(
@@ -429,7 +497,14 @@ pub(crate) fn answers_from(
     if has_local {
         return AnswersFrom::Local;
     }
-    // No local server: the completion call asks these in this order.
+    cloud_arm_answers(config).unwrap_or(AnswersFrom::Nothing)
+}
+
+/// Without a local server the completion call asks these in this order. The
+/// policy is not looked at here.
+pub(crate) fn cloud_arm_answers(config: &Config) -> Option<AnswersFrom> {
+    use crate::local_model::client::{CloudArm, resolve_cloud_arm};
+
     let arms = [
         Provider::OllamaCloud,
         Provider::OpenRouter,
@@ -444,9 +519,7 @@ pub(crate) fn answers_from(
                 ready,
             })
     };
-    first(true)
-        .or_else(|| first(false))
-        .unwrap_or(AnswersFrom::Nothing)
+    first(true).or_else(|| first(false))
 }
 
 pub fn resolve_backend(config: &Config, explicit: Option<Backend>) -> Backend {

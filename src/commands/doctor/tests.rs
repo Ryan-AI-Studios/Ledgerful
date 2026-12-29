@@ -621,7 +621,7 @@ fn format_active_ask_backend_prefers_gemini_when_configured() {
     config.local_model.base_url = "http://127.0.0.1:8081".to_string();
     // Hermetic readers: Gemini wins via explicit api_key regardless of env.
     assert_eq!(
-        format_active_ask_backend_with(&config, &|_| None, &|_| None),
+        format_active_ask_backend_with(&config, &|_| None, &|_| None, None),
         "Gemini (Cloud)"
     );
 }
@@ -634,7 +634,7 @@ fn format_active_ask_backend_prefers_local_when_configured() {
     config.local_model.generation_model = "test-model".to_string();
     // Hermetic readers returning None so no ambient GEMINI_API_KEY leaks in.
     assert_eq!(
-        format_active_ask_backend_with(&config, &|_| None, &|_| None),
+        format_active_ask_backend_with(&config, &|_| None, &|_| None, None),
         "Local (127.0.0.1)"
     );
 }
@@ -645,7 +645,7 @@ fn format_active_ask_backend_uses_generation_url_host() {
     config.local_model.generation_url = Some("https://example.com:8080/v1".to_string());
     config.local_model.generation_model = "test-model".to_string();
     assert_eq!(
-        format_active_ask_backend_with(&config, &|_| None, &|_| None),
+        format_active_ask_backend_with(&config, &|_| None, &|_| None, None),
         "Local (example.com)"
     );
 }
@@ -661,8 +661,59 @@ fn parse_url_host_extracts_host_from_http_and_https() {
         parse_url_host("https://example.com:8080/path"),
         Some("example.com".to_string())
     );
-    assert_eq!(parse_url_host("not-a-url"), None);
-    assert_eq!(parse_url_host(""), None);
+    for (address, host) in [
+        ("box:9", "box"),
+        ("HTTP://BOX.invalid:9", "box.invalid"),
+        ("box.invalid/v1", "box.invalid"),
+        ("http://[::1]:9", "[::1]"),
+        ("[::1]:9/v1", "[::1]"),
+        ("http://user:secret@box.invalid:9/path?q=1", "box.invalid"),
+        ("user:secret@box.invalid", "box.invalid"),
+    ] {
+        assert_eq!(parse_url_host(address).as_deref(), Some(host), "{address}");
+    }
+    for address in [
+        "",
+        "http://",
+        "/v1",
+        "http:///v1",
+        "http:/box.invalid",
+        "a box",
+    ] {
+        assert_eq!(parse_url_host(address), None, "{address}");
+    }
+}
+
+#[test]
+#[serial_test::serial(env)]
+fn format_active_ask_backend_says_why_the_cloud_is_not_asked() {
+    use crate::local_model::cloud_policy::ForbiddenCause;
+
+    let mut config = crate::config::model::Config::default();
+    config.gemini.api_key = Some("AIzaTestKey".to_string());
+    for (cause, by) in [
+        (
+            ForbiddenCause::PolicyEnv,
+            "LEDGERFUL_CLOUD_POLICY=forbidden",
+        ),
+        (ForbiddenCause::NoNetwork, "LEDGERFUL_NO_NETWORK"),
+    ] {
+        assert_eq!(
+            format_active_ask_backend_with(&config, &|_| None, &|_| None, Some(cause)),
+            format!("Gemini (Cloud, not asked here: {by})")
+        );
+    }
+}
+
+#[test]
+fn format_active_ask_backend_invents_no_host() {
+    let mut config = crate::config::model::Config::default();
+    config.local_model.base_url = "http://".to_string();
+    config.local_model.generation_model = "test-model".to_string();
+    assert_eq!(
+        format_active_ask_backend_with(&config, &|_| None, &|_| None, None),
+        "Local (no readable host in its address)"
+    );
 }
 
 #[test]
