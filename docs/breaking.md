@@ -22,7 +22,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 `change-context`, `scan --impact`, `config schema` and the runtime usage of a changed file can name variables that they did not name before (the forms are in `docs/agent-output-contract.md`). Some results also go or change:
 
-- In Python, a bare `environ` or `getenv` counts only when the file imports it from `os` or has `environ = os.environ`, and `request.environ.get("X")` no longer counts.
+- In Python, a bare `environ` or `getenv` counts only when the file imports it from `os` or has `environ = os.environ` (or `getenv = os.getenv`), and `request.environ.get("X")` no longer counts.
 - `os.environ["X"] = "1"` and `del os.environ["X"]` are `WRITE`, not `READ`.
 - `setdefault` is a read, a read with a default and a write; `pop` is a read and a write, and with a second argument also a read with a default.
 - Library callers: the patterns `RUST_*ENV*` and `PY_ENV*` of `index::env_patterns` are gone; call `rust_env_vars` and `python_env_vars`. `ScriptEnvUse` is now `EnvUse`.

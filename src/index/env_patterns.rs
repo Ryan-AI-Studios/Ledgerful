@@ -317,10 +317,11 @@ fn code_marks(text: &str) -> Option<Vec<Mark>> {
 
 // --- Python and Rust ---
 
-/// `text` without the blanks, line ends and comments at its start.
+/// `text` without the blanks, line ends and comments at its start. A `\` at the
+/// end of a line counts as a blank.
 fn skip_blanks(text: &str) -> &str {
     let mut rest = text.trim_start();
-    while rest.starts_with('#') || rest.starts_with("//") {
+    while rest.starts_with(['#', '\\']) || rest.starts_with("//") {
         let Some(end) = rest.find('\n') else {
             return "";
         };
@@ -332,6 +333,19 @@ fn skip_blanks(text: &str) -> &str {
 /// The text behind `token`, when `text` goes on with it after blanks.
 fn after<'a>(text: &'a str, token: &str) -> Option<&'a str> {
     skip_blanks(text).strip_prefix(token)
+}
+
+/// `text` without the blanks, line ends and `\` at its end.
+fn trim_back(text: &str) -> &str {
+    text.trim_end_matches(|c: char| c.is_whitespace() || c == '\\')
+}
+
+/// The code of the last line of `text` that has any, without its comment.
+fn code_above(text: &str) -> Option<&str> {
+    text.lines()
+        .rev()
+        .map(|line| trim_back(last_statement(line)))
+        .find(|code| !code.is_empty())
 }
 
 /// What stands before the byte `at` in its own line. The line above says
@@ -348,7 +362,7 @@ fn after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 
 /// The text before `word`, when `text` ends with that whole word.
 fn before_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
-    text.trim_end()
+    trim_back(text)
         .strip_suffix(word)
         .filter(|rest| !rest.ends_with(is_name_char))
 }
@@ -503,14 +517,18 @@ fn python_place<'a>(
     found: &mut Vec<(&'a str, EnvUse, Range<usize>)>,
 ) {
     let word = &content[at.clone()];
-    // The dot stands in the line of the name, its owner perhaps above.
-    let owner = line_before(content, at.start)
-        .trim_end()
+    // A dot before the name, but not the full stop of a comment above it.
+    let own = line_before(content, at.start);
+    let dotted = match own.trim() {
+        "" => code_above(&content[..at.start - own.len()]).is_some_and(|c| c.ends_with('.')),
+        own => own.ends_with('.'),
+    };
+    let owner = trim_back(&content[..at.start])
         .strip_suffix('.')
-        .and_then(|_| content[..at.start].trim_end().strip_suffix('.'));
+        .filter(|_| dotted);
     let (original, start) = match owner {
         Some(owner) => {
-            let owner = owner.trim_end();
+            let owner = trim_back(owner);
             let head = owner.trim_end_matches(is_name_char);
             // An other name of an import does not stand behind a dot.
             if !matches!(word, "environ" | "getenv")
@@ -582,7 +600,7 @@ fn python_place<'a>(
     let Some(left) = before_word(&content[..start], "in") else {
         return;
     };
-    let left = before_word(left, "not").unwrap_or(left).trim_end();
+    let left = trim_back(before_word(left, "not").unwrap_or(left));
     let Some(quote) = left.chars().next_back().filter(|c| matches!(c, '"' | '\'')) else {
         return;
     };
@@ -687,17 +705,10 @@ fn starts_operand(before: &str) -> bool {
             || WORDS.iter().any(|word| before_word(own, word).is_some());
     }
     // The first one of its line: it goes on with the code above only behind an
-    // operator, another literal or a `\`.
-    before[..before.len() - own.len()]
-        .lines()
-        .rev()
-        .map(|line| last_statement(line).trim_end())
-        .find(|code| !code.is_empty())
-        .is_none_or(|code| {
-            !code.ends_with([
-                '+', '-', '*', '/', '%', '|', '&', '^', '@', '~', '"', '\'', '\\',
-            ])
-        })
+    // operator or another literal.
+    code_above(&before[..before.len() - own.len()]).is_none_or(|code| {
+        !code.ends_with(['+', '-', '*', '/', '%', '|', '&', '^', '@', '~', '"', '\''])
+    })
 }
 
 // --- Rust ---
@@ -1091,6 +1102,11 @@ mod tests {
             ("# Read it.\nenviron[\"A\"]", &["A:r"]),
             ("x = 1  # one.\ngetenv(\"A\")", &["A:r"]),
             ("(os\n    .environ[\"A\"])", &["A:r"]),
+            ("(os.\n    environ[\"A\"])", &["A:r"]),
+            ("x = os \\\n    .environ \\\n    [\"A\"]", &["A:r"]),
+            ("if x or \\\n    \"A\" in os.environ:", &["A:r"]),
+            ("if \"A\" \\\n    not \\\n    in os.environ:", &["A:r"]),
+            ("if prefix + \\\n    \"A\" in os.environ:", &[]),
             ("(request\n    .environ[\"A\"])", &[]),
             (
                 "x = [\n    # The key.\n    \"A\" in os.environ,\n]",
