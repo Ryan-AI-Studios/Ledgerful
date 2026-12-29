@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### More ways to read an environment variable are seen in Python and Rust (0838)
+
+`change-context`, `scan --impact`, `config schema` and the runtime usage of a changed file can name variables that they did not name before (the forms are in `docs/agent-output-contract.md`). Some results also go or change:
+
+- In Python, a bare `environ` or `getenv` counts only when the file imports it from `os` or has `environ = os.environ`, and `request.environ.get("X")` or `config.getenv("X")` no longer count.
+- `os.environ["X"] = "1"` and `del os.environ["X"]` are `WRITE`, not `READ`.
+- `setdefault` is a read, a read with a default and a write; `pop` is a read and a write.
+
+References that are already stored stay until the next `ledgerful index` (with or without `--incremental`). No migration is needed and `schemaVersion` is unchanged.
+
 ### A name in a comment or a text is no environment variable reference (0837)
 
 A name that stands in a comment, a doc comment, a docstring, the text of a string or template, a regular expression or JSX text now gives no reference, in Rust, JavaScript, TypeScript and Python. So `envVarDeps`, the risk reasons, the runtime usage of a changed file and `config schema` can hold fewer names. Code inside a text still counts, as in `${process.env.X}`, in an f-string and in the arguments of a Rust macro. References that are already stored stay until the next `ledgerful index` (with or without `--incremental`); the commit hook rewrites only those of the files that it indexes. No migration is needed and `schemaVersion` is unchanged.

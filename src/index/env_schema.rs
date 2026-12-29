@@ -3,7 +3,6 @@ use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::env_patterns::*;
 use crate::state::storage::StorageManager;
 use miette::{IntoDiagnostic, Result};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,22 +200,23 @@ fn redact_default(var_name: &str, value: &str) -> String {
 /// A reference and the bytes that its pattern matched.
 type FoundReference = (EnvReference, Range<usize>);
 
-fn collect_env_captures(
-    regex: &Regex,
-    content: &str,
-    kind: EnvReferenceKind,
-    out: &mut Vec<FoundReference>,
-) {
-    for capture in regex.captures_iter(content) {
-        if let (Some(whole), Some(m)) = (capture.get(0), capture.get(1)) {
+/// The entries of one of the readers of `env_patterns` as references.
+fn found_references(found: Vec<(&str, EnvUse, Range<usize>)>) -> Vec<FoundReference> {
+    found
+        .into_iter()
+        .map(|(name, kind, at)| {
             let reference = EnvReference {
-                var_name: m.as_str().to_string(),
-                reference_kind: kind.clone(),
+                var_name: name.to_string(),
+                reference_kind: match kind {
+                    EnvUse::Read => EnvReferenceKind::Read,
+                    EnvUse::ReadWithDefault => EnvReferenceKind::ReadWithDefault,
+                    EnvUse::Write => EnvReferenceKind::Write,
+                },
                 confidence: 1.0,
             };
-            out.push((reference, whole.range()));
-        }
-    }
+            (reference, at)
+        })
+        .collect()
 }
 
 /// Strip inline `#[cfg(test)] mod ident { ... }` bodies from Rust source
@@ -738,80 +738,13 @@ impl EnvSchemaExtractor {
         match extension {
             "rs" => {
                 let content = strip_inline_cfg_test_modules(content);
-                collect_env_captures(&RUST_ENV_VAR, &content, EnvReferenceKind::Read, &mut result);
-                collect_env_captures(
-                    &RUST_ENV_VAR_OS,
-                    &content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_ENV_MACRO,
-                    &content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_OPTION_ENV,
-                    &content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_ENV_VAR_DEFAULT,
-                    &content,
-                    EnvReferenceKind::ReadWithDefault,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &RUST_SET_ENV,
-                    &content,
-                    EnvReferenceKind::Write,
-                    &mut result,
-                );
+                result = found_references(rust_env_vars(&content));
                 text = Cow::Owned(content);
             }
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
-                result.extend(
-                    script_env_vars(content)
-                        .into_iter()
-                        .map(|(name, kind, at)| {
-                            let reference = EnvReference {
-                                var_name: name.to_string(),
-                                reference_kind: match kind {
-                                    ScriptEnvUse::Read => EnvReferenceKind::Read,
-                                    ScriptEnvUse::ReadWithDefault => {
-                                        EnvReferenceKind::ReadWithDefault
-                                    }
-                                    ScriptEnvUse::Write => EnvReferenceKind::Write,
-                                },
-                                confidence: 1.0,
-                            };
-                            (reference, at)
-                        }),
-                );
+                result = found_references(script_env_vars(content));
             }
-            "py" => {
-                collect_env_captures(&PY_ENV_GET, content, EnvReferenceKind::Read, &mut result);
-                collect_env_captures(
-                    &PY_ENVIRON_GET,
-                    content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &PY_ENV_INDEXED,
-                    content,
-                    EnvReferenceKind::Read,
-                    &mut result,
-                );
-                collect_env_captures(
-                    &PY_ENV_GET_DEFAULT,
-                    content,
-                    EnvReferenceKind::ReadWithDefault,
-                    &mut result,
-                );
-            }
+            "py" => result = found_references(python_env_vars(content)),
             _ => {}
         }
         let result = in_code(path, &text, result);
@@ -1469,6 +1402,26 @@ fn f() {
         ] {
             assert_eq!(names_of(path, content), ["REAL"], "{path}");
         }
+    }
+
+    #[test]
+    fn a_membership_test_counts_only_as_code() {
+        let content = r#""""Is "DOC" in os.environ?"""
+# "COMMENT" in os.environ
+help = 'is "STRING" in os.environ'
+a = "REAL" in os.environ
+"#;
+        assert_eq!(names_of("a.py", content), ["REAL"]);
+    }
+
+    #[test]
+    fn a_read_over_several_lines_is_one_reference_with_those_lines() {
+        let lines = EnvSchemaExtractor::reference_lines(
+            Path::new("a.rs"),
+            "fn f() {\n    env::var(\n        \"A\",\n    )\n    .ok();\n}\n",
+            false,
+        );
+        assert_eq!(lines["A"], ["env::var(\n\"A\",\n)"]);
     }
 
     #[test]
