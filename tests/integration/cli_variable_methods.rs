@@ -165,9 +165,9 @@ const APP_TS: &str = "import { Kit, Getter } from './kit';\n\
     export function typed(kit: Kit) { kit.run(); }\n\
     export class Holder { kit: Kit = new Kit(); go() { this.kit.run(); } }\n";
 
-/// The only `new` of the file is followed by a line break.
-const NEWLINE_JS: &str =
-    "class Line { run() {} }\nfunction line() { const kit = new\n\tLine(); kit.run(); }\n";
+/// The only `new` of the file is followed by a tab.
+const TAB_JS: &str =
+    "class Line { run() {} }\nfunction line() { const kit = new\tLine(); kit.run(); }\n";
 
 /// A file that imports nothing.
 const ALONE_JS: &str = "class Alone { run() {} }\n\
@@ -180,7 +180,7 @@ const TS_LINKS: [&str; 7] = [
     "app.ts:own -> app.ts:Own.run",
     "app.ts:plain -> kit.ts:Kit.run",
     "app.ts:renamed -> kit.ts:Kit.run",
-    "newline.js:line -> newline.js:Line.run",
+    "tab.js:line -> tab.js:Line.run",
 ];
 
 /// A file without any import.
@@ -424,7 +424,7 @@ fn a_variable_of_a_script_calls_the_method_of_its_class__slow() {
         ("kit.ts", KIT_TS),
         ("app.ts", APP_TS),
         ("alone.js", ALONE_JS),
-        ("newline.js", NEWLINE_JS),
+        ("tab.js", TAB_JS),
     ]);
     assert_eq!(links(&root), TS_LINKS);
 }

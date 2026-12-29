@@ -260,11 +260,8 @@ impl<'c> Receivers<'c> {
             None if python => (None, call.callee_name.as_str()),
             _ => return None,
         };
-        let constructs = || {
-            ["new ", "new\n", "new\r", "new\t"]
-                .iter()
-                .any(|word| self.content.contains(word))
-        };
+        // The grammar does not read a line break after `new`.
+        let constructs = || self.content.contains("new ") || self.content.contains("new\t");
         if (!python && !constructs()) || !has_method(method) {
             return None;
         }
