@@ -5,8 +5,12 @@
 //! the work tree, or the head commit of a range. A reason needs both that the
 //! import led to the gone file and that none of the places it can lead to has a
 //! file now, so doubt says nothing.
+//!
+//! An import through an alias of `paths` (0825) is read as the relative import
+//! of its targets, from a file of the same name at the top of the repository.
 
 use crate::git::blob::read_blob_at;
+use crate::impact::enrichment::ts_paths::{Aliases, Source};
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
 use crate::impact::packet::{
     ChangedFile, GoneImport, GoneName, ImpactPacket, PreviousContent, primary_changes,
@@ -93,6 +97,16 @@ impl Side<'_> {
             return None;
         }
         String::from_utf8(bytes).ok()
+    }
+}
+
+impl Source for Side<'_> {
+    fn exists(&self, path: &str) -> bool {
+        Side::exists(self, path)
+    }
+
+    fn read(&self, path: &str) -> Option<String> {
+        Side::read(self, path)
     }
 }
 
@@ -230,7 +244,13 @@ fn pathspecs(family: Family) -> &'static [&'static str] {
 }
 
 /// The files of the side whose text can name one of the files in `gone`.
-fn candidates(side: &Side, gone: &BTreeSet<String>, package: bool) -> Result<BTreeSet<String>> {
+/// `aliased` are further words that a script can name one by.
+fn candidates(
+    side: &Side,
+    gone: &BTreeSet<String>,
+    package: bool,
+    aliased: BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
     let mut wanted: BTreeMap<u8, (Family, BTreeSet<String>)> = BTreeMap::new();
     for path in gone {
         let Some(family) = family_of(path) else {
@@ -248,6 +268,9 @@ fn candidates(side: &Side, gone: &BTreeSet<String>, package: bool) -> Result<BTr
         if package && family == Family::Python {
             entry.1.insert("from .".to_string());
         }
+    }
+    if let Some((_, needles)) = wanted.get_mut(&0) {
+        needles.extend(aliased);
     }
     let mut found = BTreeSet::new();
     for (family, needles) in wanted.values() {
@@ -369,7 +392,9 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Found> {
     let package = lost
         .keys()
         .any(|path| path == "__init__.py" || path.ends_with("/__init__.py"));
-    let mut importers: Vec<(bool, String)> = candidates(&side, &named, package)?
+    let aliases = Aliases::new(&side, &changed);
+    let aliased = aliases.needles(&side.files, &named);
+    let mut importers: Vec<(bool, String)> = candidates(&side, &named, package, aliased)?
         .into_iter()
         .filter(|path| side.files.contains(path))
         .map(|path| (changed.contains(&path), path))
@@ -388,7 +413,7 @@ fn find(context: &EnrichmentContext, packet: &ImpactPacket) -> Result<Found> {
     }
 
     let manifest_changed = changed.iter().any(|path| is_python_manifest(path));
-    let check = Check::new(&side, &gone, manifest_changed);
+    let check = Check::new(&side, &gone, manifest_changed, &aliases);
     let mut found = BTreeMap::new();
     let mut found_names = BTreeMap::new();
     let mut unread = 0;
@@ -474,10 +499,16 @@ struct Check<'a> {
     now: ImportIndex,
     /// A Python manifest is part of the change.
     manifest_changed: bool,
+    aliases: &'a Aliases<'a>,
 }
 
 impl<'a> Check<'a> {
-    fn new(side: &'a Side<'a>, gone_paths: &'a BTreeSet<String>, manifest_changed: bool) -> Self {
+    fn new(
+        side: &'a Side<'a>,
+        gone_paths: &'a BTreeSet<String>,
+        manifest_changed: bool,
+        aliases: &'a Aliases<'a>,
+    ) -> Self {
         let ids: BTreeMap<String, i64> = side
             .files
             .iter()
@@ -508,6 +539,20 @@ impl<'a> Check<'a> {
             before,
             now,
             manifest_changed,
+            aliases,
+        }
+    }
+
+    /// The modules that `module` of a script stands for, and the file that they
+    /// count from: itself, or the targets of an alias from the top of the
+    /// repository.
+    fn script_modules<'i>(&self, importer: &'i str, module: &str) -> (&'i str, Vec<String>) {
+        match self.aliases.targets(importer, module) {
+            Some(targets) => (
+                importer.rsplit_once('/').map_or(importer, |(_, name)| name),
+                targets,
+            ),
+            None => (importer, vec![module.to_string()]),
         }
     }
 
@@ -517,9 +562,17 @@ impl<'a> Check<'a> {
         let id = *self.ids.get(importer)?;
         match import {
             Import::Script(module) => {
-                let first = *self.before.script_files(id, module).first()?;
-                (self.gone.contains(&first) && !self.script_leads_on(importer, module))
-                    .then(|| module.clone())
+                let (from, modules) = self.script_modules(importer, module);
+                // The first file that was there is the one that was meant.
+                let first = modules.iter().find_map(|module| {
+                    script_paths(from, module)
+                        .into_iter()
+                        .find(|path| self.ids.contains_key(path))
+                })?;
+                let leads = modules
+                    .iter()
+                    .any(|module| self.script_leads_on(from, module));
+                (self.gone_paths.contains(&first) && !leads).then(|| module.clone())
             }
             Import::Python(module) => self
                 .python_broken(importer, id, module)
@@ -587,13 +640,20 @@ impl<'a> Check<'a> {
         }
     }
 
-    /// The one file that a relative script import can mean.
+    /// The one file that a relative or aliased script import can mean.
     fn only_script(&self, importer: &str, module: &str) -> Option<String> {
-        let mut paths = script_paths(importer, module);
+        let (from, modules) = self.script_modules(importer, module);
+        let mut paths: Vec<String> = modules
+            .iter()
+            .flat_map(|module| script_paths(from, module))
+            .collect();
         paths.retain(|path| self.side.exists(path));
         paths.sort();
         paths.dedup();
-        if paths.len() != 1 || self.script_answers_elsewhere(importer, module) {
+        let elsewhere = modules
+            .iter()
+            .any(|module| self.script_answers_elsewhere(from, module));
+        if paths.len() != 1 || elsewhere {
             return None;
         }
         paths.pop()
@@ -832,5 +892,63 @@ fn join_below(folder: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{folder}/{name}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = r#"{"compilerOptions":{"paths":{"@/*":["./src/*","./lib/*"]}}}"#;
+
+    /// What an import of `module` in `src/b.ts` gives when `gone` were taken
+    /// away: whether it is broken, and the file that it can mean.
+    fn read(files: &[&str], gone: &[&str], module: &str) -> (Option<String>, Option<String>) {
+        let root = tempfile::tempdir().expect("folder");
+        for path in files.iter().chain(&["tsconfig.json", "src/b.ts"]) {
+            let file = root.path().join(path);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("folders");
+            std::fs::write(file, CONFIG).expect("file");
+        }
+        let side = Side {
+            root: root.path(),
+            commit: None,
+            files: files
+                .iter()
+                .chain(&["tsconfig.json", "src/b.ts"])
+                .map(|path| (*path).to_string())
+                .collect(),
+        };
+        let gone: BTreeSet<String> = gone.iter().map(|path| (*path).to_string()).collect();
+        let changed = HashSet::new();
+        let aliases = Aliases::new(&side, &changed);
+        let check = Check::new(&side, &gone, false, &aliases);
+        (
+            check.broken("src/b.ts", &Import::Script(module.to_string())),
+            check.only_script("src/b.ts", module),
+        )
+    }
+
+    #[test]
+    fn an_alias_is_read_as_a_relative_import_of_its_targets() {
+        let broken = Some("@/a".to_string());
+        assert_eq!(read(&[], &["src/a.ts"], "@/a"), (broken.clone(), None));
+        assert_eq!(read(&[], &["lib/a.ts"], "@/a").0, broken);
+        // Another target, or a file beside the usual ones, still answers.
+        assert_eq!(read(&["lib/a.ts"], &["src/a.ts"], "@/a").0, None);
+        assert_eq!(read(&["src/a.d.ts"], &["src/a.ts"], "@/a").0, None);
+        assert_eq!(read(&["src/a/index.ts"], &["src/a.ts"], "@/a").0, None);
+        // No target had a gone file, and a package is not looked for.
+        assert_eq!(read(&[], &["other/a.ts"], "@/a").0, None);
+        assert_eq!(read(&[], &["src/a.ts"], "a").0, None);
+        assert_eq!(read(&[], &["src/a.ts"], "./a").0, Some("./a".to_string()));
+    }
+
+    #[test]
+    fn a_name_is_looked_for_in_the_one_file_of_all_targets() {
+        let one = Some("lib/a.ts".to_string());
+        assert_eq!(read(&["lib/a.ts"], &[], "@/a").1, one);
+        assert_eq!(read(&["src/a.ts", "lib/a.ts"], &[], "@/a").1, None);
+        assert_eq!(read(&["lib/a.ts", "src/a.json"], &[], "@/a").1, None);
     }
 }
