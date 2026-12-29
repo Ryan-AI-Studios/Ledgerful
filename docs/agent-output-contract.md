@@ -2340,6 +2340,10 @@ Signature deltas and runtime usage deltas compare with the same version.
   **0837:** a name in a comment, a docstring, the text of a string or template,
   a regular expression or JSX text is no reference. Code inside such a text, as
   in `${process.env.X}`, counts.
+  `.env.example` also counts as it is on disk now, and a setting that is switched off
+  there (`# NAME=value`) is declared too (0834); without it, and on prospective
+  runs, the index says what is declared. A declared name has no `envVarDeps`
+  entry.
 - **0838:** the forms that name a variable, with a literal name only. Python:
   `os.environ["X"]`, `.get`, `.setdefault`, `.pop`, `os.getenv` (also with
   `key=`), `"X" in os.environ` and `not in`, with `os` under another name, and
@@ -2350,10 +2354,6 @@ Signature deltas and runtime usage deltas compare with the same version.
   `std::env`. Line breaks may stand between the parts. JavaScript and
   TypeScript: `process.env` and `import.meta.env` with a name, in brackets or
   taken apart.
-  `.env.example` also counts as it is on disk now, and a setting that is switched off
-  there (`# NAME=value`) is declared too (0834); without it, and on prospective
-  runs, the index says what is declared. A declared name has no `envVarDeps`
-  entry.
 - `New environment variable dependency: {name}` means the previous version of a
   changed file did not refer to it. That is judged for each file, so a variable
   that is new in one changed file gives one line, also when another changed file had it.

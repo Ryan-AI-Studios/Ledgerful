@@ -558,7 +558,7 @@ fn python_place<'a>(
         return;
     };
     let name = &body[line + open + 1..];
-    if !name.is_empty() {
+    if !name.is_empty() && starts_operand(&content[..line + open]) {
         found.push((name, EnvUse::Read, line + open..at.end));
     }
 }
@@ -607,10 +607,56 @@ fn code_end(text: &str) -> Option<usize> {
 /// Whether `del` of the same line takes what follows `before`.
 fn is_deleted(before: &str) -> bool {
     let line = &before[before.rfind('\n').map_or(0, |end| end + 1)..];
-    after_word(line, "del").is_some_and(|between| {
+    after_word(last_statement(line), "del").is_some_and(|between| {
         // Not the index of another target, as in `del a[os.environ["B"]]`.
         between.matches('[').count() == between.matches(']').count()
     })
+}
+
+/// What follows the last `;` or `:` of a line outside brackets and strings.
+fn last_statement(line: &str) -> &str {
+    let mut start = 0;
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (at, byte) in line.bytes().enumerate() {
+        match (quote, byte) {
+            _ if escaped => escaped = false,
+            (Some(_), b'\\') => escaped = true,
+            (Some(open), _) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (None, b'(' | b'[' | b'{') => depth += 1,
+            (None, b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+            (None, b';' | b':') if depth == 0 => start = at + 1,
+            (None, _) => {}
+        }
+    }
+    &line[start..]
+}
+
+/// Whether a literal behind `before` is the whole left side of an `in`, and not
+/// the end of a longer one, as in `prefix + "_X" in os.environ`. A prefix such
+/// as in `f"X"` also belongs to the literal.
+fn starts_operand(before: &str) -> bool {
+    const WORDS: [&str; 12] = [
+        "if", "elif", "while", "and", "or", "not", "return", "assert", "else", "yield", "in", "is",
+    ];
+    let trimmed = before.trim_end();
+    let first_on_line = before[trimmed.len()..].contains('\n');
+    match trimmed.chars().next_back() {
+        None => true,
+        Some(c) if is_name_char(c) => {
+            first_on_line
+                || WORDS
+                    .iter()
+                    .any(|word| before_word(trimmed, word).is_some())
+        }
+        Some('(' | '[' | '{' | ',' | ':' | '=' | ';' | '<' | '>') => true,
+        // The end of the statement above.
+        Some(')' | ']' | '}') => first_on_line,
+        Some(_) => false,
+    }
 }
 
 // --- Rust ---
@@ -973,6 +1019,10 @@ mod tests {
             ("os.environ[\"A\"] += \"1\"", &["A:rw"]),
             ("del os.environ[\"A\"]", &["A:w"]),
             ("del x[os.environ[\"A\"]]", &["A:r"]),
+            ("if x: del os.environ[\"A\"]", &["A:w"]),
+            ("x = \"a:\"; del os.environ[\"A\"], y", &["A:w"]),
+            ("del x; y = os.environ[\"A\"]", &["A:r"]),
+            ("x = os.environ[\"A\"]; del y", &["A:r"]),
             ("os.environ[\"A\"] == \"1\"", &["A:r"]),
             ("os.environ[\"A\"] != \"1\"", &["A:r"]),
             ("f(x=os.environ[\"A\"])", &["A:r"]),
@@ -985,7 +1035,19 @@ mod tests {
             ("os.getenv(name, \"x\")", &[]),
             ("os.getenv(\"A\" + name)", &[]),
             ("os.getenv(f\"A{name}\")", &[]),
+            ("os.getenv(other=\"A\")", &[]),
+            ("os.environ.get(\"A\",\n    \"d\"\n)", &["A:rd"]),
             ("\"A\" in os.environ[\"B\"]", &["B:r"]),
+            // Only a part of the name, or not one literal.
+            ("if prefix + \"A\" in os.environ:", &[]),
+            ("if \"a\" \"A\" in os.environ:", &[]),
+            ("if (prefix +\n    \"A\" in os.environ):", &[]),
+            ("if f\"A{x}\" in os.environ:", &[]),
+            ("if \"A%s\" % x in os.environ:", &[]),
+            ("x = y if \"A\" in os.environ else z", &["A:r"]),
+            ("print(\"A\" in os.environ)", &["A:r"]),
+            ("x = [\n    \"A\" in os.environ,\n]", &["A:r"]),
+            ("if (x and  # note\n    \"A\" in os.environ):", &["A:r"]),
             ("for name in os.environ:", &[]),
             ("request.environ.get(\"A\")", &[]),
             ("config.getenv(\"A\")", &[]),
