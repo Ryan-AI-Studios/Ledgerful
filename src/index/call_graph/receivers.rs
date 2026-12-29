@@ -87,6 +87,8 @@ struct Objects<'c> {
     calls: HashMap<(usize, usize), (&'c str, usize)>,
     /// `object.name = ..` anywhere in the file.
     patched: HashSet<(&'c str, &'c str)>,
+    /// A script's `Object.prototype.name = ..`.
+    prototyped: HashSet<(&'c str, &'c str)>,
     /// Python's names under `global`, `nonlocal` or `del`, and a script's
     /// `(name as T) = ..`: no variable of theirs is followed.
     dropped: HashSet<&'c str>,
@@ -214,6 +216,8 @@ pub(crate) struct Receivers<'c> {
     /// Whether the file can import something.
     imports: OnceCell<bool>,
     read: OnceCell<Option<Scopes<'c>>>,
+    /// Whether a script has a `new` at all.
+    constructs: OnceCell<bool>,
     /// The classes of the file with their methods, for those above one (0845).
     python_classes: OnceCell<Option<SelfClasses<'c>>>,
     script_classes: OnceCell<Option<ScriptClasses<'c>>>,
@@ -226,6 +230,7 @@ impl<'c> Receivers<'c> {
             content,
             imports: OnceCell::new(),
             read: OnceCell::new(),
+            constructs: OnceCell::new(),
             python_classes: OnceCell::new(),
             script_classes: OnceCell::new(),
         }
@@ -260,9 +265,14 @@ impl<'c> Receivers<'c> {
             None if python => (None, call.callee_name.as_str()),
             _ => return None,
         };
-        // The grammar does not read a line break after `new`.
-        let constructs = || self.content.contains("new ") || self.content.contains("new\t");
-        if (!python && !constructs()) || !has_method(method) {
+        // The grammar does not read a line break after `new`. Looked for once, as
+        // a long file has many calls.
+        let constructs = || {
+            *self
+                .constructs
+                .get_or_init(|| self.content.contains("new ") || self.content.contains("new\t"))
+        };
+        if !has_method(method) || (!python && !constructs()) {
             return None;
         }
         let scopes = self
@@ -282,23 +292,39 @@ impl<'c> Receivers<'c> {
         if scopes.objects.patched.contains(&(class, method)) {
             return None;
         }
-        let (own, from) = scopes.class_at(class, made_at)?;
+        let (declared_at, from) = scopes.class_at(class, made_at)?;
+        // The file replaces a method of a class from elsewhere. For one of its
+        // own, the row of the file says it.
+        if declared_at.is_none() && scopes.objects.prototyped.contains(&(class, method)) {
+            return None;
+        }
         let mut made = Made {
             method: method.to_string(),
-            own: own.map(str::to_string),
+            own: declared_at.map(|_| class.to_string()),
             above: None,
             from,
         };
-        if let Some(class) = own {
-            self.above(&mut made, scopes, class, made_at);
+        if let Some(declared_at) = declared_at {
+            self.above(&mut made, scopes, class, (declared_at, made_at))?;
         }
         Some(made)
     }
 
     /// The class above `class` of the file that `this.name` or `self.name` in it
-    /// would reach (0816, 0823), by the same rules.
-    fn above(&self, made: &mut Made, scopes: &Scopes<'c>, class: &str, made_at: usize) {
+    /// would reach (0816, 0823), by the same rules. `at` is where the class is
+    /// declared and where the object is made. `None` when the call has no
+    /// target: the class has the name for itself only, as `static`, and no
+    /// class above it has it.
+    fn above(
+        &self,
+        made: &mut Made,
+        scopes: &Scopes<'c>,
+        class: &str,
+        at: (usize, usize),
+    ) -> Option<()> {
+        let (declared_at, made_at) = at;
         // The marks know which names are private, to the class only.
+        let mut static_only = false;
         let mark = if scopes.python {
             self.python_classes
                 .get_or_init(|| read_self_classes(self.content))
@@ -308,8 +334,12 @@ impl<'c> Receivers<'c> {
             self.script_classes
                 .get_or_init(|| ScriptClasses::read(self.path, self.content))
                 .as_ref()
-                .and_then(|classes| classes.mark_of(class, &made.method))
+                .and_then(|classes| {
+                    static_only = classes.static_only(declared_at, &made.method);
+                    classes.mark_of(declared_at, &made.method)
+                })
         };
+        let mut found = false;
         match mark.as_deref().and_then(this_mark) {
             Some(ThisMark::Own(name)) => {
                 if let Some((owner, _)) = name.rsplit_once('.')
@@ -319,18 +349,29 @@ impl<'c> Receivers<'c> {
                         .patched
                         .contains(&(owner, made.method.as_str()))
                 {
-                    made.above = Some(owner.to_string());
+                    found = true;
+                    // A `static` name of the class is not asked.
+                    if static_only {
+                        made.own = Some(owner.to_string());
+                    } else {
+                        made.above = Some(owner.to_string());
+                    }
                 }
             }
             Some(ThisMark::Base(base)) => {
+                found = true;
                 made.from = if scopes.python {
                     scopes.find_top(base)
                 } else {
                     scopes.find(base, made_at)
                 };
+                if static_only {
+                    made.own = None;
+                }
             }
             None => {}
         }
+        (found || !static_only).then_some(())
     }
 
     /// The modules, or names of modules, that the receiver of `call` can be;
@@ -493,9 +534,10 @@ impl<'c> Scopes<'c> {
         None
     }
 
-    /// What the class `name` is at `at`: `Some` name when the file declares it,
-    /// else the imports that it can be (0845). `None` for anything else.
-    fn class_at(&self, name: &'c str, at: usize) -> Option<(Option<&'c str>, Vec<ModuleRef>)> {
+    /// What the class `name` is at `at`: where it is declared when the file
+    /// declares it, else the imports that it can be (0845). `None` for anything
+    /// else.
+    fn class_at(&self, name: &str, at: usize) -> Option<(Option<usize>, Vec<ModuleRef>)> {
         if !self.python && self.reassigned.contains(name) {
             return None;
         }
@@ -524,7 +566,8 @@ impl<'c> Scopes<'c> {
                         && bound.places.len() == 1
                         && !self.twice.contains(name)
                 };
-                return own.then_some((Some(name), Vec::new()));
+                let declared_at = bound.places.first().filter(|_| own)?.0;
+                return Some((Some(declared_at), Vec::new()));
             }
             open = scope.parent;
         }
@@ -1187,6 +1230,14 @@ fn patched_script(walk: &mut Walk<'_>, target: Node) {
             let object = unwrapped(object);
             if object.kind() == "identifier" {
                 walk.objects.patched.insert((text(object, content), member));
+            } else if object.kind() == "member_expression"
+                && let Some(property) = object.child_by_field_name("property")
+                && text(property, content) == "prototype"
+                && let Some(class) = object.child_by_field_name("object")
+                && class.kind() == "identifier"
+            {
+                let replaced = (text(class, content), member);
+                walk.objects.prototyped.insert(replaced);
             }
         }
     }

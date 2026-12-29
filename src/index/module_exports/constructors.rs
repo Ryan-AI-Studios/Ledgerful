@@ -10,6 +10,7 @@ use crate::index::call_facts::pattern_names;
 use crate::index::languages::python::{
     as_names, capture_names, imported_names, parameter_names, target_names,
 };
+use crate::index::languages::typescript::{function_value, script_methods};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -230,41 +231,171 @@ fn keeps_methods(class: Node, content: &str) -> bool {
         })
 }
 
-/// By class of a script, the names that it has a `get` or `set` of: a call of
-/// one calls a value, not the function (0845).
-pub(super) fn script_accessors<'c>(
+/// What a script writes under one owner name.
+#[derive(Default)]
+struct Members<'c> {
+    /// `get` and `set` of a class.
+    accessors: BTreeSet<&'c str>,
+    /// `static` functions of a class, and `Owner.name = function ..`.
+    statics: BTreeSet<&'c str>,
+    /// The other methods and fields with a function of a class body.
+    body: BTreeSet<&'c str>,
+    /// What is written on the prototype.
+    prototype: BTreeSet<&'c str>,
+}
+
+/// By class or function of a script, the names that a call on an object of it
+/// does not surely mean (0845): a `get` or `set`, a function that is `static`
+/// only, and a method of the class body that the prototype gets again.
+pub(super) fn script_hidden<'c>(
     root: Node,
     content: &'c str,
 ) -> BTreeMap<&'c str, BTreeSet<&'c str>> {
-    let mut found: BTreeMap<&'c str, BTreeSet<&'c str>> = BTreeMap::new();
-    if !content.contains("get ") && !content.contains("set ") {
-        return found;
+    let mut found: BTreeMap<&'c str, Members<'c>> = BTreeMap::new();
+    if !content.contains("class") && !content.contains("function") {
+        return BTreeMap::new();
     }
+    // `const p = Owner.prototype`, and the `object.name = ..` of the file.
+    let mut aliases: HashMap<&'c str, &'c str> = HashMap::new();
+    let mut assigned: Vec<(&'c str, &'c str)> = Vec::new();
+    // What `new` can be called on: no row for `exports.name` and the like.
+    let mut constructible: HashSet<&'c str> = HashSet::new();
     let mut nodes = vec![root];
     let mut cursor = root.walk();
     while let Some(node) = nodes.pop() {
-        if matches!(
-            node.kind(),
-            "class_declaration" | "abstract_class_declaration" | "class"
-        ) && let Some(name) = node.child_by_field_name("name")
-            && let Some(body) = node.child_by_field_name("body")
-        {
-            for member in parts(body) {
-                let mut words = member.walk();
-                if member.kind() == "method_definition"
-                    && member
-                        .children(&mut words)
-                        .any(|word| matches!(word.kind(), "get" | "set"))
-                    && let Some(accessor) = member.child_by_field_name("name")
+        match node.kind() {
+            "variable_declarator" => {
+                if let Some(name) = node.child_by_field_name("name")
+                    && let Some(value) = node.child_by_field_name("value")
                 {
-                    let class = found.entry(text(name, content)).or_default();
-                    class.insert(text(accessor, content));
+                    if let Some(owner) = prototype_owner(value, content) {
+                        aliases.insert(text(name, content), owner);
+                    } else if value.kind() == "class" || function_value(value).is_some() {
+                        constructible.insert(text(name, content));
+                    }
                 }
             }
+            "class_declaration" | "abstract_class_declaration" | "class" => {
+                if let Some(name) = node.child_by_field_name("name")
+                    && let Some(body) = node.child_by_field_name("body")
+                {
+                    constructible.insert(text(name, content));
+                    class_members(body, content, found.entry(text(name, content)).or_default());
+                }
+            }
+            "function_declaration" | "generator_function_declaration" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    constructible.insert(text(name, content));
+                }
+            }
+            "assignment_expression" => {
+                assigned_member(node, content, &mut found, &mut assigned);
+            }
+            _ => {}
         }
         nodes.extend(node.named_children(&mut cursor));
     }
+    for (object, name) in assigned {
+        if let Some(&owner) = aliases.get(object) {
+            found.entry(owner).or_default().prototype.insert(name);
+        }
+    }
+    // Also `Owner.prototype = { .. }`.
+    if content.contains("prototype") {
+        for method in script_methods(root, content).methods.values() {
+            if !method.is_static {
+                let members = found.entry(method.owner).or_default();
+                members.prototype.insert(method.name);
+            }
+        }
+    }
     found
+        .into_iter()
+        .filter(|(owner, _)| constructible.contains(owner))
+        .filter_map(|(owner, members)| {
+            let mut hidden = members.accessors;
+            let own = members
+                .statics
+                .iter()
+                .filter(|name| !members.body.contains(*name) && !members.prototype.contains(*name));
+            hidden.extend(own.copied());
+            hidden.extend(members.body.intersection(&members.prototype).copied());
+            (!hidden.is_empty()).then_some((owner, hidden))
+        })
+        .collect()
+}
+
+fn class_members<'c>(body: Node, content: &'c str, members: &mut Members<'c>) {
+    for member in parts(body) {
+        let Some(name) = member.child_by_field_name("name") else {
+            continue;
+        };
+        let name = text(name, content);
+        let mut cursor = member.walk();
+        let words: Vec<&str> = member.children(&mut cursor).map(|w| w.kind()).collect();
+        let statics = words.contains(&"static");
+        let function = match member.kind() {
+            "method_definition" if words.contains(&"get") || words.contains(&"set") => {
+                members.accessors.insert(name);
+                false
+            }
+            "method_definition" => true,
+            "public_field_definition" => member
+                .child_by_field_name("value")
+                .and_then(function_value)
+                .is_some(),
+            _ => false,
+        };
+        if function && statics {
+            members.statics.insert(name);
+        } else if function {
+            members.body.insert(name);
+        }
+    }
+}
+
+/// The `Owner` of `Owner.prototype`.
+fn prototype_owner<'c>(value: Node, content: &'c str) -> Option<&'c str> {
+    if value.kind() != "member_expression"
+        || text(value.child_by_field_name("property")?, content) != "prototype"
+    {
+        return None;
+    }
+    let owner = value.child_by_field_name("object")?;
+    (owner.kind() == "identifier").then(|| text(owner, content))
+}
+
+/// `Owner.name = function ..` and `Owner.prototype.name = ..`. Each
+/// `object.name = ..` also goes to `assigned`, for an alias.
+fn assigned_member<'c>(
+    node: Node,
+    content: &'c str,
+    found: &mut BTreeMap<&'c str, Members<'c>>,
+    assigned: &mut Vec<(&'c str, &'c str)>,
+) {
+    let Some(left) = node.child_by_field_name("left") else {
+        return;
+    };
+    if left.kind() != "member_expression" {
+        return;
+    }
+    let (Some(object), Some(property)) = (
+        left.child_by_field_name("object"),
+        left.child_by_field_name("property"),
+    ) else {
+        return;
+    };
+    let name = text(property, content);
+    if object.kind() == "identifier" {
+        assigned.push((text(object, content), name));
+        let value = node.child_by_field_name("right");
+        if value.and_then(function_value).is_some() {
+            let members = found.entry(text(object, content)).or_default();
+            members.statics.insert(name);
+        }
+    } else if let Some(owner) = prototype_owner(object, content) {
+        found.entry(owner).or_default().prototype.insert(name);
+    }
 }
 
 /// What the body of a class says, or `None` when it binds `__init__` in a way

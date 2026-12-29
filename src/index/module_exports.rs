@@ -20,8 +20,9 @@
 //! A row [`GIVEN_OBJECT`] with a class name says what a call on an object of
 //! the class may not be (0845): its lines are the names that are no method. A
 //! Python file has one for each class whose methods are sure, and without one
-//! no such call is linked. A script has one only for a class with a `get` or
-//! `set`.
+//! no such call is linked. A script has one only for a class or function with
+//! such a name: a `get` or `set`, a `static` function without one for the
+//! objects, or a method of the body that the prototype gets again.
 //!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
@@ -112,7 +113,7 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         }
         classes.declaring().collect()
     } else {
-        objects.extend(constructors::script_accessors(root, content));
+        objects.extend(constructors::script_hidden(root, content));
         constructors::script_classes(root, content)
             .into_iter()
             .collect()
