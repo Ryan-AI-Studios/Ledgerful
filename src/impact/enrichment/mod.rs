@@ -32,6 +32,7 @@ pub mod signature_delta;
 pub(crate) mod surface_changes;
 pub(crate) mod test_callers;
 pub mod test_gaps;
+pub(crate) mod ts_paths;
 use crate::impact::budget::AnalysisBudget;
 use crate::state::storage::StorageManager;
 use miette::Result;
