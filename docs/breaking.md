@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Tests written as methods, and Go tests, count (0835)
+
+A test file in Python, Go, Java, JavaScript, TypeScript, C or C++ also counts as a test of what a function or method in it calls or uses, when the index resolved that call, such as in a method of a `unittest` class or in a Go test of its own package. So the changes of `testCoverage`, `testGaps`, test hints, `tests`, `dead-code` and `index --check` that the entry for 0833 lists can now also come from such a file: the link has the kind `FILE_USE`, names no test, and leaves out `testSymbol`, `location.symbol` and `selector`. A call that the index did not resolve gives no link, and neither does a Rust file. The structural note of the test gaps now reads `test_mapping and FILE_USE links`. `verify` can predict such a test file and can add the commands of a rule that matches its path. It does not select tests by these links. `schemaVersion` is unchanged and no index rebuild is needed.
+
 ### A setting that is commented out in `.env.example` is declared (0834)
 
 `# NAME=value` in `.env.example` is the usual way to list an optional setting. It now declares `NAME`, so `config schema` lists it, and a change that reads it no longer gives `New environment variable dependency: NAME` but a line that ends with `, declared: NAME`. The name must be in capitals with `=` right behind it, and only `#` and blanks may stand before it. `config schema` shows the new names after the next index run. `ledger audit --limit 0` says `Not shown (limit 0).` where it said `None.` or `No history yet.`; its JSON is unchanged. In `testCoverage[].coveringTests` a test of two changed functions of one name in a file is listed once, not twice.

@@ -9,8 +9,8 @@
 use crate::impact::enrichment::blast::{Seed, normalize_path, populate_test_coverage};
 use crate::impact::lead::is_documentation_shaped;
 use crate::impact::packet::TestCoverage;
-use crate::index::script_tests::{self, ScriptTestLink};
 use crate::index::test_mapping::is_test_path;
+use crate::index::unnamed_tests::{self, UnnamedTestLink};
 use miette::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ pub const UNMAPPED_CAP: usize = 20;
 pub const MAPPED_SAMPLE_CAP: usize = 5;
 
 /// Structural honesty note (always emitted when a report is built).
-pub const STRUCTURAL_NOTE: &str = "Structural test_mapping and script FILE_USE links only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE/FILE_USE); not line coverage";
+pub const STRUCTURAL_NOTE: &str = "Structural test_mapping and FILE_USE links only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE/FILE_USE); not line coverage";
 /// LCOV ceiling note (always emitted; COVERAGE rows do not persist today).
 pub const LCOV_NOTE: &str =
     "LCOV COVERAGE mapping kind does not currently persist (DDL NOT NULL on test_symbol_id)";
@@ -221,12 +221,12 @@ fn probe_table(
                     "test_mapping COUNT(*) failed: {e}; not treating as empty_mapping"
                 )],
             )),
-            Ok(0) => match script_tests::any(conn) {
+            Ok(0) => match unnamed_tests::any(conn) {
                 Err(e) => Some(TestGapsReport::with_status(
                     TestGapsStatus::Unavailable,
                     source_seed_count,
                     vec![format!(
-                        "file_uses read failed: {e}; not treating as empty_mapping"
+                        "reading the calls of test files failed: {e}; not treating as empty_mapping"
                     )],
                 )),
                 Ok(false) => Some(TestGapsReport::with_status(
@@ -274,13 +274,13 @@ fn cap_mapped_sample(mut all: Vec<MappedSampleEntry>) -> Vec<MappedSampleEntry> 
     all
 }
 
-/// The report for script links that cannot be read.
-fn script_links_unread(source_seed_count: usize, err: &rusqlite::Error) -> TestGapsReport {
+/// The report for links of `unnamed_tests` that cannot be read.
+fn unnamed_links_unread(source_seed_count: usize, err: &rusqlite::Error) -> TestGapsReport {
     TestGapsReport::with_status(
         TestGapsStatus::Unavailable,
         source_seed_count,
         vec![format!(
-            "file_uses read failed during seed classification: {err}"
+            "reading the calls of test files failed during seed classification: {err}"
         )],
     )
 }
@@ -303,9 +303,9 @@ fn file_covering_count(
     conn: &Connection,
     file_id: Option<i64>,
     path: &str,
-    script: &[ScriptTestLink],
+    unnamed: &[UnnamedTestLink],
 ) -> Option<usize> {
-    let mut tests: BTreeSet<i64> = script
+    let mut tests: BTreeSet<i64> = unnamed
         .iter()
         .filter(|link| link.tested_file == path)
         .map(|link| link.test_file_id)
@@ -379,17 +379,17 @@ pub fn compute_change_set_test_gaps_from_seeds(
     }
 
     let seed_ids: Vec<i64> = source_seeds.iter().map(|s| s.symbol_id).collect();
-    let script_by_symbol = match script_tests::by_symbols(conn, &seed_ids) {
+    let unnamed_by_symbol = match unnamed_tests::by_symbols(conn, &seed_ids) {
         Ok(links) => links,
-        Err(e) => return script_links_unread(source_seed_count, &e),
+        Err(e) => return unnamed_links_unread(source_seed_count, &e),
     };
     let seed_paths: Vec<String> = source_seeds
         .iter()
         .map(|s| normalize_path(&s.file_path))
         .collect();
-    let script_by_file = match script_tests::by_tested_files(conn, &seed_paths) {
+    let unnamed_by_file = match unnamed_tests::by_tested_files(conn, &seed_paths) {
         Ok(links) => links,
-        Err(e) => return script_links_unread(source_seed_count, &e),
+        Err(e) => return unnamed_links_unread(source_seed_count, &e),
     };
 
     // Resolve file_id per seed path (batch-friendly sequential lookup).
@@ -411,7 +411,7 @@ pub fn compute_change_set_test_gaps_from_seeds(
             );
         };
         let sym_count = sym_count
-            + script_by_symbol
+            + unnamed_by_symbol
                 .iter()
                 .filter(|link| link.symbol_id == seed.symbol_id)
                 .count();
@@ -438,7 +438,7 @@ pub fn compute_change_set_test_gaps_from_seeds(
                 );
             }
         };
-        let Some(file_count) = file_covering_count(conn, file_id, &file, &script_by_file) else {
+        let Some(file_count) = file_covering_count(conn, file_id, &file, &unnamed_by_file) else {
             return TestGapsReport::with_status(
                 TestGapsStatus::Unavailable,
                 source_seed_count,
@@ -526,9 +526,9 @@ pub fn compute_change_set_test_gaps_from_files(
         .with_omitted_docs(omitted_docs_count);
     }
 
-    let script_by_file = match script_tests::by_tested_files(conn, &source_paths) {
+    let unnamed_by_file = match unnamed_tests::by_tested_files(conn, &source_paths) {
         Ok(links) => links,
-        Err(e) => return script_links_unread(source_seed_count, &e),
+        Err(e) => return unnamed_links_unread(source_seed_count, &e),
     };
 
     let mut file_mapped = 0usize;
@@ -548,7 +548,7 @@ pub fn compute_change_set_test_gaps_from_files(
                 );
             }
         };
-        let Some(file_count) = file_covering_count(conn, file_id, file, &script_by_file) else {
+        let Some(file_count) = file_covering_count(conn, file_id, file, &unnamed_by_file) else {
             return TestGapsReport::with_status(
                 TestGapsStatus::Unavailable,
                 source_seed_count,

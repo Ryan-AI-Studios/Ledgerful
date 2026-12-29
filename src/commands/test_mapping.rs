@@ -383,7 +383,7 @@ fn format_mapped_product_picker(conn: &rusqlite::Connection) -> Result<String> {
         .into_diagnostic()?;
 
     let mut counts: BTreeMap<String, i64> = rows.into_iter().collect();
-    for link in crate::index::script_tests::all(conn).into_diagnostic()? {
+    for link in crate::index::unnamed_tests::all(conn).into_diagnostic()? {
         *counts.entry(link.tested_file).or_default() += 1;
     }
     let mut rows: Vec<(String, i64)> = counts.into_iter().collect();

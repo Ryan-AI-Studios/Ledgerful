@@ -130,6 +130,8 @@ Not covered: uses through a namespace (`a.x`, `import * as ns`, `import a`), `im
 
 The first line of `change-context` names the strongest reason and counts the others, for example `high: signature of parse_config changed, load_project still calls it (+12 more)`.
 
+**Tests without a name (0833, 0835).** A test file counts as a test of a function and of its file also when the index cannot name the test (`FILE_USE`). A JavaScript or TypeScript test file does so when it uses the function outside any named function, such as in the callback of `test(..)`. A test file in Python, Go, Java, JavaScript, TypeScript, C or C++ also counts as a test of what a function or method in it calls or uses, when the index resolved that call, such as in a method of a `unittest` class or in a Go test of its own package. A Rust test file gives no such link, and a call that the index did not resolve gives none.
+
 ## 3. High-Performance Code Search & Navigation
 
 Compiler-grade search and conceptual discovery.

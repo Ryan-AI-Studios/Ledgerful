@@ -30,6 +30,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A test file in Python, Go, Java, JavaScript, TypeScript, C or C++ also counts as a test of what a function or method in it calls or uses, when the index resolved that call, such as in a method of a `unittest` class or in a Go test of its own package. Before, only a test that is a function and that imports what it tests was linked, so `change-context` could say `empty_mapping` and count such a function as not covered. The link names the test file and no test, and its kind is `FILE_USE`. A Rust test file gives no such link, and the choice of tests that `verify` runs is unchanged.
 - A setting that is commented out in `.env.example`, such as `# API_URL=`, now counts as declared. Before, a change that read it was told that the variable is new and not declared, and `config schema` did not list it.
 - `ledger audit --limit 0` now says `Not shown (limit 0).` instead of `None.` and `No history yet.`.
 - The install guide names the oldest Linux that the published program runs on (glibc 2.34).

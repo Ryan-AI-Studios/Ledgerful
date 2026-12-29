@@ -13,8 +13,8 @@ use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
     SymbolChange, TestCoverage, primary_changes,
 };
-use crate::index::script_tests;
 use crate::index::symbols::{META_IN_TESTS, Symbol};
+use crate::index::unnamed_tests;
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
 use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, params_from_iter};
@@ -991,7 +991,7 @@ pub fn derive_structural_couplings(
 }
 
 /// First production writer for `test_coverage` / test hints from `test_mapping`
-/// and the script tests of `file_uses`.
+/// and the links of `unnamed_tests`.
 pub fn populate_test_coverage(
     conn: &Connection,
     seeds: &[Seed],
@@ -1071,9 +1071,9 @@ pub fn populate_test_coverage(
             });
     }
 
-    // Script tests that use a seed outside any function (0833). A failed read
+    // Test files whose test the index cannot name (0833, 0835). A failed read
     // leaves them out, as above; the gap report then disagrees and says so.
-    for link in script_tests::by_symbols(conn, &seed_ids).unwrap_or_default() {
+    for link in unnamed_tests::by_symbols(conn, &seed_ids).unwrap_or_default() {
         hints.insert(link.test_file.clone());
         // Only functions have covering tests; see `test_gaps`.
         if link.symbol_kind != "Function" {
@@ -1086,7 +1086,7 @@ pub fn populate_test_coverage(
                 test_file: link.test_file,
                 test_symbol: None,
                 confidence: 1.0,
-                mapping_kind: script_tests::KIND.to_string(),
+                mapping_kind: unnamed_tests::KIND.to_string(),
             });
     }
 

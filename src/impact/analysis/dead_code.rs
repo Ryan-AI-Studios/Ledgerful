@@ -654,8 +654,8 @@ mod tests {
     fn test_test_coverage_of_a_script_test() {
         let (storage, _cozo) = in_memory_storage_with_cozo();
         let conn = storage.get_connection();
-        crate::index::script_tests::fixture::files(conn);
-        crate::index::script_tests::fixture::uses(conn, 2, 1);
+        crate::index::unnamed_tests::fixture::files(conn);
+        crate::index::unnamed_tests::fixture::uses(conn, 2, 1);
 
         let config = default_config();
         let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);

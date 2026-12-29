@@ -1139,7 +1139,7 @@ fn mapped_coverage(
 
     let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     let tested_paths: Vec<&str> = paths.iter().map(String::as_str).collect();
-    for link in crate::index::script_tests::by_tested_files(conn, &tested_paths)? {
+    for link in crate::index::unnamed_tests::by_tested_files(conn, &tested_paths)? {
         rows.push((link.test_file, Some(link.symbol_id), link.tested_file));
     }
 

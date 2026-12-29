@@ -1,5 +1,6 @@
-//! 0833: a JavaScript or TypeScript test whose callback uses a function counts
-//! as a test of it and of its file.
+//! 0833 and 0835: a test that the index cannot name, such as a callback, a
+//! method of a `unittest` class or a Go test, counts as a test of what it uses
+//! and of its file.
 
 use crate::common::{
     git_add_and_commit, git_add_and_commit_if_dirty, git_cmd, nested_repo_root, run_cli_isolated,
@@ -244,4 +245,68 @@ fn script_links_stay_beside_the_rust_ones__slow() {
     let rust = mappings(root, "src/lib.rs");
     assert_eq!(rust.len(), 1, "{rust:?}");
     assert_eq!(rust[0].0, "tests/r.rs::r_is_one", "{rust:?}");
+}
+
+const KIT: &str =
+    "class Kit:\n    def run(self, a):\n        return a + 1\n\n\ndef f(a):\n    return a + 1\n";
+const KIT_EDITED: &str =
+    "class Kit:\n    def run(self, a):\n        return a + 1\n\n\ndef f(a):\n    return a + 2\n";
+const UNITTEST: &str = "import unittest\nfrom src.kit import f, Kit\n\n\nclass KitTest(unittest.TestCase):\n    def test_f(self):\n        self.assertEqual(f(1), 2)\n\n    def test_run(self):\n        self.assertEqual(Kit().run(1), 2)\n";
+const UNITTEST_WITHOUT_F: &str = "import unittest\nfrom src.kit import Kit\n\n\nclass KitTest(unittest.TestCase):\n    def test_run(self):\n        self.assertEqual(Kit().run(1), 2)\n";
+
+const GO: &str = "package kit\n\nfunc F(a int) int {\n\treturn a + 1\n}\n";
+const GO_EDITED: &str = "package kit\n\nfunc F(a int) int {\n\treturn a + 2\n}\n";
+const GO_TEST: &str = "package kit\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) {\n\tif F(1) != 2 {\n\t\tt.Fail()\n\t}\n}\n";
+
+/// `tests -e` and the test gaps of an edit of `source` agree on `test`.
+fn the_test_file_covers(root: &Path, source: &str, function: &str, edited: &str, test: &str) {
+    for entity in [source, function] {
+        assert_eq!(mappings(root, entity), file_uses_of(&[test]), "{entity}");
+    }
+    write(root, source, edited);
+    let gaps = coverage(root);
+    assert_eq!(gaps["status"], "available", "{gaps}");
+    assert_eq!(gaps["mappedCount"], 1, "{gaps}");
+    assert_eq!(gaps["unmappedCount"], 0, "{gaps}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_unittest_method_counts_as_a_test__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    indexed(
+        root,
+        &[("src/kit.py", KIT), ("tests/test_kit.py", UNITTEST)],
+    );
+
+    the_test_file_covers(root, "src/kit.py", "f", KIT_EDITED, "tests/test_kit.py");
+    assert_eq!(mappings(root, "run"), file_uses_of(&["tests/test_kit.py"]));
+    git_cmd(root, &["checkout", "-q", "--", "src/kit.py"]);
+
+    // A test that no longer calls `f` is no test of it.
+    write(root, "tests/test_kit.py", UNITTEST_WITHOUT_F);
+    ledgerful(root, &["index", "--incremental"]);
+    let output = json(root, &["tests", "-e", "f", "--json"]);
+    assert_eq!(output["resultCount"], 0, "{output}");
+    assert_eq!(mappings(root, "run"), file_uses_of(&["tests/test_kit.py"]));
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_go_test_of_its_own_package_counts_as_a_test__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    indexed(
+        root,
+        &[
+            ("go.mod", "module kit\n\ngo 1.23\n"),
+            ("kit.go", GO),
+            ("kit_test.go", GO_TEST),
+        ],
+    );
+
+    the_test_file_covers(root, "kit.go", "F", GO_EDITED, "kit_test.go");
 }

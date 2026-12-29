@@ -1,4 +1,4 @@
-use crate::index::script_tests::{self, ScriptTestLink};
+use crate::index::unnamed_tests::{self, UnnamedTestLink};
 use std::collections::BTreeSet;
 
 /// One mapped test with stored kind + location (0321).
@@ -7,7 +7,7 @@ pub struct MappedTest {
     /// Compat `"path::symbol"` string, or the path alone when no test is named.
     pub test: String,
     /// Stored `mapping_kind`: `IMPORT` | `SAME_FILE` | `NAMING_CONVENTION` | `MODULE`,
-    /// or `FILE_USE` for a script test that uses the code outside any function.
+    /// or `FILE_USE` for a test file whose test the index cannot name.
     pub kind: String,
     pub file: String,
     /// `None` for a `FILE_USE` link.
@@ -191,14 +191,14 @@ fn query_mapped_tests_by_symbol(conn: &rusqlite::Connection, name: &str) -> Vec<
 }
 
 /// Adds one entry for each test file of `links`.
-fn add_script_tests(tests: &mut Vec<MappedTest>, links: Vec<ScriptTestLink>) {
+fn add_unnamed_tests(tests: &mut Vec<MappedTest>, links: Vec<UnnamedTestLink>) {
     let files: BTreeSet<String> = links.into_iter().map(|link| link.test_file).collect();
     if files.is_empty() {
         return;
     }
     tests.extend(files.into_iter().map(|file| MappedTest {
         test: file.clone(),
-        kind: script_tests::KIND.to_string(),
+        kind: unnamed_tests::KIND.to_string(),
         file,
         symbol: None,
     }));
@@ -230,7 +230,7 @@ pub fn explain_test_mappings(
         Ok(c) => c,
         Err(_) => return TestMappingState::TableMissing,
     };
-    if total == 0 && !script_tests::any(conn).unwrap_or(false) {
+    if total == 0 && !unnamed_tests::any(conn).unwrap_or(false) {
         return TestMappingState::TableEmpty;
     }
 
@@ -244,9 +244,9 @@ pub fn explain_test_mappings(
             stored_path,
         } => {
             let mut mapped = query_mapped_tests_by_file(conn, file_id);
-            add_script_tests(
+            add_unnamed_tests(
                 &mut mapped,
-                script_tests::by_tested_files(conn, &[stored_path.as_str()]).unwrap_or_default(),
+                unnamed_tests::by_tested_files(conn, &[stored_path.as_str()]).unwrap_or_default(),
             );
             if mapped.is_empty() {
                 TestMappingState::NoMappingsForEntity {
@@ -261,10 +261,10 @@ pub fn explain_test_mappings(
         }
         ResolvedEntity::Symbol { name } => {
             let mut mapped = query_mapped_tests_by_symbol(conn, &name);
-            add_script_tests(
+            add_unnamed_tests(
                 &mut mapped,
                 symbol_ids_named(conn, &name)
-                    .and_then(|ids| script_tests::by_symbols(conn, &ids))
+                    .and_then(|ids| unnamed_tests::by_symbols(conn, &ids))
                     .unwrap_or_default(),
             );
             if mapped.is_empty() {
