@@ -320,7 +320,7 @@ pub(crate) fn execute_semantic_index(
                 "Semantic index complete: 0/0 files (full, nothing to process).",
             );
         }
-        return Ok(json.then(|| SemanticIndexJsonResult {
+        return Ok(json.then_some(SemanticIndexJsonResult {
             schema_version: 1,
             mode: mode_label,
             reason,
