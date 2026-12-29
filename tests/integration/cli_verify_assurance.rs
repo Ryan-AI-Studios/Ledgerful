@@ -2825,11 +2825,7 @@ fn cli_verify_node_live_zero_step_cases() {
         match case {
             "gitignore" => {
                 fs::write(root.join(".gitignore"), "bin\nobj\n").unwrap();
-                assert_node_stop_live(
-                    root,
-                    case,
-                    "changed path(s) outside what fast scope covers on a Node project: .gitignore",
-                );
+                assert_live_zero_step_pass(root, case);
             }
             "readme" => {
                 fs::write(root.join("README.md"), "# fx\n\nchanged\n").unwrap();
@@ -4520,16 +4516,12 @@ fn cli_verify_node_probe_b6_lone_cts_without_scanned_source_is_refused() {
 }
 
 #[test]
-fn cli_verify_node_probe_b7_lone_gitignore_in_config_only_repo_is_refused() {
+fn cli_verify_node_probe_b7_lone_gitignore_in_config_only_repo_runs_no_step() {
     let repo = wording_repo(&[("package.json", NODE_CLI_PACKAGE), (".gitignore", "bin/\n")]);
     fs::write(repo.path().join(".gitignore"), "bin/\nobj/\n").unwrap();
     fs::create_dir_all(repo.path().join("bin")).unwrap();
     fs::write(repo.path().join("bin/x.log"), "log\n").unwrap();
-    assert_node_stop_live(
-        repo.path(),
-        "gitignore_config_only",
-        "changed path(s) outside what fast scope covers on a Node project: .gitignore",
-    );
+    assert_live_zero_step_pass(repo.path(), "gitignore_config_only");
 }
 
 #[test]
