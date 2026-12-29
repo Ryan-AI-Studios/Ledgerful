@@ -317,10 +317,28 @@ fn code_marks(text: &str) -> Option<Vec<Mark>> {
 
 // --- Python and Rust ---
 
-/// The text behind the blanks and line ends at the start of `text`, and behind
-/// `token`, when `text` goes on with it.
+/// `text` without the blanks, line ends and comments at its start.
+fn skip_blanks(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while rest.starts_with('#') || rest.starts_with("//") {
+        let Some(end) = rest.find('\n') else {
+            return "";
+        };
+        rest = rest[end..].trim_start();
+    }
+    rest
+}
+
+/// The text behind `token`, when `text` goes on with it after blanks.
 fn after<'a>(text: &'a str, token: &str) -> Option<&'a str> {
-    text.trim_start().strip_prefix(token)
+    skip_blanks(text).strip_prefix(token)
+}
+
+/// What stands before the byte `at` in its own line. The line above says
+/// nothing about a name: it can be a comment that ends with a full stop.
+fn line_before(content: &str, at: usize) -> &str {
+    let before = &content[..at];
+    &before[before.rfind('\n').map_or(0, |end| end + 1)..]
 }
 
 /// The text behind `word`, when `text` goes on with that whole word.
@@ -342,7 +360,7 @@ fn is_name_char(c: char) -> bool {
 /// The content of the literal at the start of `text`, on one line and not
 /// empty, and what follows it.
 fn literal<'a>(text: &'a str, quotes: &[char]) -> Option<(&'a str, &'a str)> {
-    let text = text.trim_start();
+    let text = skip_blanks(text);
     let quote = text.chars().next().filter(|c| quotes.contains(c))?;
     let body = &text[1..];
     let end = body.find([quote, '\n'])?;
@@ -387,7 +405,19 @@ impl<'a> PyImports<'a> {
         for found in PY_FROM_OS.find_iter(content) {
             let rest = &content[found.end()..];
             let list = match rest.strip_prefix('(') {
-                Some(inner) => &inner[..inner.find(')').unwrap_or(inner.len())],
+                Some(inner) => {
+                    // Up to the `)` that no comment holds.
+                    let mut end = 0;
+                    for line in inner.split_inclusive('\n') {
+                        let code = line.split('#').next().unwrap_or(line);
+                        if let Some(close) = code.find(')') {
+                            end += close;
+                            break;
+                        }
+                        end += line.len();
+                    }
+                    &inner[..end]
+                }
                 None => {
                     // Up to the end of the line that no `\` goes on.
                     let mut end = 0;
@@ -473,8 +503,12 @@ fn python_place<'a>(
     found: &mut Vec<(&'a str, EnvUse, Range<usize>)>,
 ) {
     let word = &content[at.clone()];
-    let before = content[..at.start].trim_end();
-    let (original, start) = match before.strip_suffix('.') {
+    // The dot stands in the line of the name, its owner perhaps above.
+    let owner = line_before(content, at.start)
+        .trim_end()
+        .strip_suffix('.')
+        .and_then(|_| content[..at.start].trim_end().strip_suffix('.'));
+    let (original, start) = match owner {
         Some(owner) => {
             let owner = owner.trim_end();
             let head = owner.trim_end_matches(is_name_char);
@@ -586,9 +620,12 @@ fn code_end(text: &str) -> Option<usize> {
     let mut depth = 0_usize;
     let mut quote = None;
     let mut escaped = false;
+    let mut comment = false;
     for (at, byte) in text.bytes().take(MAX_LIST_BYTES).enumerate() {
         match (quote, byte) {
+            _ if comment => comment = byte != b'\n',
             _ if escaped => escaped = false,
+            (None, b'#') => comment = true,
             (Some(_), b'\\') => escaped = true,
             (Some(open), _) if byte == open => quote = None,
             (Some(_), _) => {}
@@ -606,14 +643,14 @@ fn code_end(text: &str) -> Option<usize> {
 
 /// Whether `del` of the same line takes what follows `before`.
 fn is_deleted(before: &str) -> bool {
-    let line = &before[before.rfind('\n').map_or(0, |end| end + 1)..];
-    after_word(last_statement(line), "del").is_some_and(|between| {
+    after_word(last_statement(line_before(before, before.len())), "del").is_some_and(|between| {
         // Not the index of another target, as in `del a[os.environ["B"]]`.
         between.matches('[').count() == between.matches(']').count()
     })
 }
 
-/// What follows the last `;` or `:` of a line outside brackets and strings.
+/// What follows the last `;` or `:` of a line outside brackets and strings, up
+/// to its comment.
 fn last_statement(line: &str) -> &str {
     let mut start = 0;
     let mut depth = 0_usize;
@@ -629,6 +666,7 @@ fn last_statement(line: &str) -> &str {
             (None, b'(' | b'[' | b'{') => depth += 1,
             (None, b')' | b']' | b'}') => depth = depth.saturating_sub(1),
             (None, b';' | b':') if depth == 0 => start = at + 1,
+            (None, b'#') => return &line[start..at],
             (None, _) => {}
         }
     }
@@ -642,21 +680,24 @@ fn starts_operand(before: &str) -> bool {
     const WORDS: [&str; 12] = [
         "if", "elif", "while", "and", "or", "not", "return", "assert", "else", "yield", "in", "is",
     ];
-    let trimmed = before.trim_end();
-    let first_on_line = before[trimmed.len()..].contains('\n');
-    match trimmed.chars().next_back() {
-        None => true,
-        Some(c) if is_name_char(c) => {
-            first_on_line
-                || WORDS
-                    .iter()
-                    .any(|word| before_word(trimmed, word).is_some())
-        }
-        Some('(' | '[' | '{' | ',' | ':' | '=' | ';' | '<' | '>') => true,
-        // The end of the statement above.
-        Some(')' | ']' | '}') => first_on_line,
-        Some(_) => false,
+    let own = line_before(before, before.len());
+    if !own.trim().is_empty() {
+        let own = own.trim_end();
+        return own.ends_with(['(', '[', '{', ',', ':', '=', ';', '<', '>'])
+            || WORDS.iter().any(|word| before_word(own, word).is_some());
     }
+    // The first one of its line: it goes on with the code above only behind an
+    // operator, another literal or a `\`.
+    before[..before.len() - own.len()]
+        .lines()
+        .rev()
+        .map(|line| last_statement(line).trim_end())
+        .find(|code| !code.is_empty())
+        .is_none_or(|code| {
+            !code.ends_with([
+                '+', '-', '*', '/', '%', '|', '&', '^', '@', '~', '"', '\'', '\\',
+            ])
+        })
 }
 
 // --- Rust ---
@@ -750,7 +791,7 @@ pub fn rust_env_vars(content: &str) -> Vec<(&str, EnvUse, Range<usize>)> {
     };
     for place in bare.find_iter(content) {
         // Not a method, a path of another module or a definition.
-        let before = content[..place.start()].trim_end();
+        let before = line_before(content, place.start()).trim_end();
         if before.ends_with(['.', ':']) || before_word(before, "fn").is_some() {
             continue;
         }
@@ -1046,6 +1087,22 @@ mod tests {
             ("if \"A%s\" % x in os.environ:", &[]),
             ("x = y if \"A\" in os.environ else z", &["A:r"]),
             ("print(\"A\" in os.environ)", &["A:r"]),
+            // The line above ends with a full stop or a comment.
+            ("# Read it.\nenviron[\"A\"]", &["A:r"]),
+            ("x = 1  # one.\ngetenv(\"A\")", &["A:r"]),
+            ("(os\n    .environ[\"A\"])", &["A:r"]),
+            ("(request\n    .environ[\"A\"])", &[]),
+            (
+                "x = [\n    # The key.\n    \"A\" in os.environ,\n]",
+                &["A:r"],
+            ),
+            ("if (  # a + b\n    \"A\" in os.environ):", &["A:r"]),
+            ("if (prefix +  # note\n    \"A\" in os.environ):", &[]),
+            ("os.environ.get(\n    \"A\",  # note)\n)", &["A:r"]),
+            (
+                "os.environ.get(\n    # The key.\n    \"A\", f(  # )\n    1))",
+                &["A:rd"],
+            ),
             ("x = [\n    \"A\" in os.environ,\n]", &["A:r"]),
             ("if (x and  # note\n    \"A\" in os.environ):", &["A:r"]),
             ("for name in os.environ:", &[]),
@@ -1073,7 +1130,7 @@ mod tests {
             ),
             ("environ = request.environ\nenviron.get(\"A\")\n", &[]),
             (
-                "from os import (\n    path,  # one\n    getenv,\n)\ngetenv(\"A\")\n",
+                "from os import (\n    path,  # one)\n    getenv,\n)\ngetenv(\"A\")\n",
                 &["A:r"],
             ),
             (
@@ -1104,6 +1161,14 @@ mod tests {
             ("env::set_var(\"A\", \"1\")", &["A:w"]),
             ("env::remove_var(\"A\")", &["A:w"]),
             ("use std::env::var;\nvar(\"A\")", &["A:r"]),
+            // The line above ends with a full stop, a colon or `fn`.
+            ("use std::env::var;\n// Read it.\nvar(\"A\")", &["A:r"]),
+            ("use std::env::var;\n// The fn\nvar(\"A\")", &["A:r"]),
+            ("use std::env::var;\n// Now:\nvar(\"A\")", &["A:r"]),
+            (
+                "std::env::var(\n    // The key.\n    \"A\", // note\n)",
+                &["A:r"],
+            ),
             (
                 "use std::env::{self, var as read, remove_var};\nread(\"A\"); remove_var(\"B\")",
                 &["A:r", "B:w"],
