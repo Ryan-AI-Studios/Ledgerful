@@ -111,10 +111,15 @@ impl ChunkFailureOutcomesJson {
     }
 }
 
-fn emit_semantic_json(result: &SemanticIndexJsonResult) -> Result<()> {
+/// The one line of `--json`. `to_stderr` when stdout belongs to a later part.
+pub(crate) fn emit_semantic_json(result: &SemanticIndexJsonResult, to_stderr: bool) -> Result<()> {
     let json = serde_json::to_string(result)
         .map_err(|e| miette::miette!("Failed to serialize semantic index JSON: {e}"))?;
-    println!("{json}");
+    if to_stderr {
+        eprintln!("{json}");
+    } else {
+        println!("{json}");
+    }
     Ok(())
 }
 
@@ -148,7 +153,7 @@ pub(crate) fn execute_semantic_index(
     force_incremental: bool,
     concurrency_override: Option<usize>,
     json: bool,
-) -> Result<()> {
+) -> Result<Option<SemanticIndexJsonResult>> {
     // DoD-1: refuse before any write when no embedding backend is configured.
     // Non-zero exit is intentional — the command cannot succeed meaningfully.
     if !crate::embed::client::is_embedding_backend_configured(&config.local_model) {
@@ -315,22 +320,19 @@ pub(crate) fn execute_semantic_index(
                 "Semantic index complete: 0/0 files (full, nothing to process).",
             );
         }
-        if json {
-            emit_semantic_json(&SemanticIndexJsonResult {
-                schema_version: 1,
-                mode: mode_label,
-                reason,
-                files_processed: 0,
-                files_candidates,
-                chunks_embedded: 0,
-                purged_foreign: if purged > 0 { Some(purged) } else { None },
-                up_to_date: true,
-                hnsw_rebuilt: None,
-                chunk_failed_files: None,
-                chunk_failure_outcomes: None,
-            })?;
-        }
-        return Ok(());
+        return Ok(json.then(|| SemanticIndexJsonResult {
+            schema_version: 1,
+            mode: mode_label,
+            reason,
+            files_processed: 0,
+            files_candidates,
+            chunks_embedded: 0,
+            purged_foreign: if purged > 0 { Some(purged) } else { None },
+            up_to_date: true,
+            hnsw_rebuilt: None,
+            chunk_failed_files: None,
+            chunk_failure_outcomes: None,
+        }));
     }
 
     // ── Phase 2: Configure Rayon thread pool (U13/U14) ──────────────────────
@@ -426,23 +428,20 @@ pub(crate) fn execute_semantic_index(
     );
     emit_semantic_progress(json, &complete_msg);
 
-    if json {
-        emit_semantic_json(&SemanticIndexJsonResult {
-            schema_version: 1,
-            mode: mode_label,
-            reason,
-            files_processed: files_indexed_count,
-            files_candidates,
-            chunks_embedded: chunks_to_embed,
-            purged_foreign: if purged > 0 { Some(purged) } else { None },
-            up_to_date: false,
-            hnsw_rebuilt: if hnsw_rebuilt { Some(true) } else { None },
-            chunk_failed_files: (dropped.total() > 0).then_some(dropped.total()),
-            chunk_failure_outcomes: (dropped.total() > 0)
-                .then(|| ChunkFailureOutcomesJson::from_outcome(&dropped)),
-        })?;
-    }
-    Ok(())
+    Ok(json.then(|| SemanticIndexJsonResult {
+        schema_version: 1,
+        mode: mode_label,
+        reason,
+        files_processed: files_indexed_count,
+        files_candidates,
+        chunks_embedded: chunks_to_embed,
+        purged_foreign: if purged > 0 { Some(purged) } else { None },
+        up_to_date: false,
+        hnsw_rebuilt: if hnsw_rebuilt { Some(true) } else { None },
+        chunk_failed_files: (dropped.total() > 0).then_some(dropped.total()),
+        chunk_failure_outcomes: (dropped.total() > 0)
+            .then(|| ChunkFailureOutcomesJson::from_outcome(&dropped)),
+    }))
 }
 
 pub(crate) fn execute_semantic_dry_run(

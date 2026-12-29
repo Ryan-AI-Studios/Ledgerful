@@ -18,6 +18,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Options beside `index --docs`, `--semantic` and `--check` are no longer dropped (0839)
+
+- `--check` runs before `--docs` and `--semantic`. It writes nothing, gives the exit code and JSON that it gives alone, and names the options that did not run on stderr. A CI step with `--check --strict --docs` can now fail where it passed without a check.
+- `--docs` or `--semantic` with `--contracts`, `--export-docs`, `--scip` or `--auto-scip` (for `--docs` also `--full` or `--incremental`) now runs those steps after it, so the command takes longer and writes more. A failed first part ends the run. `--docs --semantic` runs both.
+- `index --docs --json` prints one JSON object with `kind: "indexDocs"` instead of a line of text.
+- With `--json`, stdout holds only the document of the last step. What an earlier part reports, the `Doc:` lines of `--export-docs` and the skip line of `--contracts` go to stderr.
+
 ### More ways to read an environment variable are seen in Python and Rust (0838)
 
 `change-context`, `scan --impact`, `config schema` and the runtime usage of a changed file can name variables that they did not name before (the forms are in `docs/agent-output-contract.md`). Some results also go or change:

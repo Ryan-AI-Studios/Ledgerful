@@ -496,3 +496,28 @@ fn index_completes_a_state_directory_without_state() {
     succeed(root, &["index"]);
     assert!(root.join(".ledgerful/state/ledger.db").exists());
 }
+
+/// 0839: the steps beside `--semantic` run after it, and stdout under `--json`
+/// is the document of the last part.
+#[test]
+#[serial(test)]
+#[allow(non_snake_case)]
+fn steps_beside_semantic_run_after_it__slow() {
+    let server = FakeServer::start();
+    let tmp = repo(&server, &[2]);
+    let root = tmp.path();
+    let output = run_in(
+        root,
+        &["index", "--docs", "--semantic", "--export-docs", "--json"],
+    );
+    assert!(output.status.success(), "{}", text(&output));
+    let main: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&output)));
+    assert!(main.get("scip").is_some(), "{main}");
+    assert!(main.get("filesCandidates").is_none(), "{main}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("\"filesCandidates\""), "{stderr}");
+    assert!(!server.take_inputs().is_empty());
+    let exported = fs::read_dir(root.join(".ledgerful").join("docs")).map_or(0, Iterator::count);
+    assert!(exported > 0);
+}
