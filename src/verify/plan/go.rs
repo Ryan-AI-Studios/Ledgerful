@@ -17,7 +17,9 @@ use super::deno::{
 };
 use super::ecosystem::NO_PLANNER_TRIGGER;
 use super::embedded::{MAX_WALK_ENTRIES, pinned_walk};
-use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
+use super::non_code::{
+    is_git_ignore_file, is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path,
+};
 use super::python::{FOREIGN_MARKERS, MANIFEST_NAMES, MARKERS, is_root_project_document};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::RepositoryProfile;
@@ -103,6 +105,9 @@ fn classify_path(path: &Path) -> GoPath {
     }
     if is_packaging_or_bump_script(Path::new(&norm)) {
         return GoPath::Unowned(norm);
+    }
+    if is_git_ignore_file(Path::new(&norm)) {
+        return GoPath::CheapDocs;
     }
     if is_root_project_document(&norm) {
         return GoPath::CheapDocs;

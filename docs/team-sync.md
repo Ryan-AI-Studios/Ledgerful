@@ -136,6 +136,25 @@ ledgerful sync run
 Importer ledger rows for foreign `tx_id`s appear with `origin='PEER'`. Local SoT
 `device_id` is never overwritten by remote manifests.
 
+#### Checking synced entries
+
+`ledgerful verify --signatures` checks each `PEER` entry that has a signature.
+A changed entry is invalid, gives exit code 1 and is named with the device it
+came from. This machine cannot sign it again. Compare it with the entry on that
+device.
+
+`ledgerful ledger status --verify-signatures`, which the Git hooks that `init`
+installs run, names a changed synced entry too, but does not fail on it: a hook
+that did would stop every commit and push for good. It still fails on a damaged
+local entry.
+
+A `PEER` entry without a signature, or without its author and signature version
+(see below), is not checked and is not a failure. A check that
+finds no damage ends with how many entries were not checked and why. The local rules
+(`require_signing`, `min_sig_version`, pinned keys) are not applied to synced
+entries. `policy check` and `ledger re-sign` judge local entries
+only.
+
 #### Author and signature of synced entries
 
 A bundle carries the author and the signature version of each entry, so a `PEER`

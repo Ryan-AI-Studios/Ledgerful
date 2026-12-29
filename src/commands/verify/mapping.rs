@@ -1,12 +1,17 @@
+use crate::index::unnamed_tests::{self, UnnamedTestLink};
+use std::collections::BTreeSet;
+
 /// One mapped test with stored kind + location (0321).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedTest {
-    /// Compat `"path::symbol"` string.
+    /// Compat `"path::symbol"` string, or the path alone when no test is named.
     pub test: String,
-    /// Stored `mapping_kind`: `IMPORT` | `SAME_FILE` | `NAMING_CONVENTION` | `MODULE`.
+    /// Stored `mapping_kind`: `IMPORT` | `SAME_FILE` | `NAMING_CONVENTION` | `MODULE`,
+    /// or `FILE_USE` for a test file whose test the index cannot name.
     pub kind: String,
     pub file: String,
-    pub symbol: String,
+    /// `None` for a `FILE_USE` link.
+    pub symbol: Option<String>,
 }
 
 impl MappedTest {
@@ -163,7 +168,7 @@ fn mapped_test_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MappedTest>
         test: format!("{file}::{symbol}"),
         kind,
         file,
-        symbol,
+        symbol: Some(symbol),
     })
 }
 
@@ -185,6 +190,27 @@ fn query_mapped_tests_by_symbol(conn: &rusqlite::Connection, name: &str) -> Vec<
         .unwrap_or_default()
 }
 
+/// Adds one entry for each test file of `links`.
+fn add_unnamed_tests(tests: &mut Vec<MappedTest>, links: Vec<UnnamedTestLink>) {
+    let files: BTreeSet<String> = links.into_iter().map(|link| link.test_file).collect();
+    if files.is_empty() {
+        return;
+    }
+    tests.extend(files.into_iter().map(|file| MappedTest {
+        test: file.clone(),
+        kind: unnamed_tests::KIND.to_string(),
+        file,
+        symbol: None,
+    }));
+    tests.sort_by(|a, b| (&a.file, &a.symbol, &a.kind).cmp(&(&b.file, &b.symbol, &b.kind)));
+}
+
+fn symbol_ids_named(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare("SELECT id FROM project_symbols WHERE symbol_name = ?1")?
+        .query_map([name], |row| row.get(0))?
+        .collect()
+}
+
 /// Resolves test-mapping coverage for an entity against the real
 /// `test_mapping` schema (`test_symbol_id`/`test_file_id`/`tested_symbol_id`/
 /// `tested_file_id`). Path resolution: exact → module/extensionless alias →
@@ -204,7 +230,7 @@ pub fn explain_test_mappings(
         Ok(c) => c,
         Err(_) => return TestMappingState::TableMissing,
     };
-    if total == 0 {
+    if total == 0 && !unnamed_tests::any(conn).unwrap_or(false) {
         return TestMappingState::TableEmpty;
     }
 
@@ -217,7 +243,11 @@ pub fn explain_test_mappings(
             file_id,
             stored_path,
         } => {
-            let mapped = query_mapped_tests_by_file(conn, file_id);
+            let mut mapped = query_mapped_tests_by_file(conn, file_id);
+            add_unnamed_tests(
+                &mut mapped,
+                unnamed_tests::by_tested_files(conn, &[stored_path.as_str()]).unwrap_or_default(),
+            );
             if mapped.is_empty() {
                 TestMappingState::NoMappingsForEntity {
                     resolved_path: Some(stored_path),
@@ -230,7 +260,13 @@ pub fn explain_test_mappings(
             }
         }
         ResolvedEntity::Symbol { name } => {
-            let mapped = query_mapped_tests_by_symbol(conn, &name);
+            let mut mapped = query_mapped_tests_by_symbol(conn, &name);
+            add_unnamed_tests(
+                &mut mapped,
+                symbol_ids_named(conn, &name)
+                    .and_then(|ids| unnamed_tests::by_symbols(conn, &ids))
+                    .unwrap_or_default(),
+            );
             if mapped.is_empty() {
                 TestMappingState::NoMappingsForEntity {
                     resolved_path: None,
@@ -300,7 +336,7 @@ mod entity_path_resolution_tests {
             test: "src/index/test_mapping.rs::is_test".into(),
             kind: "SAME_FILE".into(),
             file: "src/index/test_mapping.rs".into(),
-            symbol: "is_test".into(),
+            symbol: Some("is_test".into()),
         };
         assert_eq!(
             mapped.display_line(),
@@ -368,7 +404,7 @@ mod mapping_kind_sql_tests {
                         test: "tests/lib_test.rs::test_lib_fn".into(),
                         kind: "NAMING_CONVENTION".into(),
                         file: "tests/lib_test.rs".into(),
-                        symbol: "test_lib_fn".into(),
+                        symbol: Some("test_lib_fn".into()),
                     }]
                 );
             }

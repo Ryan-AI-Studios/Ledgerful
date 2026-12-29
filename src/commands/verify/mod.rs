@@ -12,9 +12,10 @@ mod signatures;
 
 pub use diagnostic::{
     CheckpointResultKind, VerifyChainBreakJson, VerifyChainDimensionJson, VerifyCheckpointJson,
-    VerifyDryRunJson, VerifyDryRunStepJson, VerifyHealthJson, VerifyHealthLedgerJson,
-    VerifyHealthRunnerJson, VerifyHealthToolJson, VerifySignatureTrustJson,
-    VerifySignaturesDimensionJson, VerifySignaturesJson, refuse_mixed_verify_diagnostics,
+    VerifyDamagedEntryJson, VerifyDryRunJson, VerifyDryRunStepJson, VerifyHealthJson,
+    VerifyHealthLedgerJson, VerifyHealthRunnerJson, VerifyHealthToolJson, VerifyNotCheckedJson,
+    VerifyOtherOriginsJson, VerifySignatureTrustJson, VerifySignaturesDimensionJson,
+    VerifySignaturesJson, refuse_mixed_verify_diagnostics,
 };
 pub use dto::{
     FastCheckJson, FastCheckStepJson, VERIFY_JSON_SCHEMA_VERSION, VerifyBaseJson, VerifyCliJson,

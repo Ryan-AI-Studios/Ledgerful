@@ -10,9 +10,11 @@ use crate::impact::enrichment::blast::{Seed, normalize_path, populate_test_cover
 use crate::impact::lead::is_documentation_shaped;
 use crate::impact::packet::TestCoverage;
 use crate::index::test_mapping::is_test_path;
+use crate::index::unnamed_tests::{self, UnnamedTestLink};
 use miette::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Cap on `unmapped` entries in a report.
 pub const UNMAPPED_CAP: usize = 20;
@@ -20,8 +22,7 @@ pub const UNMAPPED_CAP: usize = 20;
 pub const MAPPED_SAMPLE_CAP: usize = 5;
 
 /// Structural honesty note (always emitted when a report is built).
-pub const STRUCTURAL_NOTE: &str =
-    "Structural test_mapping only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE); not line coverage";
+pub const STRUCTURAL_NOTE: &str = "Structural test_mapping and FILE_USE links only (IMPORT/NAMING_CONVENTION/SAME_FILE/MODULE/FILE_USE); not line coverage";
 /// LCOV ceiling note (always emitted; COVERAGE rows do not persist today).
 pub const LCOV_NOTE: &str =
     "LCOV COVERAGE mapping kind does not currently persist (DDL NOT NULL on test_symbol_id)";
@@ -220,11 +221,21 @@ fn probe_table(
                     "test_mapping COUNT(*) failed: {e}; not treating as empty_mapping"
                 )],
             )),
-            Ok(0) => Some(TestGapsReport::with_status(
-                TestGapsStatus::EmptyMapping,
-                source_seed_count,
-                collect_extra_notes(conn, opts),
-            )),
+            Ok(0) => match unnamed_tests::any(conn) {
+                Err(e) => Some(TestGapsReport::with_status(
+                    TestGapsStatus::Unavailable,
+                    source_seed_count,
+                    vec![format!(
+                        "reading the calls of test files failed: {e}; not treating as empty_mapping"
+                    )],
+                )),
+                Ok(false) => Some(TestGapsReport::with_status(
+                    TestGapsStatus::EmptyMapping,
+                    source_seed_count,
+                    collect_extra_notes(conn, opts),
+                )),
+                Ok(true) => None,
+            },
             Ok(_) => None,
         },
     }
@@ -263,6 +274,17 @@ fn cap_mapped_sample(mut all: Vec<MappedSampleEntry>) -> Vec<MappedSampleEntry> 
     all
 }
 
+/// The report for links of `unnamed_tests` that cannot be read.
+fn unnamed_links_unread(source_seed_count: usize, err: &rusqlite::Error) -> TestGapsReport {
+    TestGapsReport::with_status(
+        TestGapsStatus::Unavailable,
+        source_seed_count,
+        vec![format!(
+            "reading the calls of test files failed during seed classification: {err}"
+        )],
+    )
+}
+
 /// Count covering test symbols for a tested symbol id. None on query failure.
 fn symbol_covering_count(conn: &Connection, symbol_id: i64) -> Option<usize> {
     conn.query_row(
@@ -274,15 +296,32 @@ fn symbol_covering_count(conn: &Connection, symbol_id: i64) -> Option<usize> {
     .map(|c| c as usize)
 }
 
-/// Count distinct covering test files for a tested file id. None on query failure.
-fn file_covering_count(conn: &Connection, file_id: i64) -> Option<usize> {
-    conn.query_row(
-        "SELECT COUNT(DISTINCT test_file_id) FROM test_mapping WHERE tested_file_id = ?1",
-        [file_id],
-        |row| row.get::<_, i64>(0),
-    )
-    .ok()
-    .map(|c| c as usize)
+/// Count distinct covering test files for a tested file, over both sources.
+/// `file_id` is `None` for a path without named links to look up. `None` on
+/// query failure.
+fn file_covering_count(
+    conn: &Connection,
+    file_id: Option<i64>,
+    path: &str,
+    unnamed: &[UnnamedTestLink],
+) -> Option<usize> {
+    let mut tests: BTreeSet<i64> = unnamed
+        .iter()
+        .filter(|link| link.tested_file == path)
+        .map(|link| link.test_file_id)
+        .collect();
+    if let Some(file_id) = file_id {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT test_file_id FROM test_mapping WHERE tested_file_id = ?1")
+            .ok()?;
+        let named = stmt
+            .query_map([file_id], |row| row.get::<_, Option<i64>>(0))
+            .ok()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .ok()?;
+        tests.extend(named.into_iter().flatten());
+    }
+    Some(tests.len())
 }
 
 /// Whether no test can be linked to this symbol: the mapping links functions
@@ -339,6 +378,20 @@ pub fn compute_change_set_test_gaps_from_seeds(
         .with_omitted_docs(omitted_docs_count);
     }
 
+    let seed_ids: Vec<i64> = source_seeds.iter().map(|s| s.symbol_id).collect();
+    let unnamed_by_symbol = match unnamed_tests::by_symbols(conn, &seed_ids) {
+        Ok(links) => links,
+        Err(e) => return unnamed_links_unread(source_seed_count, &e),
+    };
+    let seed_paths: Vec<String> = source_seeds
+        .iter()
+        .map(|s| normalize_path(&s.file_path))
+        .collect();
+    let unnamed_by_file = match unnamed_tests::by_tested_files(conn, &seed_paths) {
+        Ok(links) => links,
+        Err(e) => return unnamed_links_unread(source_seed_count, &e),
+    };
+
     // Resolve file_id per seed path (batch-friendly sequential lookup).
     let mut symbol_mapped = 0usize;
     let mut file_mapped = 0usize;
@@ -357,6 +410,11 @@ pub fn compute_change_set_test_gaps_from_seeds(
                 ],
             );
         };
+        let sym_count = sym_count
+            + unnamed_by_symbol
+                .iter()
+                .filter(|link| link.symbol_id == seed.symbol_id)
+                .count();
         if sym_count > 0 {
             symbol_mapped += 1;
             mapped_all.push(MappedSampleEntry {
@@ -380,21 +438,15 @@ pub fn compute_change_set_test_gaps_from_seeds(
                 );
             }
         };
-        let file_count = match file_id {
-            Some(fid) => match file_covering_count(conn, fid) {
-                Some(c) => c,
-                None => {
-                    return TestGapsReport::with_status(
-                        TestGapsStatus::Unavailable,
-                        source_seed_count,
-                        vec![
-                            "test_mapping file coverage COUNT failed during seed classification"
-                                .to_string(),
-                        ],
-                    );
-                }
-            },
-            None => 0,
+        let Some(file_count) = file_covering_count(conn, file_id, &file, &unnamed_by_file) else {
+            return TestGapsReport::with_status(
+                TestGapsStatus::Unavailable,
+                source_seed_count,
+                vec![
+                    "test_mapping file coverage COUNT failed during seed classification"
+                        .to_string(),
+                ],
+            );
         };
         if file_count > 0 {
             file_mapped += 1;
@@ -474,6 +526,11 @@ pub fn compute_change_set_test_gaps_from_files(
         .with_omitted_docs(omitted_docs_count);
     }
 
+    let unnamed_by_file = match unnamed_tests::by_tested_files(conn, &source_paths) {
+        Ok(links) => links,
+        Err(e) => return unnamed_links_unread(source_seed_count, &e),
+    };
+
     let mut file_mapped = 0usize;
     let mut unmapped_all: Vec<UnmappedGapEntry> = Vec::new();
     let mut mapped_all: Vec<MappedSampleEntry> = Vec::new();
@@ -491,21 +548,15 @@ pub fn compute_change_set_test_gaps_from_files(
                 );
             }
         };
-        let file_count = match file_id {
-            Some(fid) => match file_covering_count(conn, fid) {
-                Some(c) => c,
-                None => {
-                    return TestGapsReport::with_status(
-                        TestGapsStatus::Unavailable,
-                        source_seed_count,
-                        vec![
-                            "test_mapping file coverage COUNT failed during file-level classification"
-                                .to_string(),
-                        ],
-                    );
-                }
-            },
-            None => 0,
+        let Some(file_count) = file_covering_count(conn, file_id, file, &unnamed_by_file) else {
+            return TestGapsReport::with_status(
+                TestGapsStatus::Unavailable,
+                source_seed_count,
+                vec![
+                    "test_mapping file coverage COUNT failed during file-level classification"
+                        .to_string(),
+                ],
+            );
         };
         if file_count > 0 {
             file_mapped += 1;

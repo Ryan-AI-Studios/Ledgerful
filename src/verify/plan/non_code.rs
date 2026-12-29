@@ -58,6 +58,14 @@ pub(crate) fn all_non_code_cheap(packet: &ImpactPacket) -> bool {
             .all(|c| is_non_code_cheap_path(&c.path))
 }
 
+/// 0840: a `.gitignore` in any directory. It names files for git to leave out and
+/// holds no code, so the Go, Python, Node and Deno planners take it as a
+/// document. This is the one place that says so. It is not in `CHEAP_EXACT`,
+/// which Rust plans and the engine tree also ask.
+pub(super) fn is_git_ignore_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".gitignore")
+}
+
 /// Packaging templates or the bump-manifests scripts (A2 inject trigger).
 pub(crate) fn is_packaging_or_bump_script(path: &Path) -> bool {
     let norm = normalize_cheap_path(path);

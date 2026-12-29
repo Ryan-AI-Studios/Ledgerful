@@ -60,6 +60,7 @@ pub(crate) mod test_links;
 pub mod test_mapping;
 pub mod topology;
 pub mod types;
+pub(crate) mod unnamed_tests;
 pub mod walker;
 pub mod worker_pool;
 

@@ -507,7 +507,7 @@ fn remove_extracted_block(result: &mut String, block: &str) -> bool {
 /// earlier droppable extras and keep the later (last) occurrence. Unknown
 /// stays. After a near-miss rewrite, intent/post-commit extras are often
 /// byte-identical unstamped Stale — drop the first (legacy-origin), keep the
-/// later product body; **0121** refresh then Stale→v2.
+/// later product body; **0121** refresh then replaces it.
 fn collapse_same_brand_current_blocks(content: &str) -> (String, bool) {
     let known_rewritten: Vec<String> = known_generated_legacy_blocks()
         .iter()

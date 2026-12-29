@@ -2,6 +2,7 @@ use crate::impact::enrichment::blast::{Seed, resolve_seeds};
 use crate::impact::enrichment::coupling::apply_temporal_presentation;
 use crate::impact::packet::{ImpactPacket, primary_changes};
 use crate::impact::temporal::TouchedPaths;
+use crate::index::unnamed_tests;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use crate::state::storage::packets::{PREDICTOR_SNAPSHOT_HISTORY_CAP, PacketHistory};
@@ -315,7 +316,8 @@ impl OutcomePredictor {
         let conn = storage.get_connection();
         let has_rows = |sql: &str| conn.query_row(sql, [], |_| Ok(())).is_ok();
         let has_edges = has_rows("SELECT 1 FROM structural_edges LIMIT 1");
-        let has_mappings = has_rows("SELECT 1 FROM test_mapping LIMIT 1");
+        let has_mappings = has_rows("SELECT 1 FROM test_mapping LIMIT 1")
+            || unnamed_tests::any(conn).unwrap_or(false);
         if !has_edges && !has_mappings {
             return Default::default();
         }
@@ -460,6 +462,12 @@ impl OutcomePredictor {
             }
         }
 
+        // These links name no test; only the file is predicted.
+        let seed_ids: Vec<i64> = seeds.iter().map(|seed| seed.symbol_id).collect();
+        for link in unnamed_tests::by_symbols(conn, &seed_ids)? {
+            mappings.entry(link.test_file).or_default();
+        }
+
         Ok(TestMappingData { mappings })
     }
 }
@@ -487,6 +495,27 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_script_test_is_predicted_by_its_file() {
+        let storage = in_memory_storage();
+        let conn = storage.get_connection();
+        crate::index::unnamed_tests::fixture::files(conn);
+        crate::index::unnamed_tests::fixture::uses(conn, 2, 1);
+        let seeds = [Seed {
+            change: None,
+            symbol_id: 1,
+            name: "f".to_string(),
+            file_path: "src/a.ts".to_string(),
+            qualified_name: None,
+        }];
+
+        let data = OutcomePredictor::fetch_test_mapping_data(conn, &seeds).unwrap();
+
+        let files: Vec<&str> = data.mappings.keys().map(String::as_str).collect();
+        assert_eq!(files, ["tests/a.test.ts"]);
+        assert!(data.mappings.values().all(BTreeSet::is_empty));
     }
 
     #[test]

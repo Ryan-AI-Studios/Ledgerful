@@ -21,7 +21,7 @@ pub(crate) use state::set_built;
 pub use state::{CallGraphState, RESOLVE_RULES, call_graph_state};
 pub(crate) use state::{
     build_ms, claim_post_commit_rebuild, generation as call_graph_generation,
-    invalidate as invalidate_call_graph, set_build_ms,
+    invalidate as invalidate_call_graph, post_commit_claim, set_build_ms,
 };
 pub(crate) use types::{
     ABOVE_EVIDENCE, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ITSELF_EVIDENCE, InitMark, LOADED_CALL,

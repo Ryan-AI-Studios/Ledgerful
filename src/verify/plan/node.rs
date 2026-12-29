@@ -12,7 +12,9 @@ use super::deno::{
     MAX_ARG_BYTES, has_only_normal_components, is_regular_file_within, list_text,
     normalize_utf8_path,
 };
-use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
+use super::non_code::{
+    is_git_ignore_file, is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path,
+};
 use super::python::{FOREIGN_MARKERS, MANIFEST_NAMES, MARKERS, is_root_project_document};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::{DetectionEvidence, RepositoryProfile};
@@ -136,6 +138,9 @@ fn classify_path(path: &Path) -> NodePath {
     }
     if is_packaging_or_bump_script(Path::new(&norm)) {
         return NodePath::Unowned(norm);
+    }
+    if is_git_ignore_file(Path::new(&norm)) {
+        return NodePath::CheapDocs;
     }
     if is_root_project_document(&norm) {
         return NodePath::CheapDocs;

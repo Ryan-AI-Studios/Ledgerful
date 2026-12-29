@@ -364,7 +364,9 @@ pub fn execute_scan_with_save(
 
     let prospective = !paths.is_empty();
     let prospective_parsed = if prospective {
-        Some(crate::commands::impact::parse_prospective_paths(&paths)?)
+        Some(crate::commands::impact::parse_prospective_paths(
+            work_dir, &paths,
+        )?)
     } else {
         None
     };

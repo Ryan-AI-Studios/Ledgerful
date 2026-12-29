@@ -75,7 +75,9 @@ pub struct SignatureDelta {
 #[serde(rename_all = "camelCase")]
 pub struct CoveringTest {
     pub test_file: String,
-    pub test_symbol: String,
+    /// `None` for a `FILE_USE` link, which names no test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_symbol: Option<String>,
     pub confidence: f64,
     pub mapping_kind: String,
 }

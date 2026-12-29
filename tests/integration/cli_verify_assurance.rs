@@ -1675,7 +1675,26 @@ fn assert_live_refusal(root: &Path, case: &str, expected: &str) {
 }
 
 #[test]
-fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_is_refused() {
+fn cli_verify_live_pin_node_config_only_repo_lone_nvmrc_is_refused() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write_python_cli_fixture(
+        root,
+        &[("package.json", NODE_CLI_PACKAGE), (".nvmrc", "20\n")],
+    );
+    git_add_and_commit(root, "init");
+    fs::write(root.join(".nvmrc"), "22\n").unwrap();
+
+    assert_node_stop_live(
+        root,
+        "node_lone_nvmrc",
+        "changed path(s) outside what fast scope covers on a Node project: .nvmrc",
+    );
+}
+
+#[test]
+fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_passes_zero_step() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     setup_git_repo(root);
@@ -1686,11 +1705,7 @@ fn cli_verify_live_pin_node_config_only_repo_lone_gitignore_is_refused() {
     git_add_and_commit(root, "init");
     fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
 
-    assert_node_stop_live(
-        root,
-        "node_lone_gitignore",
-        "changed path(s) outside what fast scope covers on a Node project: .gitignore",
-    );
+    assert_live_zero_step_pass(root, "node_lone_gitignore");
 }
 
 #[test]
@@ -2544,15 +2559,15 @@ fn cli_verify_go_fast_sibling_test_dry_run_plans_go_test() {
 }
 
 #[test]
-fn cli_verify_go_fast_go_mod_and_gitignore_refuse_through_live_overlay() {
+fn cli_verify_go_fast_go_mod_and_nvmrc_refuse_through_live_overlay() {
     let cases = [
         (
             "go_mod",
             "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.mod; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
         ),
         (
-            "gitignore",
-            "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: .gitignore; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+            "nvmrc",
+            "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: .nvmrc; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
         ),
     ];
     for (case, expected) in cases {
@@ -2567,8 +2582,8 @@ fn cli_verify_go_fast_go_mod_and_gitignore_refuse_through_live_overlay() {
                 ("a/a_test.go", "package x\n"),
             ],
         );
-        if case == "gitignore" {
-            write_python_cli_fixture(root, &[(".gitignore", "bin\n")]);
+        if case == "nvmrc" {
+            write_python_cli_fixture(root, &[(".nvmrc", "20\n")]);
         }
         git_add_and_commit(root, "init");
         match case {
@@ -2576,7 +2591,7 @@ fn cli_verify_go_fast_go_mod_and_gitignore_refuse_through_live_overlay() {
                 fs::write(root.join("go.mod"), "module fx\n\ngo 1.23\n").unwrap();
             }
             _ => {
-                fs::write(root.join(".gitignore"), "bin\ntmp/\n").unwrap();
+                fs::write(root.join(".nvmrc"), "22\n").unwrap();
             }
         }
         let out = spawn_verify(
@@ -2810,11 +2825,7 @@ fn cli_verify_node_live_zero_step_cases() {
         match case {
             "gitignore" => {
                 fs::write(root.join(".gitignore"), "bin\nobj\n").unwrap();
-                assert_node_stop_live(
-                    root,
-                    case,
-                    "changed path(s) outside what fast scope covers on a Node project: .gitignore",
-                );
+                assert_live_zero_step_pass(root, case);
             }
             "readme" => {
                 fs::write(root.join("README.md"), "# fx\n\nchanged\n").unwrap();
@@ -4505,16 +4516,12 @@ fn cli_verify_node_probe_b6_lone_cts_without_scanned_source_is_refused() {
 }
 
 #[test]
-fn cli_verify_node_probe_b7_lone_gitignore_in_config_only_repo_is_refused() {
+fn cli_verify_node_probe_b7_lone_gitignore_in_config_only_repo_runs_no_step() {
     let repo = wording_repo(&[("package.json", NODE_CLI_PACKAGE), (".gitignore", "bin/\n")]);
     fs::write(repo.path().join(".gitignore"), "bin/\nobj/\n").unwrap();
     fs::create_dir_all(repo.path().join("bin")).unwrap();
     fs::write(repo.path().join("bin/x.log"), "log\n").unwrap();
-    assert_node_stop_live(
-        repo.path(),
-        "gitignore_config_only",
-        "changed path(s) outside what fast scope covers on a Node project: .gitignore",
-    );
+    assert_live_zero_step_pass(repo.path(), "gitignore_config_only");
 }
 
 #[test]
@@ -7871,4 +7878,64 @@ fn cli_verify_names_a_deleted_source_without_a_known_test__slow() {
     let value = parse_json(&spawn_verify(root, &args, None));
     assert_eq!(value["refused"], false, "{value}");
     assert_eq!(value["changedSourcesWithoutTests"], named, "{value}");
+}
+
+/// 0840: `init` writes `.gitignore`, which is not committed yet in a new project.
+/// The quick check still plans for the changed source, with a `.gitignore` of the
+/// project's own before `init` and without one.
+#[test]
+fn cli_verify_go_fast_plans_beside_the_gitignore_init_wrote() {
+    for committed in [false, true] {
+        let mut files = wording_go_files().to_vec();
+        if committed {
+            files.push((".gitignore", "bin\n"));
+        }
+        let repo = wording_repo(&files);
+        let root = repo.path();
+        let init = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
+            .arg("init")
+            .current_dir(root)
+            .env("LEDGERFUL_NON_INTERACTIVE", "1")
+            .env_remove("LEDGERFUL_STATE_DIR")
+            .output()
+            .expect("init");
+        assert!(init.status.success(), "{}", stderr_text(&init));
+        let ignore = fs::read_to_string(root.join(".gitignore")).unwrap();
+        assert!(ignore.contains(".ledgerful/"), "{ignore}");
+        fs::write(root.join("a/a.go"), "package x\n\nconst N = 1\n").unwrap();
+
+        let out = spawn_verify(
+            root,
+            &["verify", "--scope", "fast", "--dry-run", "--json"],
+            None,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "committed={committed}: {}",
+            stdout_text(&out)
+        );
+        let value = parse_json(&out);
+        assert_eq!(value["refused"], false, "committed={committed}: {value}");
+        let steps = value["steps"].as_array().expect("steps array");
+        assert!(
+            steps.iter().any(|step| step["command"] == "go test ./a"),
+            "committed={committed}: {value}"
+        );
+    }
+}
+
+#[test]
+fn cli_verify_go_fast_gitignore_only_change_says_documents_only() {
+    let mut files = wording_go_files().to_vec();
+    files.push((".gitignore", "bin\n"));
+    let repo = wording_repo(&files);
+    fs::write(repo.path().join(".gitignore"), "bin\ntmp/\n").unwrap();
+    let out = spawn_verify(repo.path(), &["verify", "--scope", "fast"], None);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    let stdout = stdout_text(&out);
+    let lines = nonempty_lines(&stdout);
+    let expected = "No checks ran: the changes the fast check examines are documents or images (.gitignore). It has no check for them.";
+    assert!(line_index(&lines, expected).is_some(), "{lines:?}");
+    assert_no_exact_pass_line(&stdout);
 }

@@ -1,7 +1,8 @@
 use crate::impact::packet::{ImpactPacket, RiskLevel};
+use crate::impact::path_class::normalize_path;
 use crate::index::symbols::Symbol;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, Position, Range};
 
 /// Maps an ImpactPacket to a collection of LSP Diagnostics, grouped by file path.
@@ -64,7 +65,7 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
             for symbol in symbols {
                 // If it's a public symbol modification, that's interesting
                 let class = if judged {
-                    class_in_reasons(packet, symbol)
+                    class_in_reasons(packet, &file.path, symbol)
                 } else {
                     Some(visibility_class(symbol))
                 };
@@ -158,8 +159,16 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
 /// `Public` or `Internal`, as a reason of `impact::analysis::semantic` calls a
 /// current symbol of this name. An item that is internal now can be told as
 /// public, because it was so before; one that is public is never told as
-/// internal, so such a reason means another item of that name.
-fn class_in_reasons(packet: &ImpactPacket, symbol: &Symbol) -> Option<&'static str> {
+/// internal, so such a reason means another item of that name. Where several
+/// reasons would read the same, they have the qualified name, the file or both
+/// (0827).
+fn class_in_reasons(packet: &ImpactPacket, path: &Path, symbol: &Symbol) -> Option<&'static str> {
+    let place = format!(" in {}", normalize_path(&path.to_string_lossy()));
+    let is_this = |told: &str| {
+        // Another file stays part of the name, so it does not match.
+        let name = told.strip_suffix(&place).unwrap_or(told);
+        name == symbol.name || symbol.qualified_name.as_deref() == Some(name)
+    };
     let classes: &[&'static str] = if symbol.is_exported() {
         &["Public"]
     } else {
@@ -169,8 +178,11 @@ fn class_in_reasons(packet: &ImpactPacket, symbol: &Symbol) -> Option<&'static s
         ["modified", "added", "in a changed file"]
             .iter()
             .any(|verb| {
-                let reason = format!("{class} symbol {verb}: {}", symbol.name);
-                packet.risk_reasons.contains(&reason)
+                let kind = format!("{class} symbol {verb}: ");
+                packet
+                    .risk_reasons
+                    .iter()
+                    .any(|reason| reason.strip_prefix(&kind).is_some_and(is_this))
             })
     })
 }
@@ -377,6 +389,33 @@ mod tests {
         };
 
         assert_eq!(notes(&packet), ["Public symbol in a changed file: edited"]);
+
+        // Reasons that were told apart name the file or the qualified name.
+        for (reason, expected) in [
+            ("Public symbol modified: edited in src/lib.rs", 1),
+            ("Public symbol modified: edited in src/other.rs", 0),
+            ("Public symbol modified: Kit.edited", 1),
+            ("Public symbol modified: Sub.edited in src/lib.rs", 0),
+        ] {
+            packet.risk_reasons = vec![reason.to_string()];
+            if let Some(symbols) = &mut packet.changes[0].symbols {
+                symbols[1].qualified_name = Some("Kit.edited".to_string());
+            }
+            assert_eq!(notes(&packet).len(), expected, "{reason}");
+        }
+
+        // A quoted method name can hold the same word.
+        for (reason, expected) in [
+            ("Public symbol modified: a in b", 1),
+            ("Public symbol modified: a in b in src/lib.rs", 1),
+            ("Public symbol modified: a", 0),
+        ] {
+            packet.risk_reasons = vec![reason.to_string()];
+            if let Some(symbols) = &mut packet.changes[0].symbols {
+                symbols[1].name = "a in b".to_string();
+            }
+            assert_eq!(notes(&packet).len(), expected, "{reason}");
+        }
 
         // A snapshot without an analysis knows nothing: every one is listed.
         packet.risk_reasons.clear();

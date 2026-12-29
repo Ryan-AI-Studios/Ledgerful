@@ -2,13 +2,14 @@ use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::enrichment::removed_callers::REMOVED_EVIDENCE;
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason,
+    BlastEdge, BlastRadius, Callee, ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason,
     StructuralCoupling,
 };
 use crate::impact::path_class::normalize_path;
 use crate::impact::temporal::TouchedPaths;
 use crate::index::call_graph::VALUE_EVIDENCE;
-use crate::index::test_mapping::is_test_path;
+use crate::index::resolve::{Family, file_family};
+use crate::index::symbols::SymbolKind;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
@@ -37,26 +38,92 @@ fn by_name(edge: &BlastEdge) -> bool {
         .starts_with(VALUE_EVIDENCE)
 }
 
+/// Whether `callee` is the function `qualified` of `file`.
+fn is_function(callee: &Callee, file: &ChangedFile, qualified: &str) -> bool {
+    let to_file = normalize_path(&callee.file);
+    callee.name == qualified
+        && std::iter::once(&file.path)
+            .chain(&file.old_path)
+            .any(|path| normalize_path(&path.to_string_lossy()) == to_file)
+}
+
+/// Whether a test runner calls `name` of `path` by its name, so that no code has
+/// to. A `conftest.py` holds fixtures, which can have such a name too.
+fn run_by_name(path: &str, name: &str, kind: &SymbolKind) -> bool {
+    let function = matches!(kind, SymbolKind::Function | SymbolKind::Method);
+    match file_family(path) {
+        Some(Family::Python) => {
+            !is_conftest(path) && name.starts_with(if function { "test" } else { "Test" })
+        }
+        Some(Family::Go) => {
+            function
+                && path.ends_with("_test.go")
+                && ["Test", "Benchmark", "Fuzz", "Example"]
+                    .iter()
+                    .filter_map(|prefix| name.strip_prefix(prefix))
+                    .any(|rest| !rest.starts_with(char::is_lowercase))
+        }
+        _ => false,
+    }
+}
+
+fn is_conftest(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.eq_ignore_ascii_case("conftest.py")
+}
+
+/// Whether nothing outside `file` can still need `qualified` of its tests, which
+/// the change removed, or gave a new signature, when no user of it was found
+/// (0824). A user of a type, of a method, and of a function in another language
+/// can be missed: then this is `false`.
+pub(crate) fn surely_unused(
+    packet: &ImpactPacket,
+    file: &ChangedFile,
+    qualified: &str,
+    kind: &SymbolKind,
+    removed: bool,
+) -> bool {
+    let path = file.old_path.as_ref().unwrap_or(&file.path);
+    let path = path.to_string_lossy();
+    let name = qualified.rsplit([':', '.']).next().unwrap_or(qualified);
+    if run_by_name(&path, name, kind) {
+        return true;
+    }
+    let found_by_search = match file_family(&path) {
+        Some(Family::Rust) => true,
+        // pytest hands a fixture to a test by its name.
+        Some(Family::Python) => !(removed && is_conftest(&path)),
+        // A removed one is not found behind `h.make()` outside a function.
+        Some(Family::Script) => !removed,
+        Some(Family::C | Family::Go | Family::Java) | None => false,
+    };
+    let basis = &packet.change_basis;
+    found_by_search
+        && *kind == SymbolKind::Function
+        && basis.callers_searched
+        && basis
+            .callees
+            .values()
+            .any(|callee| is_function(callee, file, qualified))
+}
+
 /// A caller of the function `qualified` of `file` that is outside the change and
 /// no test, so the change did not update it (0819). A function handed over by
 /// name is no proof, nor is a call of a namesake in this or another file.
+/// With `tests_too` a caller that is a test counts as well, and so does one
+/// that only hands the function over by name (0824).
 pub(crate) fn outside_user<'a>(
     packet: &'a ImpactPacket,
     touched: &TouchedPaths,
     file: &ChangedFile,
     qualified: &str,
+    tests_too: bool,
 ) -> Option<&'a StructuralCoupling> {
-    let in_file = |to_file: &str| {
-        let to_file = normalize_path(to_file);
-        std::iter::once(&file.path)
-            .chain(&file.old_path)
-            .any(|path| normalize_path(&path.to_string_lossy()) == to_file)
-    };
     let callees = &packet.change_basis.callees;
     let is_it = |id: i64| {
         callees
             .get(&id)
-            .is_some_and(|callee| callee.name == qualified && in_file(&callee.file))
+            .is_some_and(|callee| is_function(callee, file, qualified))
     };
     let name = qualified.rsplit([':', '.']).next().unwrap_or(qualified);
     packet.structural_couplings.iter().find(|coupling| {
@@ -65,7 +132,8 @@ pub(crate) fn outside_user<'a>(
             || callee
                 .strip_suffix(name)
                 .is_some_and(|start| start.ends_with("::"));
-        if !named || coupling.caller_is_test || touched.contains(&coupling.caller_file_path) {
+        let left_out = coupling.caller_is_test && !tests_too;
+        if !named || left_out || touched.contains(&coupling.caller_file_path) {
             return false;
         }
         // It has no edge.
@@ -84,7 +152,7 @@ pub(crate) fn outside_user<'a>(
         });
         // A call without an edge was cut from the list, so nothing proves which
         // function it means.
-        edges.any(|e| e.callee_id.is_some_and(is_it) && !by_name(e))
+        edges.any(|e| e.callee_id.is_some_and(is_it) && (tests_too || !by_name(e)))
     })
 }
 
@@ -154,19 +222,11 @@ impl ImpactProvider for DependencyImpactProvider {
         // changed (0732). A path can be listed twice; it is compared once.
         let compared = packet.change_basis.surfaces.as_ref();
 
-        // A reason about the code of a test does not make a large change high.
-        let role = |change: &ChangedFile| {
-            if is_test_path(&normalize_path(&change.path.to_string_lossy())) {
-                ReasonRole::Other
-            } else {
-                ReasonRole::Code
-            }
-        };
-
         // 2. Data Contract Risk
         let mut counted = BTreeSet::new();
         for change in &packet.changes {
             let weight = config.impact.get_path_weight(&change.path);
+            let path = normalize_path(&change.path.to_string_lossy());
             match compared.and_then(|files| files.get(&change.path)?.models.as_ref()) {
                 Some(models) => {
                     if counted.insert(&change.path) {
@@ -180,7 +240,13 @@ impl ImpactProvider for DependencyImpactProvider {
                                 // Nothing links a model to its users.
                                 RiskReason::medium(text)
                             };
-                            reasons.push(reason.with_role(role(change)).for_path_weight(weight));
+                            reasons.push(
+                                reason
+                                    .with_role(ReasonRole::Code)
+                                    .for_test_code(packet.is_test_code(change))
+                                    .for_path_weight(weight)
+                                    .about(&path, &model.name, None),
+                            );
                         }
                     }
                 }
@@ -192,8 +258,10 @@ impl ImpactProvider for DependencyImpactProvider {
                         );
                         reasons.push(
                             surface_of(change, text)
-                                .with_role(role(change))
-                                .for_path_weight(weight),
+                                .with_role(ReasonRole::Code)
+                                .for_test_code(packet.is_test_code(change))
+                                .for_path_weight(weight)
+                                .about(&path, &model.model_name, None),
                         );
                     }
                 }
@@ -222,7 +290,12 @@ impl ImpactProvider for DependencyImpactProvider {
                             } else {
                                 RiskReason::medium(text)
                             };
-                            reasons.push(reason.with_role(role(change)).for_path_weight(weight));
+                            reasons.push(
+                                reason
+                                    .with_role(ReasonRole::Code)
+                                    .for_test_code(packet.is_test_code(change))
+                                    .for_path_weight(weight),
+                            );
                         }
                     }
                 }
@@ -234,7 +307,8 @@ impl ImpactProvider for DependencyImpactProvider {
                         );
                         reasons.push(
                             surface_of(change, text)
-                                .with_role(role(change))
+                                .with_role(ReasonRole::Code)
+                                .for_test_code(packet.is_test_code(change))
                                 .for_path_weight(weight),
                         );
                     }
@@ -373,6 +447,53 @@ mod tests {
             impact.texts(),
             ["Structurally coupled: load (src/data.ts) calls load"]
         );
+    }
+
+    #[test]
+    fn routes_and_models_of_test_code_are_low() {
+        use crate::impact::packet::{ApiRoute, DataModel};
+        use crate::impact::packet::{ChangedFile, RiskLevel};
+        for (path, expected) in [
+            ("app/models.py", RiskLevel::Medium),
+            ("app/tests.py", RiskLevel::Low),
+            ("app/conftest.py", RiskLevel::Low),
+            ("tests/models.py", RiskLevel::Low),
+        ] {
+            let packet = ImpactPacket {
+                changes: vec![ChangedFile {
+                    path: PathBuf::from(path),
+                    status: "Modified".to_string(),
+                    data_models: vec![DataModel {
+                        model_name: "Cart".to_string(),
+                        model_kind: "STRUCT".to_string(),
+                        confidence: 1.0,
+                        evidence: None,
+                    }],
+                    api_routes: vec![ApiRoute {
+                        method: "GET".to_string(),
+                        path_pattern: "/cart".to_string(),
+                        handler_symbol_name: None,
+                        framework: "flask".to_string(),
+                        route_source: "DECORATOR".to_string(),
+                        mount_prefix: None,
+                        is_dynamic: false,
+                        route_confidence: 1.0,
+                        evidence: String::new(),
+                        auth_requirements: None,
+                        schema_refs: None,
+                        owning_service: None,
+                        consumers: None,
+                    }],
+                    ..ChangedFile::default()
+                }],
+                ..ImpactPacket::default()
+            };
+            let impact = DependencyImpactProvider
+                .analyze(&packet, &Rules::default(), &Config::default())
+                .expect("analyze");
+            let levels: Vec<_> = impact.reasons.iter().map(|reason| reason.level).collect();
+            assert_eq!(levels, [expected, expected], "{path}");
+        }
     }
 
     fn named(name: &str) -> Service {

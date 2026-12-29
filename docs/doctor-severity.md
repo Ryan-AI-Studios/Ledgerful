@@ -136,7 +136,7 @@ Examples:
 
 - `sig-pin` / `binary-behind-tree` / `binary-behind-latest` (non-optional **warn**) → expanded
 - `completion-unreachable` (optional **warn**) → hygiene (collapsed)
-- `hook-template-stale` (**warn** / gate) → expanded on default human (0226; was info/hygiene in 0174). Increments `summary.warnAction` by 1. GPU/gemini/SCIP optional info stay collapsed. Repair remains `doctor --apply-hook-refresh` (not `--fix`). It also reports a `post-merge` block that is missing beside Ledgerful's post-commit block; it does not under a hook manager.
+- `hook-template-stale` (**warn** / gate) → expanded on default human (0226; was info/hygiene in 0174). Increments `summary.warnAction` by 1. GPU/gemini/SCIP optional info stay collapsed. Repair remains `doctor --apply-hook-refresh` (not `--fix`). It also reports a `post-merge` block that is missing beside Ledgerful's post-commit block; it does not under a hook manager. It does not report the last bash-only blocks (`ledger-gate:v2`, `verify-gate:v3`, `intent-gate:v2`, `post-commit-gate:v2`) in a hook whose first line names bash.
 - Optional accelerators section still shows embedding/completion status lines always
 
 ### Flags
@@ -444,6 +444,16 @@ TOML and provider-key types; doctor may have continued with default
 configuration after a config-load failure; rerun `ledgerful doctor --json`.
 When the project config is malformed, `legacy-config` reports
 `Failed to load project config in the Ledgerful state directory (read|parse|validation|other)`.
+
+`completion-not-configured` is **info / optional** and never blocks readiness.
+It means that no local completion model is configured: neither a local server in
+`[local_model]` or the project's provider list, nor a model name. When a cloud
+service answers, the `Completion Model` line names it and the message is
+`No local completion model configured`. It is not given for a configured local
+server that `ask` does not use. A choice of this machine
+(`ledgerful config models --answers ..`) replaces the project's `[local_model]`
+address and provider list, so a server that only the project names does not count
+then.
 
 `model-template-lines` (0757) is **info / optional**. The project config holds
 a model address equal to the one that an earlier `ledgerful init` wrote, so it

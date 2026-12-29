@@ -311,7 +311,8 @@ pub(crate) fn incremental_index_with(
     // what each gives as a module. 0814: and the function that a module is.
     // 0815: and the methods that a script writes on its own names. 0818: and
     // which classes it gives out. 0822: and which declare their constructor.
-    // 0823: and Python files for the calls that a class makes on itself.
+    // 0823: and Python files for the calls that a class makes on itself. 0826:
+    // and forms that the grammar cannot read.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1163,12 +1164,13 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// expressions and `exports.name` as functions (0802), with what they give
 /// to a file that imports them as a module (0803), with the function that
 /// `module.exports = ..` gives out (0814), with the methods that they write on a
-/// prototype (0815), with the classes that they give out (0818), and with the
-/// class that `this` and `super` mean and private methods (0816), and with the
-/// classes that declare their constructor (0822), and with the calls that a
-/// class of Python makes on itself (0823).
+/// prototype (0815), with the classes that they give out (0818), with the
+/// class that `this` and `super` mean and private methods (0816), with the
+/// classes that declare their constructor (0822), with the calls that a class
+/// of Python makes on itself (0823), and with a second reading of the forms
+/// that the grammar cannot read (0826).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "11";
+const SCRIPT_FACTS: &str = "12";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

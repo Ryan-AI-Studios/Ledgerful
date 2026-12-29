@@ -1072,7 +1072,8 @@ edges). `change-context` also lists the files with such a hop-1 call first in
 `mustTouchFiles`, `mustTouchSymbols` and `edges` stay sorted as before.
 
 **Calls of removed functions.** When a changed file lost a function or method
-(both versions read without syntax errors), or was deleted, the calls that still
+(both versions read without syntax errors, for TypeScript and JSX also in the
+second reading that `docs/Features.md` describes), or was deleted, the calls that still
 name it are hop-1 edges and count as callers of edited symbols. Such an edge is
 never `RESOLVED`: a call that an older index had bound shows `UNRESOLVED`, and
 every one has `evidence` starting with `target_removed:`.
@@ -1228,7 +1229,7 @@ context). Ledgerful ships **different** agent-facing signals — do not equate t
 |--------|--------------|---------------|
 | CRG `context_savings` | CRG MCP | Token-budget / savings estimate for assembled context |
 | Ledgerful `affectedFlows` | impact / change-context / PR | Registered HTTP routes touched by the change set |
-| Ledgerful `testCoverage` / `testGaps` | impact / change-context / PR | Structural `test_mapping` coverage gaps (not line coverage) |
+| Ledgerful `testCoverage` / `testGaps` | impact / change-context / PR | Structural coverage gaps from `test_mapping` and from the test files whose test the index cannot name, `FILE_USE` (not line coverage) |
 | Ledgerful blast counts / `confidenceSummary` | impact blast + change-context `blast` | Bound reverse-caller class counts (not full edge dump on change-context) |
 
 CRG `get_impact_radius` may return full edges; Ledgerful **change-context is

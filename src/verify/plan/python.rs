@@ -17,7 +17,9 @@ use super::deno::{
 };
 use super::ecosystem::NO_PLANNER_TRIGGER;
 use super::embedded::{MAX_WALK_ENTRIES, pinned_walk};
-use super::non_code::{is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path};
+use super::non_code::{
+    is_git_ignore_file, is_non_code_cheap_path, is_packaging_or_bump_script, normalize_cheap_path,
+};
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::RepositoryProfile;
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
@@ -251,6 +253,9 @@ fn classify_path(path: &Path) -> PyPath {
             && (lower_name.contains("requirements") || lower_name.contains("constraints")))
     {
         return PyPath::Unowned(norm);
+    }
+    if is_git_ignore_file(Path::new(&norm)) {
+        return PyPath::CheapDocs;
     }
     if is_root_project_document(&norm) {
         return PyPath::CheapDocs;

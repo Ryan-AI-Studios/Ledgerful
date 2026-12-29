@@ -6693,7 +6693,6 @@ fn test_fast_deno_unowned_file_changed_alone_is_refused() {
         "deno.jsonc",
         "src/a.mts",
         "assets/logo.png",
-        ".gitignore",
         "packaging/install.sh",
         "scripts/bump-manifests.sh",
         "scripts/bump-manifests.ps1",
@@ -7995,7 +7994,6 @@ fn python_fast_unowned_paths_refuse_alone_table() {
         "stubs/mod.pyi",
         "ext/fast.pyx",
         "A.PY",
-        ".gitignore",
         "notes.rst",
         "pkg/README.rst",
         "scripts/run.sh",
@@ -8045,7 +8043,6 @@ fn python_fast_unowned_paths_refuse_beside_tested_script() {
         "stubs/mod.pyi",
         "ext/fast.pyx",
         "A.PY",
-        ".gitignore",
         "notes.rst",
         "pkg/README.rst",
         "scripts/run.sh",
@@ -8587,7 +8584,6 @@ fn python_fast_strict_zero_step_lone_unowned_now_refuses() {
         "setup.cfg",
         "tox.ini",
         "notes.rst",
-        ".gitignore",
         "docs/Makefile",
         "docs/make.bat",
         "docs/_static/theme.css",
@@ -10622,7 +10618,6 @@ fn go_fast_refusal_classes_table() {
 
     for path in [
         "Makefile",
-        ".gitignore",
         "a/testdata/x.json",
         "a/testdata/y/y.go",
         "_x/x.go",
@@ -10861,7 +10856,6 @@ fn go_fast_documents_and_lone_config_table() {
     assert_eq!(plan.fallback_reason, None, "rename: {plan:?}");
 
     for path in [
-        ".gitignore",
         "docs/Makefile",
         "docs/notes.txt",
         "notes.rst",
@@ -11601,13 +11595,13 @@ fn go_full_refusal_remedy_names_full_scope() {
     assert!(plan.steps.is_empty(), "(a): {plan:?}");
 
     let plan = go_plan_files(
-        &["a/a.go", "a/a_test.go", ".gitignore"],
-        vec![go_change(".gitignore")],
+        &["a/a.go", "a/a_test.go", ".nvmrc"],
+        vec![go_change(".nvmrc")],
     );
     assert_eq!(
         plan.fallback_reason,
         Some(pinned_refusal(&format!(
-            "changed path(s) outside what fast scope covers on a Go project: .gitignore; {GO_NEW_REMEDY}"
+            "changed path(s) outside what fast scope covers on a Go project: .nvmrc; {GO_NEW_REMEDY}"
         ))),
         "(b): {plan:?}"
     );
@@ -12090,7 +12084,6 @@ fn node_fast_zero_step_passes_for_documents_only() {
 fn node_fast_lone_non_documents_are_refused_with_the_planner_reason() {
     let (_tmp, root) = node_fixture(&["src/a.js", "src/a.test.js"]);
     for path in [
-        ".gitignore",
         ".npmrc",
         ".nvmrc",
         "src/a.mts",
@@ -12604,7 +12597,6 @@ fn node_fast_refusal_classes_table() {
         "src/a.test.ts",
         "src/a.mts",
         "src/a.tsx",
-        ".gitignore",
         ".eslintrc.js",
         ".github/x.js",
         "node_modules/m/m.js",
@@ -12640,11 +12632,11 @@ fn node_fast_refusal_classes_table() {
         &root,
         vec![
             node_change("package.json"),
-            node_change(".gitignore"),
+            node_change(".nvmrc"),
             node_change("src/a.js"),
         ],
     );
-    assert_node_refused(&plan, &node_unowned(".gitignore"), "precedence");
+    assert_node_refused(&plan, &node_unowned(".nvmrc"), "precedence");
 
     let mut seven: Vec<ChangedFile> = ["a", "b", "c", "d", "e", "f", "g"]
         .into_iter()
@@ -13383,7 +13375,6 @@ fn vitest_pin_node_builtin_classification_not_widened() {
         "vite.config.ts",
         "package.json",
         "docs/notes.txt",
-        ".gitignore",
     ] {
         assert!(!super::node::is_cheap_document(Path::new(path)), "{path}");
     }
@@ -13973,7 +13964,6 @@ fn vitest_fast_path_classification_table() {
         "vite.config.ts",
         "package.json",
         "docs/notes.txt",
-        ".gitignore",
     ] {
         assert!(!super::node::is_cheap_document(Path::new(path)), "{path}");
     }
@@ -14164,7 +14154,7 @@ fn vitest_fast_shared_refusals_apply_table() {
         .expect_err("manifest/lockfile must be refused");
         assert_eq!(error, refusal(&node_manifest(lock)), "{lock}");
     }
-    for path in [".gitignore", ".nvmrc"] {
+    for path in [".editorconfig", ".nvmrc"] {
         let (_tmp, root) = vitest_fixture(VITEST_PKG_RUN, "5.1.2", &["src/a.js", path]);
         let error = vitest_steps(
             &root,
@@ -15199,3 +15189,38 @@ fn vitest_lookup_names_follow_the_config_name_rule_and_the_search_dirs() {
     let relative = Path::new("relative/folder");
     assert_eq!(settings_search_chains(root, relative, true).len(), 1);
 }
+
+/// 0840: the scan of the sources keeps a lone `.gitignore` as it keeps
+/// README.md when a source file cannot be read as text.
+#[test]
+fn go_fast_git_ignore_passes_an_unreadable_source_as_readme_does() {
+    let (_tmp, root) = go_fixture(&["a/a.go", "a/a_test.go", ".gitignore", "README.md"]);
+    fs::write(root.join("a/b.go"), [0xff_u8, 0xfe, 0x00]).expect("write bytes");
+    let profile = crate::platform::repository::RepositoryProfile::default();
+    let readme = deno_plan(&root, vec![go_change("README.md")], &profile, false);
+    assert!(!readme.refused, "{readme:?}");
+    let ignore = deno_plan(&root, vec![go_change(".gitignore")], &profile, false);
+    assert_eq!(ignore, readme);
+}
+
+/// 0840: `vitest related` is planned for the changed source alone.
+#[test]
+fn vitest_fast_git_ignore_beside_a_source_changes_nothing() {
+    let (_tmp, root) = vitest_fixture(
+        VITEST_PKG_RUN,
+        "5.1.2",
+        &["src/a.js", "src/a.test.js", ".gitignore"],
+    );
+    for host_windows in [true, false] {
+        let source = vitest_steps(&root, vec![node_change("src/a.js")], host_windows);
+        let both = vitest_steps(
+            &root,
+            vec![node_change("src/a.js"), node_change(".gitignore")],
+            host_windows,
+        );
+        assert_eq!(both, source, "host_windows={host_windows}");
+    }
+}
+
+// This file is near the 512 KiB up to which the engine reads a source.
+mod git_ignore;

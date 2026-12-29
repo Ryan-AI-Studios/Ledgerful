@@ -18,10 +18,10 @@ use crate::commands::hook_repair::{
 };
 
 /// Product template version stamped into marker comments (`:vN`).
-pub const VERIFY_GATE_TEMPLATE_VERSION: u32 = 3;
-pub const LEDGER_GATE_TEMPLATE_VERSION: u32 = 2;
-pub const INTENT_GATE_TEMPLATE_VERSION: u32 = 2;
-pub const POST_COMMIT_GATE_TEMPLATE_VERSION: u32 = 2;
+pub const VERIFY_GATE_TEMPLATE_VERSION: u32 = 4;
+pub const LEDGER_GATE_TEMPLATE_VERSION: u32 = 3;
+pub const INTENT_GATE_TEMPLATE_VERSION: u32 = 3;
+pub const POST_COMMIT_GATE_TEMPLATE_VERSION: u32 = 3;
 pub const POST_MERGE_GATE_TEMPLATE_VERSION: u32 = 1;
 
 pub const LEDGER_GATE_MARKER: &str = "# ledgerful-ledger-gate";
@@ -89,6 +89,7 @@ impl GateKind {
 
 // ---------------------------------------------------------------------------
 // Current product templates (stamped)
+// POSIX only: each block is also written into a user's `#!/bin/sh` hook.
 // ---------------------------------------------------------------------------
 
 /// Ledger cleanliness gate (pre-commit / pre-push). `{bypass_command}` substituted.
@@ -96,7 +97,7 @@ pub fn ledger_gate_block(bypass_command: &str) -> String {
     format!(
         "\
 # ledgerful-ledger-gate:v{LEDGER_GATE_TEMPLATE_VERSION} auto-installed by `ledgerful init`
-if command -v ledgerful &>/dev/null; then
+if command -v ledgerful >/dev/null 2>&1; then
     if ! ledgerful ledger status --compact --exit-code --verify-signatures; then
         echo \"[Ledgerful] Blocked by ledger state.\"
         echo \"[Ledgerful] Resolve with:\"
@@ -116,7 +117,7 @@ pub fn verify_gate_block(bypass_command: &str) -> String {
     format!(
         "\
 # ledgerful-verify-gate:v{VERIFY_GATE_TEMPLATE_VERSION} fast scoped verification (pre-push only)
-if command -v ledgerful &>/dev/null; then
+if command -v ledgerful >/dev/null 2>&1; then
     if ! LEDGERFUL_PRE_PUSH=\"$1\" ledgerful verify --scope fast; then
         echo \"[Ledgerful] Push blocked by verification failure.\"
         echo \"[Ledgerful] Fix the issues or bypass with: {bypass_command}\"
@@ -131,7 +132,7 @@ pub fn intent_gate_block() -> String {
     format!(
         "\
 # ledgerful-intent-gate:v{INTENT_GATE_TEMPLATE_VERSION} auto-installed by `ledgerful init`
-if command -v ledgerful &>/dev/null; then
+if command -v ledgerful >/dev/null 2>&1; then
     ledgerful internal hook-commit-msg \"$1\"
 fi
 "
@@ -142,7 +143,7 @@ pub fn post_commit_gate_block() -> String {
     format!(
         "\
 # ledgerful-post-commit-gate:v{POST_COMMIT_GATE_TEMPLATE_VERSION} auto-installed by `ledgerful init`
-if command -v ledgerful &>/dev/null; then
+if command -v ledgerful >/dev/null 2>&1; then
     ledgerful internal hook-post-commit \"$@\"
 fi
 "
@@ -150,8 +151,7 @@ fi
 }
 
 /// `post-merge` runs the post-commit command in merge mode. No new subcommand,
-/// so an older binary ignores the variable. POSIX only: the block is also
-/// written into a user's `#!/bin/sh` hook.
+/// so an older binary ignores the variable.
 pub fn post_merge_gate_block() -> String {
     format!(
         "\
@@ -240,14 +240,69 @@ fn current_body(kind: GateKind, bypass_command: &str) -> String {
     }
 }
 
-fn historical_bodies(kind: GateKind, bypass_command: &str) -> Vec<String> {
+/// The stamped body of the last release whose blocks needed bash (`&>`).
+/// Literal stamps: these are the bytes that release wrote.
+fn bash_only_body(kind: GateKind, bypass_command: &str) -> Option<String> {
     match kind {
+        GateKind::Ledger => Some(format!(
+            "\
+# ledgerful-ledger-gate:v2 auto-installed by `ledgerful init`
+if command -v ledgerful &>/dev/null; then
+    if ! ledgerful ledger status --compact --exit-code --verify-signatures; then
+        echo \"[Ledgerful] Blocked by ledger state.\"
+        echo \"[Ledgerful] Resolve with:\"
+        echo \"[Ledgerful]   Pending tx:  ledgerful ledger commit <tx-id> --summary '...' --reason '...'\"
+        echo \"[Ledgerful]   Drift:       ledgerful ledger reconcile --all --reason '...'\"
+        echo \"[Ledgerful] Fix the issues or bypass with: {bypass_command}\"
+        exit 1
+    fi
+fi
+"
+        )),
+        GateKind::Verify => Some(format!(
+            "\
+# ledgerful-verify-gate:v3 fast scoped verification (pre-push only)
+if command -v ledgerful &>/dev/null; then
+    if ! LEDGERFUL_PRE_PUSH=\"$1\" ledgerful verify --scope fast; then
+        echo \"[Ledgerful] Push blocked by verification failure.\"
+        echo \"[Ledgerful] Fix the issues or bypass with: {bypass_command}\"
+        exit 1
+    fi
+fi
+"
+        )),
+        GateKind::Intent => Some(
+            "\
+# ledgerful-intent-gate:v2 auto-installed by `ledgerful init`
+if command -v ledgerful &>/dev/null; then
+    ledgerful internal hook-commit-msg \"$1\"
+fi
+"
+            .to_string(),
+        ),
+        GateKind::PostCommit => Some(
+            "\
+# ledgerful-post-commit-gate:v2 auto-installed by `ledgerful init`
+if command -v ledgerful &>/dev/null; then
+    ledgerful internal hook-post-commit \"$@\"
+fi
+"
+            .to_string(),
+        ),
+        GateKind::PostMerge => None,
+    }
+}
+
+fn historical_bodies(kind: GateKind, bypass_command: &str) -> Vec<String> {
+    let mut bodies = match kind {
         GateKind::Ledger => historical_ledger_gate_bodies(bypass_command),
         GateKind::Verify => historical_verify_gate_bodies(bypass_command),
         GateKind::Intent => historical_intent_gate_bodies(),
         GateKind::PostCommit => historical_post_commit_gate_bodies(),
         GateKind::PostMerge => Vec::new(),
-    }
+    };
+    bodies.extend(bash_only_body(kind, bypass_command));
+    bodies
 }
 
 fn normalize_block(s: &str) -> String {
@@ -791,17 +846,14 @@ fn insert_post_merge_block(
     if shebang && !has_posix_shell_shebang(existing) {
         return Err("post-merge is not a sh, bash, dash or zsh script");
     }
+    if is_polyglot(existing) {
+        return Err("post-merge is a polyglot script");
+    }
     let mut code = existing
         .lines()
         .skip(usize::from(shebang))
         .map(str::trim_start)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .peekable();
-    if code.peek().is_some_and(|first| {
-        first.starts_with("''''") || first.starts_with("\":\"") || first.starts_with("':'")
-    }) {
-        return Err("post-merge is a polyglot script");
-    }
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
     // Our block would run before the user's PATH and might not find the binary.
     if code.any(|line| {
         line.split(|c: char| c.is_whitespace() || c == ';')
@@ -829,7 +881,32 @@ fn insert_post_merge_block(
     Ok(out)
 }
 
+/// A block may be appended: a shell script, or no shebang (Git runs it with sh).
+pub(crate) fn takes_shell_block(content: &str) -> bool {
+    (!content.starts_with("#!") || has_posix_shell_shebang(content)) && !is_polyglot(content)
+}
+
+/// A shell shebang in front of another language.
+fn is_polyglot(content: &str) -> bool {
+    content
+        .lines()
+        .skip(usize::from(content.starts_with("#!")))
+        .map(str::trim_start)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .is_some_and(|first| {
+            first.starts_with("''''") || first.starts_with("\":\"") || first.starts_with("':'")
+        })
+}
+
 fn has_posix_shell_shebang(content: &str) -> bool {
+    matches!(
+        shebang_program(content).as_deref(),
+        Some("sh" | "bash" | "dash" | "zsh")
+    )
+}
+
+/// The file name of the program that the first line runs, also through `env`.
+fn shebang_program(content: &str) -> Option<String> {
     let line = content.lines().next().unwrap_or("");
     let mut words = line.trim_start_matches("#!").split_whitespace();
     let base = |word: &str| word.rsplit('/').next().unwrap_or("").to_string();
@@ -839,7 +916,15 @@ fn has_posix_shell_shebang(content: &str) -> bool {
             .find(|word| !word.starts_with('-') && !word.contains('='))
             .map(base);
     }
-    matches!(program.as_deref(), Some("sh" | "bash" | "dash" | "zsh"))
+    program
+}
+
+/// The last bash-only block does its work where bash runs the hook.
+fn works_as_it_is(kind: GateKind, block: &str, hook: &str, bypass_command: &str) -> bool {
+    hook.starts_with("#!")
+        && shebang_program(hook).as_deref() == Some("bash")
+        && bash_only_body(kind, bypass_command)
+            .is_some_and(|body| normalize_block(&body) == normalize_block(block))
 }
 
 /// Ledgerful's post-commit block is installed and no post-merge block is.
@@ -926,6 +1011,7 @@ pub fn hook_template_stale_findings(
         for kind in kinds {
             if let MarkerExtract::Found { block, .. } = extract_marker_block(&content, kind)
                 && classify_block(kind, &block, bypass) == TemplateClass::Stale
+                && !works_as_it_is(kind, &block, &content, bypass)
             {
                 stale_labels.push(format!("{name}:{}", kind.as_str()));
             }
@@ -1290,7 +1376,7 @@ mod tests {
             classify_block(GateKind::Verify, &body, "git push --no-verify"),
             TemplateClass::Current
         );
-        assert!(body.contains("# ledgerful-verify-gate:v3"));
+        assert!(body.contains("# ledgerful-verify-gate:v4"));
         assert!(body.contains("LEDGERFUL_PRE_PUSH=\"$1\" ledgerful verify --scope fast;"));
         assert!(body.contains("# ledgerful-verify-gate")); // prefix for contains checks
     }
@@ -1340,7 +1426,7 @@ fi
         assert_eq!(action, EnsureAction::Refreshed);
         assert!(out.contains("# user line"));
         assert!(out.contains("echo after"));
-        assert!(out.contains("# ledgerful-verify-gate:v3"));
+        assert!(out.contains("# ledgerful-verify-gate:v4"));
         assert!(!out.contains("# ledgerful-verify-gate: fast scoped"));
     }
 
@@ -1418,7 +1504,7 @@ fi
         let (out, action) =
             ensure_block_in_content(&crlf, GateKind::Verify, "git push --no-verify");
         assert_eq!(action, EnsureAction::Refreshed);
-        assert!(out.contains("# ledgerful-verify-gate:v3"));
+        assert!(out.contains("# ledgerful-verify-gate:v4"));
         assert!(out.contains("echo after"));
         assert!(!out.contains("# ledgerful-verify-gate: fast scoped"));
     }
@@ -1443,7 +1529,7 @@ if command -v ledgerful &>/dev/null; then
                     "reason={reason}"
                 );
                 assert!(
-                    snippet.contains("# ledgerful-verify-gate:v3"),
+                    snippet.contains("# ledgerful-verify-gate:v4"),
                     "recommended snippet must include current stamp"
                 );
                 assert!(snippet.contains("ledgerful verify --scope fast"));
@@ -1501,8 +1587,8 @@ if command -v ledgerful &>/dev/null; then
             r1.refreshed
         );
         let after = fs::read_to_string(&hook).unwrap();
-        assert!(after.contains("# ledgerful-verify-gate:v3"));
-        assert!(after.contains("# ledgerful-ledger-gate:v2"));
+        assert!(after.contains("# ledgerful-verify-gate:v4"));
+        assert!(after.contains("# ledgerful-ledger-gate:v3"));
 
         let r2 = refresh_product_templates_at(&root, false).unwrap();
         assert!(r2.refreshed.is_empty(), "second apply should no-op");
@@ -1980,5 +2066,103 @@ fi
         let (_tmp, root, _hooks) = hooks_fixture();
         fs::create_dir_all(root.join(".husky")).unwrap();
         assert!(hook_template_stale_findings(&root).is_empty());
+    }
+
+    #[test]
+    fn current_blocks_hold_nothing_that_dash_refuses() {
+        for kind in [
+            GateKind::Ledger,
+            GateKind::Verify,
+            GateKind::Intent,
+            GateKind::PostCommit,
+            GateKind::PostMerge,
+        ] {
+            let block = current_body(kind, "git push --no-verify");
+            assert!(!block.contains("&>"), "{block}");
+        }
+    }
+
+    #[test]
+    fn the_last_bash_only_blocks_are_stale() {
+        // Written out, not built by `bash_only_body`: these are installed bytes.
+        for (kind, installed) in [
+            (
+                GateKind::Ledger,
+                "# ledgerful-ledger-gate:v2 auto-installed by `ledgerful init`\nif command -v ledgerful &>/dev/null; then\n    if ! ledgerful ledger status --compact --exit-code --verify-signatures; then\n        echo \"[Ledgerful] Blocked by ledger state.\"\n        echo \"[Ledgerful] Resolve with:\"\n        echo \"[Ledgerful]   Pending tx:  ledgerful ledger commit <tx-id> --summary '...' --reason '...'\"\n        echo \"[Ledgerful]   Drift:       ledgerful ledger reconcile --all --reason '...'\"\n        echo \"[Ledgerful] Fix the issues or bypass with: git push --no-verify\"\n        exit 1\n    fi\nfi\n",
+            ),
+            (
+                GateKind::Intent,
+                "# ledgerful-intent-gate:v2 auto-installed by `ledgerful init`\nif command -v ledgerful &>/dev/null; then\n    ledgerful internal hook-commit-msg \"$1\"\nfi\n",
+            ),
+            (
+                GateKind::PostCommit,
+                "# ledgerful-post-commit-gate:v2 auto-installed by `ledgerful init`\nif command -v ledgerful &>/dev/null; then\n    ledgerful internal hook-post-commit \"$@\"\nfi\n",
+            ),
+            (
+                GateKind::Verify,
+                "# ledgerful-verify-gate:v3 fast scoped verification (pre-push only)\nif command -v ledgerful &>/dev/null; then\n    if ! LEDGERFUL_PRE_PUSH=\"$1\" ledgerful verify --scope fast; then\n        echo \"[Ledgerful] Push blocked by verification failure.\"\n        echo \"[Ledgerful] Fix the issues or bypass with: git push --no-verify\"\n        exit 1\n    fi\nfi\n",
+            ),
+        ] {
+            assert_eq!(
+                classify_block(kind, installed, "git push --no-verify"),
+                TemplateClass::Stale,
+                "{installed}"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_finding_leaves_out_bash_only_blocks_that_bash_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+        let hook = root.join(".git").join("hooks").join("pre-push");
+        let bypass = "git push --no-verify";
+        let last = [GateKind::Ledger, GateKind::Verify]
+            .map(|kind| bash_only_body(kind, bypass).unwrap())
+            .join("\n");
+        let older = historical_verify_gate_bodies(bypass)[1].clone();
+        for (shebang, blocks, reported) in [
+            ("#!/usr/bin/env bash\n", &last, false),
+            ("#!/bin/bash\n", &last, false),
+            ("#!/bin/sh\n", &last, true),
+            ("#!/usr/bin/env zsh\n", &last, true),
+            ("", &last, true),
+            ("#!/usr/bin/env bash\n", &older, true),
+        ] {
+            fs::write(&hook, format!("{shebang}{blocks}")).unwrap();
+            let findings = hook_template_stale_findings(&root);
+            assert_eq!(!findings.is_empty(), reported, "{shebang:?} {blocks}");
+        }
+
+        // Refresh replaces them also where doctor is silent.
+        fs::write(&hook, format!("#!/usr/bin/env bash\n{last}")).unwrap();
+        let report = refresh_product_templates_at(&root, false).unwrap();
+        assert_eq!(
+            report.refreshed,
+            ["pre-push:ledger-gate", "pre-push:verify-gate"]
+        );
+    }
+
+    #[test]
+    fn shell_blocks_go_only_into_shell_scripts() {
+        for yes in [
+            "#!/bin/sh\n",
+            "#!/usr/bin/env -S bash -e\n",
+            "#!/bin/dash\r\n",
+            "#!/bin/zsh\n",
+            "echo u\n",
+            "",
+        ] {
+            assert!(takes_shell_block(yes), "{yes:?}");
+        }
+        for no in [
+            "#!/usr/bin/env python3\n",
+            "#!/usr/bin/env node\n",
+            "#!/usr/bin/fish\n",
+            "#!/bin/sh\n''''exec python3 \"$0\"\n",
+        ] {
+            assert!(!takes_shell_block(no), "{no:?}");
+        }
     }
 }

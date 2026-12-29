@@ -6,12 +6,15 @@ use std::path::Path;
 
 use super::diagnostic::{
     ChainBreakKind, VerifyChainBreakJson, VerifyChainDimensionJson, VerifyChainHeadJson,
-    VerifyCheckpointJson, VerifySignatureTrustJson, VerifySignaturesDimensionJson,
-    VerifySignaturesJson, cap_sorted_breaks, cap_sorted_invalid_samples, diagnostic_schema_version,
+    VerifyCheckpointJson, VerifyNotCheckedJson, VerifyOtherOriginsJson, VerifySignatureTrustJson,
+    VerifySignaturesDimensionJson, VerifySignaturesJson, cap_sorted_breaks,
+    cap_sorted_damaged_samples, cap_sorted_invalid_samples, diagnostic_schema_version,
     signature_assurance, verify_signatures_kind,
 };
 
 // 0262: public command-barrel names stay `crate::commands::verify::…`.
+use crate::verify::signatures::{ForeignCheck, ForeignTally, check_foreign_entry};
+
 pub use crate::verify::signatures::{
     SigEntryClass, SigEntryStream, SignatureAggregateCounts, class_for_sig_entry,
     enumerate_invalid_ledger_entries, enumerate_invalid_ledger_entries_with_policy,
@@ -40,6 +43,41 @@ pub(crate) fn format_summary_line_colored(counts: &SignatureAggregateCounts) -> 
             .if_supports_color(Stream::Stdout, |s| s.yellow()),
         counts.federated_skip
     )
+}
+
+/// 0841: checks one entry of another origin, counts it, and names a damaged one
+/// on stderr with the device it came from.
+fn check_and_report_foreign(
+    entry: &crate::ledger::types::LedgerEntry,
+    tally: &mut ForeignTally,
+) -> SigEntryClass {
+    let check = check_foreign_entry(entry);
+    tally.add(check);
+    // Another machine chose the id, so it is cut by characters.
+    let short: String = entry.tx_id.chars().take(8).collect();
+    match check {
+        ForeignCheck::Verified => {
+            tracing::debug!(target: "cli_summary", "  [VALID (synced)] TX {}", short.escape_debug());
+            SigEntryClass::Valid
+        }
+        ForeignCheck::Damaged => {
+            eprintln!(
+                "  [{}] TX {} signature verification FAILED! It came by sync from device {}; this machine cannot sign it again.",
+                "INVALID".if_supports_color(Stream::Stderr, |s| s.red()),
+                short.escape_debug(),
+                entry
+                    .trace_id
+                    .as_deref()
+                    .unwrap_or("unknown")
+                    .escape_debug()
+            );
+            SigEntryClass::Invalid
+        }
+        ForeignCheck::Unsigned
+        | ForeignCheck::AuthorNotKept
+        | ForeignCheck::LinkedProject
+        | ForeignCheck::OtherOrigin => SigEntryClass::Federated,
+    }
 }
 
 /// Success line for signature verify — gated on `Stream::Stdout` (cli_summary info!).
@@ -82,8 +120,31 @@ pub mod sig_exit {
     }
 }
 
+/// What a damaged synced entry does to the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncedDamage {
+    /// `verify --signatures`: it is an invalid entry, exit 1.
+    Fails,
+    /// `ledger status --verify-signatures`, which the Git hooks run: it is named
+    /// and the command goes on. This machine cannot repair it, so a failure
+    /// would stop every commit and push.
+    Reported,
+}
+
+/// The check of `ledger status --verify-signatures`.
 pub fn verify_ledger_signatures(layout: &Layout) -> Result<()> {
-    verify_ledger_signatures_with_options(layout, true, false, false, None, false, false)
+    let mut storage = StorageManager::init_with_layout(layout)?;
+    let config = crate::config::load::load_config(layout).unwrap_or_default();
+    let entries = crate::ledger::db::LedgerDb::new(storage.get_connection_mut())
+        .get_all_committed_ledger_entries()
+        .map_err(|e| miette::miette!("Failed to read ledger entries: {}", e))?;
+    report_signatures(
+        &entries,
+        config.intent.require_signing,
+        &config.intent.trusted_public_keys,
+        config.intent.min_sig_version,
+        SyncedDamage::Reported,
+    )
 }
 
 pub fn verify_ledger_signatures_with_options(
@@ -166,6 +227,18 @@ pub fn verify_ledger_signatures_with_options_and_adoption(
             eprintln!("Ledger is empty. No chain to verify.");
             return Ok(());
         }
+        // 0841: the chain walk reads local entries only. The signatures of the
+        // other entries are checked here, as `--json` does.
+        let mut foreign = ForeignTally::default();
+        if verify_signatures {
+            for entry in entries.iter().filter(|e| e.origin != "LOCAL") {
+                check_and_report_foreign(entry, &mut foreign);
+            }
+            if foreign.damaged > 0 {
+                // First write wins: a damaged entry gives exit 1, as in `--json`.
+                sig_exit::request_exit(sig_exit::INVALID_OR_CHAIN);
+            }
+        }
         verify_chain_integrity(
             &entries,
             head.as_ref(),
@@ -182,9 +255,35 @@ pub fn verify_ledger_signatures_with_options_and_adoption(
                 None
             },
         )?;
+        if let Some(line) = foreign.not_checked_line() {
+            tracing::info!(target: "cli_summary", "{}", line);
+        }
+        if foreign.damaged > 0 {
+            return Err(miette::miette!(
+                "Ledger signature verification failed: {} entries have invalid or missing signatures.",
+                foreign.damaged
+            ));
+        }
         return Ok(());
     }
 
+    report_signatures(
+        &entries,
+        signing_required,
+        trusted_keys,
+        min_sig_version,
+        SyncedDamage::Fails,
+    )
+}
+
+/// The signature check without the chain, as text.
+fn report_signatures(
+    entries: &[crate::ledger::types::LedgerEntry],
+    signing_required: bool,
+    trusted_keys: &[String],
+    min_sig_version: u32,
+    synced_damage: SyncedDamage,
+) -> Result<()> {
     if entries.is_empty() {
         eprintln!("Ledger is empty. No signatures to verify.");
         return Ok(());
@@ -198,42 +297,34 @@ pub fn verify_ledger_signatures_with_options_and_adoption(
         min_sig_version
     );
     let invalid = enumerate_invalid_ledger_entries_with_policy(
-        &entries,
+        entries,
         signing_required,
         trusted_keys,
         min_sig_version,
     );
-    let invalid_count = invalid.len();
-    let all_valid = invalid_count == 0;
 
     let invalid_tx_ids: std::collections::HashSet<&str> =
         invalid.iter().map(|(tx_id, _, _)| tx_id.as_str()).collect();
     let mut classes: Vec<SigEntryClass> = Vec::with_capacity(entries.len());
     let mut unknown_key = 0usize;
+    let mut foreign = ForeignTally::default();
 
-    for entry in &entries {
-        let is_local = entry.origin == "LOCAL";
-        let status = if is_local {
-            crate::ledger::crypto::classify_entry_signature(entry, trusted_keys, min_sig_version)
-        } else {
-            // Federated rows are not crypto-classified for this path.
-            crate::ledger::crypto::SignatureTrustStatus::Unsigned
-        };
-        if is_local
-            && matches!(
-                status,
-                crate::ledger::crypto::SignatureTrustStatus::ValidUnknownKey
-            )
-        {
-            unknown_key += 1;
-        }
-        let policy_invalid = is_local && invalid_tx_ids.contains(entry.tx_id.as_str());
-        let class = class_for_sig_entry(is_local, status, signing_required, policy_invalid);
-        classes.push(class);
-
-        if !is_local {
+    for entry in entries {
+        if entry.origin != "LOCAL" {
+            classes.push(check_and_report_foreign(entry, &mut foreign));
             continue;
         }
+        let status =
+            crate::ledger::crypto::classify_entry_signature(entry, trusted_keys, min_sig_version);
+        if matches!(
+            status,
+            crate::ledger::crypto::SignatureTrustStatus::ValidUnknownKey
+        ) {
+            unknown_key += 1;
+        }
+        let policy_invalid = invalid_tx_ids.contains(entry.tx_id.as_str());
+        let class = class_for_sig_entry(true, status, signing_required, policy_invalid);
+        classes.push(class);
 
         let short = if entry.tx_id.len() >= 8 {
             &entry.tx_id[..8]
@@ -324,7 +415,13 @@ pub fn verify_ledger_signatures_with_options_and_adoption(
 
     // Aggregate tallies are pure over `classes` — independent of quiet/default
     // filters (DoD-6). Same fixture always yields the same counts.
-    let aggregates = tally_signature_classes(classes, invalid_count);
+    // The summary counts every damaged entry. Whether a synced one fails the
+    // command depends on who asks.
+    let aggregates = tally_signature_classes(classes, invalid.len() + foreign.damaged);
+    let failing = match synced_damage {
+        SyncedDamage::Fails => aggregates.invalid,
+        SyncedDamage::Reported => invalid.len(),
+    };
 
     if aggregates.federated_skip > 0 {
         tracing::debug!(
@@ -341,16 +438,53 @@ pub fn verify_ledger_signatures_with_options_and_adoption(
         format_summary_line_colored(&aggregates)
     );
 
-    if all_valid {
+    if failing == 0 && foreign.damaged > 0 {
+        if let Some(line) = foreign.not_checked_line() {
+            tracing::info!(target: "cli_summary", "{}", line);
+        }
+        if unknown_key > 0 {
+            tracing::info!(
+                target: "cli_summary",
+                "{}",
+                format_signature_completion_line(unknown_key)
+            );
+        }
+        let damaged = if foreign.damaged == 1 {
+            "synced entry is"
+        } else {
+            "synced entries are"
+        };
         tracing::info!(
             target: "cli_summary",
-            "{}",
-            format_signature_completion_line(unknown_key)
+            "{} {damaged} damaged. This does not stop the command; run `ledgerful verify --signatures` for the full check.",
+            foreign.damaged
         );
         Ok(())
+    } else if failing == 0 {
+        match foreign.not_checked_line() {
+            None => tracing::info!(
+                target: "cli_summary",
+                "{}",
+                format_signature_completion_line(unknown_key)
+            ),
+            Some(line) => {
+                if unknown_key > 0 {
+                    tracing::info!(
+                        target: "cli_summary",
+                        "{}",
+                        format_signature_completion_line(unknown_key)
+                    );
+                }
+                tracing::info!(
+                    target: "cli_summary",
+                    "{} No invalid signature was found.",
+                    line
+                );
+            }
+        }
+        Ok(())
     } else {
-        let code =
-            sig_exit::decide_signature_exit(aggregates.invalid, aggregates.unsigned_fail, false);
+        let code = sig_exit::decide_signature_exit(failing, aggregates.unsigned_fail, false);
         sig_exit::request_exit(code);
         if code == sig_exit::UNSIGNED {
             Err(miette::miette!(
@@ -361,7 +495,7 @@ pub fn verify_ledger_signatures_with_options_and_adoption(
         } else {
             Err(miette::miette!(
                 "Ledger signature verification failed: {} entries have invalid or missing signatures.",
-                aggregates.invalid
+                failing
             ))
         }
     }
@@ -945,24 +1079,37 @@ fn tally_signatures_dimension(
     let mut trusted = 0usize;
     let mut unknown_key = 0usize;
     let mut sample_ids: Vec<String> = Vec::new();
+    let mut foreign = ForeignTally::default();
+    let mut damaged_samples: Vec<(String, Option<String>)> = Vec::new();
 
     for entry in entries {
-        let is_local = entry.origin == "LOCAL";
-        let status = if is_local {
-            crate::ledger::crypto::classify_entry_signature(entry, trusted_keys, min_sig_version)
-        } else {
-            crate::ledger::crypto::SignatureTrustStatus::Unsigned
-        };
-        if is_local {
-            match status {
-                crate::ledger::crypto::SignatureTrustStatus::ValidTrusted => trusted += 1,
-                crate::ledger::crypto::SignatureTrustStatus::ValidUnknownKey => unknown_key += 1,
-                crate::ledger::crypto::SignatureTrustStatus::Invalid
-                | crate::ledger::crypto::SignatureTrustStatus::Unsigned => {}
-            }
+        if entry.origin != "LOCAL" {
+            let check = check_foreign_entry(entry);
+            foreign.add(check);
+            classes.push(match check {
+                ForeignCheck::Verified => SigEntryClass::Valid,
+                ForeignCheck::Damaged => {
+                    sample_ids.push(entry.tx_id.clone());
+                    damaged_samples.push((entry.tx_id.clone(), entry.trace_id.clone()));
+                    SigEntryClass::Invalid
+                }
+                ForeignCheck::Unsigned
+                | ForeignCheck::AuthorNotKept
+                | ForeignCheck::LinkedProject
+                | ForeignCheck::OtherOrigin => SigEntryClass::Federated,
+            });
+            continue;
         }
-        let policy_invalid = is_local && invalid_tx_ids.contains(entry.tx_id.as_str());
-        let class = class_for_sig_entry(is_local, status, signing_required, policy_invalid);
+        let status =
+            crate::ledger::crypto::classify_entry_signature(entry, trusted_keys, min_sig_version);
+        match status {
+            crate::ledger::crypto::SignatureTrustStatus::ValidTrusted => trusted += 1,
+            crate::ledger::crypto::SignatureTrustStatus::ValidUnknownKey => unknown_key += 1,
+            crate::ledger::crypto::SignatureTrustStatus::Invalid
+            | crate::ledger::crypto::SignatureTrustStatus::Unsigned => {}
+        }
+        let policy_invalid = invalid_tx_ids.contains(entry.tx_id.as_str());
+        let class = class_for_sig_entry(true, status, signing_required, policy_invalid);
         if matches!(
             class,
             SigEntryClass::Invalid | SigEntryClass::UnsignedRequired
@@ -972,7 +1119,22 @@ fn tally_signatures_dimension(
         classes.push(class);
     }
 
-    let aggregates = tally_signature_classes(classes, invalid.len());
+    let other_origins =
+        entries
+            .iter()
+            .any(|e| e.origin != "LOCAL")
+            .then(|| VerifyOtherOriginsJson {
+                verified: foreign.verified,
+                damaged: foreign.damaged,
+                not_checked: VerifyNotCheckedJson {
+                    unsigned: foreign.unsigned,
+                    author_not_kept: foreign.author_not_kept,
+                    linked_project: foreign.linked_project,
+                    other_origin: foreign.other_origin,
+                },
+                damaged_samples: cap_sorted_damaged_samples(damaged_samples),
+            });
+    let aggregates = tally_signature_classes(classes, invalid.len() + foreign.damaged);
     VerifySignaturesDimensionJson {
         checked: true,
         valid: aggregates.valid,
@@ -986,6 +1148,7 @@ fn tally_signatures_dimension(
             pin_empty: trusted_keys.is_empty(),
         },
         invalid_samples: cap_sorted_invalid_samples(sample_ids),
+        other_origins,
     }
 }
 
@@ -1845,6 +2008,65 @@ mod verify_signatures_json_collect_tests {
         assert!(sigs.trust.pin_empty);
         assert_eq!(sigs.trust.unknown_key, 1);
         assert_eq!(sigs.trust.trusted, 0);
+    }
+
+    /// An entry signed where it was `LOCAL`, as it is stored after team sync.
+    fn signed_peer_entry(keys_dir: &std::path::Path) -> LedgerEntry {
+        let mut entry = entry("tx1", None, "PEER");
+        let input = crate::ledger::crypto::LedgerSignInput::from_entry(&entry);
+        let (signature, public_key) =
+            crate::ledger::crypto::sign_ledger_entry_in_v2(keys_dir, &input).unwrap();
+        entry.signature = signature;
+        entry.public_key = public_key;
+        entry
+    }
+
+    /// 0841: the policy of this machine is not applied to synced entries.
+    #[test]
+    fn synced_entries_are_checked_without_local_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signed = signed_peer_entry(tmp.path());
+        let mut unsigned = entry("tx2", None, "PEER");
+        unsigned.signature = None;
+        let other_key = vec!["11".repeat(32)];
+
+        // Signing required, a minimum version above the entry, a pin list
+        // without its key.
+        let sigs = tally_signatures_dimension(&[signed, unsigned], true, &other_key, 3);
+
+        assert_eq!((sigs.valid, sigs.invalid, sigs.unsigned), (1, 0, 0));
+        assert_eq!(sigs.federated_skip, 1);
+        assert_eq!((sigs.trust.trusted, sigs.trust.unknown_key), (0, 0));
+    }
+
+    #[test]
+    fn check_of_an_entry_of_another_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let signed = signed_peer_entry(tmp.path());
+        let with = |edit: fn(&mut LedgerEntry)| {
+            let mut entry = signed.clone();
+            edit(&mut entry);
+            check_foreign_entry(&entry)
+        };
+
+        assert_eq!(with(|_| {}), ForeignCheck::Verified);
+        assert_eq!(with(|e| e.summary = "edited".into()), ForeignCheck::Damaged);
+        assert_eq!(with(|e| e.public_key = None), ForeignCheck::Unsigned);
+        assert_eq!(
+            with(|e| {
+                e.author = "unknown".into();
+                e.sig_version = 1;
+            }),
+            ForeignCheck::AuthorNotKept
+        );
+        assert_eq!(
+            with(|e| e.origin = "SIBLING".into()),
+            ForeignCheck::LinkedProject
+        );
+        assert_eq!(
+            with(|e| e.origin = "FEDERATED".into()),
+            ForeignCheck::OtherOrigin
+        );
     }
 
     #[test]

@@ -209,20 +209,27 @@ pub fn execute_doctor(opts: DoctorRunOpts) -> Result<()> {
     // A server without a model name counts when `ask` would use it.
     let generation_configured = !config.local_model.generation_model.is_empty()
         || crate::commands::ask::asks_local_server(&config);
-    let generation_endpoint = config
-        .local_model
+    // A server named only in the project's provider list is the one `ask` uses,
+    // so it is the one to probe.
+    let mut generation_config = model_config.clone();
+    if crate::local_model::client::configured_local_url(&config.local_model).is_empty()
+        && let Some(entry) = crate::commands::ask::listed_local_entry(&config)
+    {
+        generation_config = crate::commands::ask::entry_config(&config, &entry);
+        generation_config.timeout_secs = model_config.timeout_secs;
+    }
+    let generation_endpoint = generation_config
         .generation_url
         .as_deref()
-        .unwrap_or(&config.local_model.base_url)
+        .unwrap_or(&generation_config.base_url)
         .to_string();
 
     let embed_handle = std::thread::spawn(move || {
         format_embedding_backend_availability(&local_model_for_embed, &model_cfg_embed)
     });
     let completion_handle = if generation_configured {
-        let cfg = model_config.clone();
         Some(std::thread::spawn(move || {
-            checks::llm::probe_completion_classified(cfg)
+            checks::llm::probe_completion_classified(generation_config)
         }))
     } else {
         None
@@ -538,14 +545,25 @@ fn apply_joined_network_probes(
 
     match completion_handle {
         None => {
-            report.completion_model_status = "Not configured"
-                .if_supports_color(Stream::Stdout, |s| s.yellow())
-                .to_string();
-            findings.push(DoctorFinding::info(
-                "completion-not-configured",
-                DoctorCategory::Optional,
-                "Completion model not configured",
-            ));
+            let cloud = crate::commands::ask::cloud_that_answers(config);
+            report.completion_model_status = match cloud {
+                Some(provider) => format!("{} (Cloud, not probed)", provider.display_name()),
+                None => "Not configured"
+                    .if_supports_color(Stream::Stdout, |s| s.yellow())
+                    .to_string(),
+            };
+            // A server that is configured but not used is not "not configured".
+            if !crate::commands::ask::local_server_configured(config) {
+                findings.push(DoctorFinding::info(
+                    "completion-not-configured",
+                    DoctorCategory::Optional,
+                    if cloud.is_some() {
+                        "No local completion model configured"
+                    } else {
+                        "Completion model not configured"
+                    },
+                ));
+            }
             None
         }
         Some(handle) => {

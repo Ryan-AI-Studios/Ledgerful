@@ -50,7 +50,15 @@ pub fn build_change_context(
         analysis_warnings.push(note);
     }
 
-    let impact = match compute_structural_impact(opts, storage, &config, project_root) {
+    // Also a usage error: a path outside the repository gets no risk answer.
+    let prospective = if opts.paths.is_empty() {
+        Vec::new()
+    } else {
+        crate::commands::impact::parse_prospective_paths(project_root, &opts.paths)?
+    };
+
+    let impact = match compute_structural_impact(opts, prospective, storage, &config, project_root)
+    {
         Ok(packet) => packet,
         Err(e) => {
             let (ledger, ledger_warnings) =
@@ -194,6 +202,7 @@ pub fn build_change_context(
 
 pub(crate) fn compute_structural_impact(
     opts: &ChangeContextOpts,
+    prospective: Vec<String>,
     storage: &StorageManager,
     config: &Config,
     project_root: &Path,
@@ -204,9 +213,9 @@ pub(crate) fn compute_structural_impact(
         ));
     }
 
-    if !opts.paths.is_empty() {
-        let parsed = crate::commands::impact::parse_prospective_paths(&opts.paths)?;
-        let snapshot = crate::commands::impact::build_prospective_snapshot(project_root, &parsed)?;
+    if !prospective.is_empty() {
+        let snapshot =
+            crate::commands::impact::build_prospective_snapshot(project_root, &prospective)?;
         return crate::commands::impact::compute_impact_from_snapshot_in_memory_with_history(
             storage,
             config,
@@ -214,7 +223,7 @@ pub(crate) fn compute_structural_impact(
             snapshot,
             opts.include_governance,
             "prospective",
-            parsed,
+            prospective,
             history_opts_from(opts, config, "prospective"),
         );
     }
@@ -1137,9 +1146,14 @@ fn mapped_coverage(
         ))
     })?;
 
+    let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let tested_paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    for link in crate::index::unnamed_tests::by_tested_files(conn, &tested_paths)? {
+        rows.push((link.test_file, Some(link.symbol_id), link.tested_file));
+    }
+
     let mut by_test: BTreeMap<String, Links> = BTreeMap::new();
-    for row in rows {
-        let (test_file, symbol_id, tested_file) = row?;
+    for (test_file, symbol_id, tested_file) in rows {
         let test_file = normalize_path_str(&test_file);
         match symbol_id {
             None => {

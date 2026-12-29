@@ -524,6 +524,31 @@ fn a_name_that_is_gone_is_high__slow() {
     );
 }
 
+/// 0826: a bare `&` in JSX text is an error for the grammar, and the names of
+/// the file went unread.
+#[test]
+#[allow(non_snake_case)]
+fn a_name_removed_beside_a_bare_ampersand_is_reported__slow() {
+    run_kind(
+        &[Case {
+            name: "tsx with bare & in text",
+            base: &[
+                (
+                    "page.tsx",
+                    "export const TITLE = 'x';\nexport function Page() {\n  return <h2>Privacy & Telemetry</h2>;\n}\n",
+                ),
+                ("b.tsx", "import { TITLE } from './page';\nTITLE;\n"),
+            ],
+            edits: &[(
+                "page.tsx",
+                Some("export function Page() {\n  return <h2>Privacy & Telemetry</h2>;\n}\n"),
+            )],
+            expected: &["b.tsx imports TITLE from ./page"],
+        }],
+        NAME_KIND,
+    );
+}
+
 #[test]
 #[allow(non_snake_case)]
 fn a_name_that_may_still_be_there_says_nothing__slow() {
@@ -637,4 +662,80 @@ fn a_guarded_import_of_a_gone_name_is_medium__slow() {
         "{report:#}"
     );
     assert_eq!(report["riskLevel"], "medium", "{report:#}");
+}
+
+const PATHS: &str = "{\n  // as Next.js writes it\n  \"compilerOptions\": {\n    \"paths\": { \"@/*\": [\"./src/*\"] },\n  },\n}\n";
+const ALIAS_B: &str = "import { LIMIT } from '@/lib/a';\nexport const b = LIMIT;\n";
+const RELATIVE_C: &str = "import { LIMIT } from './lib/a';\nexport const c = LIMIT;\n";
+
+/// 0825: an alias of `paths` counts as the file that it stands for.
+#[test]
+#[allow(non_snake_case)]
+fn an_import_through_an_alias_is_read__slow() {
+    const BASE: &[(&str, &str)] = &[
+        ("tsconfig.json", PATHS),
+        ("src/lib/a.ts", NAMES_A),
+        ("src/b.ts", ALIAS_B),
+        ("src/c.ts", RELATIVE_C),
+    ];
+    const LESS: (&str, Option<&str>) = ("src/lib/a.ts", Some("export const B = 2;\n"));
+    const TOUCHED: (&str, Option<&str>) = (
+        "tsconfig.json",
+        Some("{\"compilerOptions\":{\"strict\":true}}\n"),
+    );
+    run_kind(
+        &[
+            Case {
+                name: "constant removed",
+                base: BASE,
+                edits: &[LESS],
+                expected: &[
+                    "src/b.ts imports LIMIT from @/lib/a",
+                    "src/c.ts imports LIMIT from ./lib/a",
+                ],
+            },
+            Case {
+                name: "the configuration is part of the change",
+                base: BASE,
+                edits: &[LESS, TOUCHED],
+                expected: &["src/c.ts imports LIMIT from ./lib/a"],
+            },
+        ],
+        NAME_KIND,
+    );
+    run(&[
+        Case {
+            name: "file deleted",
+            base: BASE,
+            edits: &[("src/lib/a.ts", None)],
+            expected: &["src/b.ts imports @/lib/a", "src/c.ts imports ./lib/a"],
+        },
+        Case {
+            name: "an alias without the name of the file",
+            base: &[
+                (
+                    "tsconfig.json",
+                    "{\"compilerOptions\":{\"paths\":{\"@env\":[\"./src/settings.ts\"]}}}\n",
+                ),
+                ("src/settings.ts", NAMES_A),
+                ("src/b.ts", "import { LIMIT } from '@env';\n"),
+            ],
+            edits: &[("src/settings.ts", None)],
+            expected: &["src/b.ts imports @env"],
+        },
+    ]);
+
+    let tmp = repo(BASE);
+    edit(tmp.path(), &[LESS]);
+    git_add_and_commit(tmp.path(), "drop LIMIT");
+    let report = context(tmp.path(), &["--base-ref", "HEAD~1"]);
+    assert_eq!(report["riskLevel"], "high", "{report:#}");
+    assert_eq!(
+        reasons_of(&report, NAME_KIND),
+        [
+            "src/b.ts imports LIMIT from @/lib/a",
+            "src/c.ts imports LIMIT from ./lib/a"
+        ],
+        "{report:#}"
+    );
 }

@@ -706,7 +706,7 @@ fn scan_prospective_impact_path_does_not_clobber_latest_impact() {
     let storage =
         StorageManager::init(layout.state_subdir().join("ledger.db").as_std_path()).unwrap();
     let config = crate::config::model::Config::default();
-    let parsed = parse_prospective_paths(&["src/exists.rs".into()]).unwrap();
+    let parsed = parse_prospective_paths(root, &["src/exists.rs".into()]).unwrap();
     let snap = build_prospective_snapshot(root, &parsed).unwrap();
     // Same SoT as scan.rs prospective branch (no write_impact_report).
     let packet = compute_impact_from_snapshot_in_memory_with_mode(
@@ -780,7 +780,7 @@ fn prospective_snapshot_roots_paths_at_repo_root_not_cwd_subdir() {
         .output()
         .unwrap();
 
-    let parsed = parse_prospective_paths(&["src/exists.rs".into()]).unwrap();
+    let parsed = parse_prospective_paths(root, &["src/exists.rs".into()]).unwrap();
     // Resolve against repo root even if a subdir exists (caller must pass root).
     let snap = build_prospective_snapshot(root, &parsed).unwrap();
     assert_eq!(snap.changes.len(), 1);

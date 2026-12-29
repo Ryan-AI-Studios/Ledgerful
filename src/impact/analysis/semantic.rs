@@ -1,12 +1,14 @@
 use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
-use crate::impact::analysis::dependencies::{outside_user, use_verb};
+use crate::impact::analysis::dependencies::{outside_user, surely_unused, use_verb};
 use crate::impact::packet::{
-    ImpactPacket, ReasonRole, RiskImpact, RiskReason, SymbolChange, primary_changes, symbol_id,
-    symbol_match_key,
+    ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason, StructuralCoupling,
+    SymbolChange, primary_changes, symbol_id, symbol_match_key,
 };
 use crate::impact::temporal::TouchedPaths;
 use crate::index::signature::SignatureChangeClass;
+use crate::index::symbols::{Symbol, SymbolKind};
+use crate::index::test_mapping::is_test_path;
 use crate::policy::rules::Rules;
 use miette::Result;
 use std::collections::BTreeSet;
@@ -48,15 +50,13 @@ impl ImpactProvider for SemanticImpactProvider {
             let comparison = packet.symbol_comparison(change);
             let normalized =
                 crate::impact::path_class::normalize_path(&change.path.to_string_lossy());
-            // A reason about the code of a test does not make a large change high.
-            let role = if crate::index::test_mapping::is_test_path(&normalized) {
-                ReasonRole::Other
-            } else {
-                ReasonRole::Code
-            };
-            let medium = |text: String| {
+            let test_file = is_test_path(&normalized);
+            // A reason about the code of a test is low, and does not make a
+            // large change high.
+            let medium = |text: String, of_test: bool| {
                 RiskReason::medium(text)
-                    .with_role(role)
+                    .with_role(ReasonRole::Code)
+                    .for_test_code(of_test)
                     .for_path_weight(weight_mult)
             };
             // Nothing outside the tests of the file was edited.
@@ -72,25 +72,52 @@ impl ImpactProvider for SemanticImpactProvider {
                     "in a changed file"
                 };
                 for sym in &comparison.missing {
+                    let of_test = test_file || sym.is_in_tests();
                     // Gone, and a caller that the change left alone needs it.
-                    let user = comparison
-                        .removal_proven
-                        .then(|| {
-                            let name = sym.qualified_name.as_deref().unwrap_or(&sym.name);
-                            outside_user(packet, &touched, change, name)
-                        })
-                        .flatten();
-                    let removed = |text: String| match user {
-                        Some(user) => RiskReason::high(text)
-                            .with_plain(format!(
-                                "{} was removed, {} still {} it",
-                                sym.name,
-                                user.caller_symbol_name,
-                                use_verb(packet, user)
-                            ))
-                            .with_role(role)
+                    let user_of = |tests_too: bool| {
+                        comparison
+                            .removal_proven
+                            .then(|| {
+                                let name = sym.qualified_name.as_deref().unwrap_or(&sym.name);
+                                outside_user(packet, &touched, change, name, tests_too)
+                            })
+                            .flatten()
+                    };
+                    let user = user_of(false);
+                    // Of a test, other tests can be the only users (0824).
+                    let test_user = match user {
+                        None if of_test => user_of(true),
+                        _ => None,
+                    };
+                    let still = |user: &StructuralCoupling| {
+                        format!(
+                            "{} was removed, {} still {} it",
+                            sym.name,
+                            user.caller_symbol_name,
+                            use_verb(packet, user)
+                        )
+                    };
+                    // Low only when none can be left that uses it (0824).
+                    let unused = of_test && comparison.removal_proven && {
+                        let name = sym.qualified_name.as_deref().unwrap_or(&sym.name);
+                        surely_unused(packet, change, name, &sym.kind, true)
+                    };
+                    let removed = |text: String| match (user, test_user) {
+                        (Some(user), _) => RiskReason::high(text)
+                            .with_plain(still(user))
+                            .with_role(role_of(of_test))
                             .for_path_weight(weight_mult),
-                        None => medium(text),
+                        (None, Some(user)) => RiskReason::medium(text)
+                            .with_plain(still(user))
+                            .with_role(role_of(of_test))
+                            .for_path_weight(weight_mult),
+                        (None, None) => RiskReason::medium(text)
+                            .with_role(role_of(of_test))
+                            .for_test_code(unused)
+                            .for_path_weight(weight_mult),
+                    };
+                    let removed = |text: String| {
+                        removed(text).about(&normalized, &sym.name, sym.qualified_name.as_deref())
                     };
                     if sym.is_public {
                         let class = symbol_class(sym.is_exported());
@@ -136,6 +163,7 @@ impl ImpactProvider for SemanticImpactProvider {
                     if state == Some(SymbolChange::Unchanged) {
                         continue;
                     }
+                    let of_test = test_file || stayed_in_tests(packet, change, sym);
                     // Access before counts too: losing it breaks callers.
                     let id = symbol_id(sym);
                     let public =
@@ -150,16 +178,24 @@ impl ImpactProvider for SemanticImpactProvider {
                             (_, Some(_)) => Some("modified"),
                             (_, None) => None,
                         };
-                        reasons.push(match verb {
+                        let reason = match verb {
                             // Nothing used it before.
                             Some("added") => {
                                 RiskReason::low(format!("{class} symbol added: {}", sym.name))
                             }
-                            Some(verb) => medium(format!("{class} symbol {verb}: {}", sym.name)),
-                            None => {
-                                medium(format!("{class} symbol in a changed file: {}", sym.name))
+                            Some(verb) => {
+                                medium(format!("{class} symbol {verb}: {}", sym.name), of_test)
                             }
-                        });
+                            None => medium(
+                                format!("{class} symbol in a changed file: {}", sym.name),
+                                of_test,
+                            ),
+                        };
+                        reasons.push(reason.about(
+                            &normalized,
+                            &sym.name,
+                            sym.qualified_name.as_deref(),
+                        ));
                     }
                     if let Some(ref kind) = sym.entrypoint_kind {
                         let known = state.is_some() || change.status == "Deleted";
@@ -168,10 +204,17 @@ impl ImpactProvider for SemanticImpactProvider {
                         } else {
                             "in a changed file"
                         };
+                        let about = |text: String| {
+                            medium(text, of_test).about(
+                                &normalized,
+                                &sym.name,
+                                sym.qualified_name.as_deref(),
+                            )
+                        };
                         if kind == "ENTRYPOINT" {
-                            reasons.push(medium(format!("Entry point {suffix}: {}", sym.name)));
+                            reasons.push(about(format!("Entry point {suffix}: {}", sym.name)));
                         } else if kind == "HANDLER" {
-                            reasons.push(medium(format!("Handler {suffix}: {}", sym.name)));
+                            reasons.push(about(format!("Handler {suffix}: {}", sym.name)));
                         }
                     }
                 }
@@ -188,7 +231,7 @@ impl ImpactProvider for SemanticImpactProvider {
                     || comparison.missing.iter().any(|s| s.is_public);
                 let label = if comparison.outside_changed
                     && (unnamed || change.status != "Added")
-                    && (has_public || !crate::index::test_mapping::is_test_path(&path))
+                    && (has_public || !is_test_path(&path))
                 {
                     Some("Code outside known symbols changed")
                 } else if comparison.private_changed && unnamed && has_public {
@@ -197,7 +240,7 @@ impl ImpactProvider for SemanticImpactProvider {
                     None
                 };
                 if let Some(label) = label {
-                    reasons.push(medium(format!("{label}: {path}")));
+                    reasons.push(medium(format!("{label}: {path}"), test_file));
                 }
             }
         }
@@ -225,34 +268,67 @@ impl ImpactProvider for SemanticImpactProvider {
                 .find(|change| change.path.to_string_lossy() == delta.file_path.as_str());
             // `symbol_name` is the kind and the qualified name; callers are
             // listed with the bare one.
-            let name = file
-                .and_then(|change| {
-                    change
-                        .symbols
-                        .iter()
-                        .flatten()
-                        .find(|sym| symbol_match_key(sym) == delta.symbol_name)
-                })
-                .map_or_else(|| bare_name(&delta.symbol_name), |sym| sym.name.as_str());
+            let sym = file.and_then(|change| {
+                change
+                    .symbols
+                    .iter()
+                    .flatten()
+                    .find(|sym| symbol_match_key(sym) == delta.symbol_name)
+            });
+            let name = sym.map_or_else(|| bare_name(&delta.symbol_name), |sym| sym.name.as_str());
             let qualified = qualified_name(&delta.symbol_name);
-            let user = file.and_then(|change| outside_user(packet, &touched, change, qualified));
-            let reason = match user {
-                Some(user) => RiskReason::high(text).with_plain(format!(
+            let of_test = is_test_path(&delta.file_path)
+                || file
+                    .zip(sym)
+                    .is_some_and(|(change, sym)| stayed_in_tests(packet, change, sym));
+            let user_of = |tests_too: bool| {
+                file.and_then(|change| outside_user(packet, &touched, change, qualified, tests_too))
+            };
+            let still = |user: &StructuralCoupling| {
+                format!(
                     "signature of {name} changed, {} still {} it",
                     user.caller_symbol_name,
                     use_verb(packet, user)
-                )),
-                None => RiskReason::medium(text).with_plain(format!("signature of {name} changed")),
+                )
+            };
+            let reason = match user_of(false) {
+                Some(user) => RiskReason::high(text)
+                    .with_plain(still(user))
+                    .with_role(role_of(of_test)),
+                None => {
+                    let changed = format!("signature of {name} changed");
+                    // Of a test, other tests can be the only users (0824).
+                    match of_test.then(|| user_of(true)).flatten() {
+                        Some(user) => RiskReason::medium(text)
+                            .with_plain(still(user))
+                            .with_role(role_of(of_test)),
+                        None => {
+                            let unused = of_test
+                                && file.is_some_and(|change| {
+                                    let kind = if delta.symbol_name.starts_with("Method:") {
+                                        SymbolKind::Method
+                                    } else {
+                                        SymbolKind::Function
+                                    };
+                                    surely_unused(packet, change, qualified, &kind, false)
+                                });
+                            RiskReason::medium(text)
+                                .with_plain(changed)
+                                .with_role(role_of(of_test))
+                                .for_test_code(unused)
+                        }
+                    }
+                }
             };
             let weight = _config
                 .impact
                 .get_path_weight(std::path::Path::new(&delta.file_path));
-            let role = if crate::index::test_mapping::is_test_path(&delta.file_path) {
-                ReasonRole::Other
-            } else {
-                ReasonRole::Code
-            };
-            reasons.push(reason.with_role(role).for_path_weight(weight));
+            let path = crate::impact::path_class::normalize_path(&delta.file_path);
+            reasons.push(
+                reason
+                    .for_path_weight(weight)
+                    .about(&path, name, Some(qualified)),
+            );
         }
 
         Ok(RiskImpact { reasons })
@@ -270,6 +346,36 @@ fn bare_name(key: &str) -> &str {
     qualified.rsplit([':', '.']).next().unwrap_or(qualified)
 }
 
+/// Whether `sym` is code of the tests and was not production code before:
+/// one that the change puts under `#[cfg(test)]` is gone from a normal build.
+/// Without a known previous version it may have been.
+fn stayed_in_tests(packet: &ImpactPacket, file: &ChangedFile, sym: &Symbol) -> bool {
+    if !sym.is_in_tests() {
+        return false;
+    }
+    let previous = packet
+        .change_basis
+        .files
+        .as_ref()
+        .and_then(|files| files.get(&file.path))
+        .and_then(|basis| basis.previous_symbols.as_ref());
+    let key = symbol_match_key(sym);
+    previous.is_some_and(|symbols| {
+        !symbols
+            .iter()
+            .any(|old| !old.is_in_tests() && symbol_match_key(old) == key)
+    })
+}
+
+/// A reason about the code of a test does not make a large change high.
+fn role_of(of_test: bool) -> ReasonRole {
+    if of_test {
+        ReasonRole::Other
+    } else {
+        ReasonRole::Code
+    }
+}
+
 /// The word of a symbol reason.
 fn symbol_class(public: bool) -> &'static str {
     if public { "Public" } else { "Internal" }
@@ -278,8 +384,7 @@ fn symbol_class(public: bool) -> &'static str {
 #[cfg(test)]
 mod public_symbol_verb_tests {
     use super::*;
-    use crate::impact::packet::{CentralityRisk, ChangedFile};
-    use crate::index::symbols::{Symbol, SymbolKind};
+    use crate::impact::packet::CentralityRisk;
     use std::path::PathBuf;
 
     fn public_sym(name: &str) -> Symbol {
@@ -760,6 +865,271 @@ mod signature_risk_tests {
                     "banned phrasing {b:?} found in reason: {reason}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_code_risk_tests {
+    use super::*;
+    use crate::impact::packet::{
+        Callee, FileBasis, PreviousContent, RiskLevel, SignatureDelta, SymbolComparison,
+    };
+    use crate::index::symbols::META_IN_TESTS;
+    use std::path::PathBuf;
+
+    fn function(name: &str, in_tests: bool) -> Symbol {
+        let mut sym = Symbol {
+            name: name.to_string(),
+            kind: SymbolKind::Function,
+            is_public: true,
+            cognitive_complexity: None,
+            cyclomatic_complexity: None,
+            line_start: None,
+            line_end: None,
+            qualified_name: None,
+            byte_start: None,
+            byte_end: None,
+            entrypoint_kind: None,
+            metadata: Default::default(),
+        };
+        if in_tests {
+            sym.metadata
+                .insert(META_IN_TESTS.to_string(), "true".to_string());
+        }
+        sym
+    }
+
+    fn coupling(caller: &str) -> StructuralCoupling {
+        StructuralCoupling {
+            caller_symbol_name: caller.to_string(),
+            callee_symbol_name: "f".to_string(),
+            caller_file_path: PathBuf::from(format!("{caller}.py")),
+            caller_is_test: caller.starts_with("test_"),
+        }
+    }
+
+    /// `f` of `path` is edited, or removed, and `callers` outside the change use
+    /// it. Its callers were searched for in a whole call graph.
+    fn packet(path: &str, in_tests: bool, removed: bool, callers: &[&str]) -> ImpactPacket {
+        let sym = function("f", in_tests);
+        let comparison = SymbolComparison {
+            missing: if removed {
+                vec![sym.clone()]
+            } else {
+                Vec::new()
+            },
+            removal_proven: true,
+            ..SymbolComparison::default()
+        };
+        let mut packet = ImpactPacket {
+            changes: vec![ChangedFile {
+                path: PathBuf::from(path),
+                status: "Modified".to_string(),
+                symbols: Some(if removed { Vec::new() } else { vec![sym] }),
+                ..ChangedFile::default()
+            }],
+            structural_couplings: callers.iter().map(|name| coupling(name)).collect(),
+            ..ImpactPacket::default()
+        };
+        packet.change_basis.callers_searched = true;
+        let callee = Callee {
+            file: path.to_string(),
+            name: "f".to_string(),
+        };
+        packet.change_basis.callees.insert(1, callee);
+        packet.change_basis.files = Some(
+            [(
+                PathBuf::from(path),
+                FileBasis {
+                    previous: PreviousContent::Unknown,
+                    previous_symbols: Some(vec![function("f", in_tests)]),
+                    comparison,
+                },
+            )]
+            .into(),
+        );
+        packet
+    }
+
+    /// The signature of `f` of `packet` changed shape.
+    fn reshaped(mut packet: ImpactPacket) -> ImpactPacket {
+        let path = packet.changes[0].path.to_string_lossy().to_string();
+        packet.changes[0].symbols = Some(Vec::new());
+        packet.signature_deltas.push(SignatureDelta {
+            file_path: path,
+            symbol_name: "Function:f".to_string(),
+            previous_signature: "def f()".to_string(),
+            current_signature: "def f(a)".to_string(),
+            change_class: "shape".to_string(),
+        });
+        packet
+    }
+
+    fn told(packet: &ImpactPacket) -> Vec<(RiskLevel, Option<String>)> {
+        SemanticImpactProvider
+            .analyze(packet, &Rules::default(), &Config::default())
+            .unwrap()
+            .reasons
+            .into_iter()
+            .map(|reason| (reason.level, reason.plain))
+            .collect()
+    }
+
+    #[test]
+    fn an_edit_of_test_code_is_low() {
+        for (path, in_tests, expected) in [
+            ("views.py", false, RiskLevel::Medium),
+            ("test_views.py", false, RiskLevel::Low),
+            ("conftest.py", false, RiskLevel::Low),
+            ("src/lib.rs", true, RiskLevel::Low),
+        ] {
+            let reasons = told(&packet(path, in_tests, false, &[]));
+            assert_eq!(reasons, [(expected, None)], "{path} {in_tests}");
+        }
+    }
+
+    #[test]
+    fn a_shape_or_removal_that_others_use_keeps_a_level() {
+        use RiskLevel::{High, Low, Medium};
+        for (path, callers, level, caller) in [
+            ("test_a.py", &[][..], Low, None),
+            ("test_a.py", &["test_b"][..], Medium, Some("test_b")),
+            ("test_a.py", &["test_b", "load"][..], High, Some("load")),
+            ("a.py", &[][..], Medium, None),
+            ("a.py", &["test_b"][..], Medium, None),
+            ("a.py", &["load"][..], High, Some("load")),
+        ] {
+            let signature = reshaped(packet(path, false, false, callers));
+            let plain = caller.map_or_else(
+                || "signature of f changed".to_string(),
+                |caller| format!("signature of f changed, {caller} still calls it"),
+            );
+            assert_eq!(
+                told(&signature),
+                [(level, Some(plain))],
+                "signature {path} {callers:?}"
+            );
+
+            let plain = caller.map(|caller| format!("f was removed, {caller} still calls it"));
+            assert_eq!(
+                told(&packet(path, false, true, callers)),
+                [(level, plain)],
+                "removed {path} {callers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn users_that_were_not_looked_for_are_not_none() {
+        use RiskLevel::{Low, Medium};
+        // Searched in a whole graph, and whether this function was one of them.
+        for (searched, listed, level) in [
+            (true, true, Low),
+            (false, true, Medium),
+            (true, false, Medium),
+        ] {
+            for removed in [false, true] {
+                let mut packet = packet("test_a.py", false, removed, &[]);
+                packet.change_basis.callers_searched = searched;
+                if !listed {
+                    packet.change_basis.callees.clear();
+                }
+                if !removed {
+                    packet = reshaped(packet);
+                }
+                let levels: Vec<_> = told(&packet).into_iter().map(|(level, _)| level).collect();
+                assert_eq!(levels, [level], "{searched} {listed} {removed}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_users_are_known_only_where_the_search_finds_them() {
+        use RiskLevel::{Low, Medium};
+        for (path, removed, reshaped_level) in [
+            ("tests/a.rs", Low, Low),
+            ("test_a.py", Low, Low),
+            ("web/a.test.ts", Medium, Low),
+            ("pkg/a_test.go", Medium, Medium),
+            ("src/a_test.cc", Medium, Medium),
+            ("src/a_test.c", Medium, Medium),
+            ("src/test/java/a/ATest.java", Medium, Medium),
+        ] {
+            assert_eq!(
+                told(&packet(path, false, true, &[])),
+                [(removed, None)],
+                "removed {path}"
+            );
+            let plain = Some("signature of f changed".to_string());
+            assert_eq!(
+                told(&reshaped(packet(path, false, false, &[]))),
+                [(reshaped_level, plain)],
+                "signature {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_runner_calls_by_name_needs_no_search() {
+        use RiskLevel::{Low, Medium};
+        use SymbolKind::{Class, Function, Method, Struct};
+        for (path, name, kind, expected) in [
+            ("test_a.py", "test_total", Function, Low),
+            ("test_a.py", "TestTotal.test_sum", Method, Low),
+            ("test_a.py", "TestTotal", Class, Low),
+            ("test_a.py", "Kit", Class, Medium),
+            ("test_a.py", "Kit.make", Method, Medium),
+            ("test_a.py", "make", Function, Medium),
+            // It can be a fixture.
+            ("conftest.py", "test_client", Function, Medium),
+            ("pkg/a_test.go", "TestTotal", Function, Low),
+            ("pkg/a_test.go", "BenchmarkTotal", Function, Low),
+            ("pkg/a_test.go", "Testing", Function, Medium),
+            ("pkg/a_test.go", "TestKit", Struct, Medium),
+            ("tests/kit/a.go", "TestTotal", Function, Medium),
+            ("tests/a.rs", "Kit", Struct, Medium),
+            ("web/a.test.ts", "Kit", Class, Medium),
+        ] {
+            let mut packet = packet(path, false, true, &[]);
+            packet.change_basis.callers_searched = false;
+            let files = packet.change_basis.files.as_mut().unwrap();
+            for sym in files
+                .values_mut()
+                .flat_map(|basis| &mut basis.comparison.missing)
+            {
+                sym.name = name.rsplit('.').next().unwrap().to_string();
+                sym.qualified_name = Some(name.to_string());
+                sym.kind = kind.clone();
+            }
+            assert_eq!(told(&packet), [(expected, None)], "{path} {name}");
+        }
+    }
+
+    #[test]
+    fn a_fixture_that_is_gone_from_a_conftest_is_not_low() {
+        let removed = packet("conftest.py", false, true, &[]);
+        assert_eq!(told(&removed), [(RiskLevel::Medium, None)]);
+        // Nobody calls a fixture, so its parameters can change.
+        let changed = reshaped(packet("conftest.py", false, false, &[]));
+        let plain = Some("signature of f changed".to_string());
+        assert_eq!(told(&changed), [(RiskLevel::Low, plain)]);
+    }
+
+    #[test]
+    fn a_function_that_the_change_puts_into_the_tests_is_not_low() {
+        for (was_in_tests, expected) in [
+            (Some(true), RiskLevel::Low),
+            (Some(false), RiskLevel::Medium),
+            // The previous version is not known.
+            (None, RiskLevel::Medium),
+        ] {
+            let mut packet = packet("src/lib.rs", true, false, &[]);
+            let files = packet.change_basis.files.as_mut().unwrap();
+            for basis in files.values_mut() {
+                basis.previous_symbols = was_in_tests.map(|was| vec![function("f", was)]);
+            }
+            assert_eq!(told(&packet), [(expected, None)], "{was_in_tests:?}");
         }
     }
 }

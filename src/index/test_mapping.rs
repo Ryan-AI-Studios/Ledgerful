@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tracing::{info, warn};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -138,6 +139,7 @@ impl<'a> TestMapper<'a> {
     /// `None` when another writer changed the index meanwhile.
     fn try_extract(&self) -> Result<Option<TestMappingStats>> {
         let conn = self.storage.get_connection();
+        let started = Instant::now();
         // Before the symbols are read.
         let generation = call_graph_generation(conn)?;
 
@@ -358,12 +360,14 @@ impl<'a> TestMapper<'a> {
 
         total_mappings += batch.len();
 
+        let read_time = started.elapsed();
         #[cfg(test)]
         crate::index::call_graph::before_write_lock();
         // IMMEDIATE: no writer can commit between the comparison and the commit.
         let tx =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
                 .into_diagnostic()?;
+        let locked = Instant::now();
         if call_graph_generation(&tx)? != generation {
             return Ok(None);
         }
@@ -371,6 +375,12 @@ impl<'a> TestMapper<'a> {
             .into_diagnostic()?;
         insert_rows(&tx, &batch)?;
         crate::index::test_links::mark_complete(&tx)?;
+        // Without the wait for the write lock.
+        let build_time = read_time + locked.elapsed();
+        crate::index::test_links::set_build_ms(
+            &tx,
+            u64::try_from(build_time.as_millis()).unwrap_or(u64::MAX),
+        )?;
         tx.commit().into_diagnostic()?;
 
         Ok(Some(TestMappingStats {
@@ -575,10 +585,29 @@ fn insert_rows(conn: &rusqlite::Connection, rows: &[TestMappingRow]) -> Result<(
 /// `b.test.ts` or `b.spec.mjs`: a test by its name, in any script extension.
 pub(crate) fn is_script_test_name(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(stem, extension)| {
+        let stem = stem.to_ascii_lowercase();
         matches!(
-            extension,
+            extension.to_ascii_lowercase().as_str(),
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts"
         ) && (stem.ends_with(".test") || stem.ends_with(".spec"))
+    })
+}
+
+/// `test_a.py`, `a_test.py`, `tests.py` as in Django and pytest's `conftest.py`.
+fn is_python_test_name(file_name: &str) -> bool {
+    file_name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        extension.eq_ignore_ascii_case("py")
+            && (stem.starts_with("test_")
+                || stem.ends_with("_test")
+                || matches!(stem, "tests" | "conftest"))
+    })
+}
+
+/// `a_test.cc` or `a_unittest.cpp`.
+fn is_c_test_name(file_name: &str) -> bool {
+    file_name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        matches!(extension, "c" | "cc" | "cpp" | "cxx")
+            && (stem.ends_with("_test") || stem.ends_with("_unittest"))
     })
 }
 
@@ -586,7 +615,9 @@ pub(crate) fn is_script_test_name(path: &str) -> bool {
 ///
 /// Works with `language = None`. Includes directory layouts (`tests/`,
 /// `__tests__/`, …), co-located suffixes (`*_test.rs`, `*.test.ts`,
-/// `*_test.py`), and Go `*_test.go` / `_test.go` sibling convention.
+/// `*_test.py`, `*_test.cc`, `*_unittest.cc`), the Python names `test_*.py`,
+/// `tests.py` and `conftest.py`, and Go `*_test.go` / `_test.go` sibling
+/// convention.
 pub(crate) fn is_test_path(path: &str) -> bool {
     let normalized_path = path.replace('\\', "/");
     if normalized_path.starts_with("tests/")
@@ -602,16 +633,13 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     }
     if normalized_path.ends_with("_test.rs")
         || normalized_path.ends_with("_tests.rs")
-        || normalized_path.ends_with("_test.py")
         || normalized_path.ends_with("_test.go")
         || is_script_test_name(&normalized_path)
     {
         return true;
     }
-    // Python files named test_*.py (path segment after final /)
     if let Some(file_name) = normalized_path.rsplit('/').next()
-        && file_name.starts_with("test_")
-        && file_name.ends_with(".py")
+        && (is_python_test_name(file_name) || is_c_test_name(file_name))
     {
         return true;
     }
@@ -951,6 +979,38 @@ end_of_record
     }
 
     #[test]
+    fn is_test_path_knows_names_of_python_c_and_scripts() {
+        for (path, expected) in [
+            ("tests.py", true),
+            ("billing/tests.py", true),
+            (r"billing\conftest.py", true),
+            ("billing/conftest.PY", true),
+            ("billing/test_core.PY", true),
+            ("src/core_test.c", true),
+            ("src/core_test.cc", true),
+            ("src/core_test.cpp", true),
+            ("src/core_unittest.cxx", true),
+            ("src/core_unittest.cc", true),
+            ("web/foo.TEST.mjs", true),
+            ("web/foo.spec.TS", true),
+            ("latest.py", false),
+            ("contest.py", false),
+            ("contests.py", false),
+            ("mytests.py", false),
+            ("app/myconftest.py", false),
+            ("src/latest.cc", false),
+            ("src/contest.c", false),
+            ("src/unittest.cc", false),
+            ("src/core_test.h", false),
+            ("src/test.rs", false),
+            ("web/latest.mjs", false),
+            ("web/contest.ts", false),
+        ] {
+            assert_eq!(is_test_path(path), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn test_is_test_path_go_test_file() {
         assert!(is_test_path("pkg/foo_test.go"));
         assert!(is_test_path("foo_test.go"));
@@ -1053,7 +1113,7 @@ end_of_record
 
     #[test]
     fn the_links_and_their_mark_change_together() {
-        use crate::index::test_links::{are_missing, mark_missing};
+        use crate::index::test_links::{are_missing, build_ms, mark_missing, set_build_ms};
         let storage = mapper_storage();
         let conn = storage.get_connection();
         let module = insert_file(conn, "src/plan/mod.rs");
@@ -1065,9 +1125,12 @@ end_of_record
                 .unwrap()
         };
         mark_missing(conn).unwrap();
+        assert_eq!(build_ms(conn).unwrap(), None);
         extract_mapper(&storage);
         assert!(!are_missing(conn));
         assert_eq!(links(), 1);
+        assert!(build_ms(conn).unwrap().is_some());
+        set_build_ms(conn, 987_654).unwrap();
 
         // A build that fails leaves the old links and the mark.
         mark_missing(conn).unwrap();
@@ -1080,6 +1143,7 @@ end_of_record
         let failed = TestMapper::new(&storage, repo.path().to_path_buf()).extract();
         assert!(failed.is_err());
         assert!(are_missing(conn));
+        assert_eq!(build_ms(conn).unwrap(), Some(987_654));
         assert_eq!(links(), 1);
     }
 

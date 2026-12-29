@@ -314,8 +314,8 @@ fi
         "Should retain user content"
     );
     assert!(
-        pre_push.contains("# ledgerful-verify-gate:v3"),
-        "Historical product body should be stamp-refreshed to v3; got:\n{pre_push}"
+        pre_push.contains("# ledgerful-verify-gate:v4"),
+        "Historical product body should be stamp-refreshed to v4; got:\n{pre_push}"
     );
     assert!(
         pre_push.contains("[Ledgerful] Push blocked by verification failure."),
@@ -608,4 +608,33 @@ fn init_observe_still_succeeds_when_the_signing_key_cannot_be_published() {
     let config = fs::read_to_string(root.join(".ledgerful").join("config.toml")).unwrap();
     assert!(!config.contains("require_signing = true"));
     assert!(!keys.join("private.key").exists());
+}
+
+#[test]
+fn test_init_names_python_and_go_stacks() {
+    for (files, lines) in [
+        (&["pyproject.toml"][..], &["Python (pyproject.toml)"][..]),
+        (&["go.mod"][..], &["Go (go.mod)"][..]),
+        (
+            &["Cargo.toml", "requirements.txt", "go.mod"][..],
+            &[
+                "Cargo (Cargo.toml)",
+                "Python (requirements.txt)",
+                "Go (go.mod)",
+            ][..],
+        ),
+    ] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        setup_git_repo(root);
+        for file in files {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let (stdout, stderr, code) = crate::common::run_cli_isolated(root, &["init"]);
+        assert_eq!(code, 0, "stderr={stderr} stdout={stdout}");
+        for line in lines {
+            assert!(stdout.contains(line), "{line}: {stdout}");
+        }
+        assert!(!stdout.contains("None (Neutral)"), "{stdout}");
+    }
 }

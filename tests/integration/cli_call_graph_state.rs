@@ -89,6 +89,17 @@ fn repo_with_commit_hook() -> tempfile::TempDir {
     tmp
 }
 
+/// The next hook does not build the links to tests: they took too long (0836).
+fn make_links_slow(root: &Path) {
+    database(root)
+        .execute(
+            "INSERT OR REPLACE INTO index_metadata (key, value) \
+             VALUES ('test_links_build_ms', '600000')",
+            [],
+        )
+        .unwrap();
+}
+
 /// `git commit` with the hook's process isolated like the other CLI children.
 fn commit_with_hook(root: &Path, message: &str) {
     for args in [vec!["add", "-A"], vec!["commit", "-m", message]] {
@@ -288,6 +299,7 @@ fn a_commit_does_not_cost_the_quick_check_its_links_to_tests__slow() {
         ledgerful(root, &["index", "--incremental"]);
         assert_eq!(metadata(root, "test_links_missing"), None);
 
+        make_links_slow(root);
         commit_an_edit_and_edit_again(root);
         assert!(metadata(root, "test_links_missing").is_some());
         let links: i64 = database(root)
@@ -348,6 +360,7 @@ fn dead_code_auto_index_builds_missing_links_to_tests__slow() {
     write(root, "src/util/tests.rs", "#[test]\nfn checks_util() {}\n");
     commit_with_hook(root, "add tests");
     ledgerful(root, &["index", "--incremental"]);
+    make_links_slow(root);
     commit_an_edit_and_edit_again(root);
     assert!(metadata(root, "test_links_missing").is_some());
 

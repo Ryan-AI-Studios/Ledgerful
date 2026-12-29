@@ -373,5 +373,21 @@ pub fn build_plan_from_config(config: &VerifyConfig) -> Option<VerificationPlan>
     })
 }
 
+/// The Python and Go project files in the root, for `init` to name. They are not
+/// part of `RepositoryProfile::evidence`: both planners want that one empty.
+pub(crate) fn python_and_go_stacks(root: &std::path::Path) -> Vec<String> {
+    [("Python", python::MARKERS), ("Go", &["go.mod"][..])]
+        .into_iter()
+        .filter_map(|(stack, markers)| {
+            let found: Vec<&str> = markers
+                .iter()
+                .copied()
+                .filter(|name| deno::is_regular_file_within(root, name))
+                .collect();
+            (!found.is_empty()).then(|| format!("{stack} ({})", found.join(", ")))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

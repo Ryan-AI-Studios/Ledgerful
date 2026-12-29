@@ -288,6 +288,14 @@ fn script_sure(root: Node, content: &str) -> BTreeSet<String> {
     names
 }
 
+/// Whether `this` is the first parameter of a TypeScript signature, which only
+/// gives its type: `function f(this: A): void;`.
+fn names_type_of_this(node: Node) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "required_parameter" && parent.child_by_field_name("pattern") == Some(node)
+    })
+}
+
 fn script_possible(root: Node, content: &str) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     let (mut imports, mut exports, mut common) = (false, false, false);
@@ -312,7 +320,7 @@ fn script_possible(root: Node, content: &str) -> Option<BTreeSet<String>> {
             | "generator_function_declaration"
             | "method_definition"
             | "class_body" => below = true,
-            "this" if !inside => return None,
+            "this" if !inside && !names_type_of_this(node) => return None,
             "identifier" | "shorthand_property_identifier" => match text(node, content) {
                 "eval" => return None,
                 "exports" | "module" if node.kind() != "identifier" => return None,
@@ -547,6 +555,20 @@ mod tests {
             return Vec::new();
         };
         before.difference(&after).cloned().collect()
+    }
+
+    #[test]
+    fn a_parameter_that_types_this_offers_no_name() {
+        for kept in [
+            "export function f(this: Foo, a: string): void;\n",
+            "export type F = (this: Foo) => void;\n",
+        ] {
+            let before = format!("{kept}export const LIMIT = 1;\n");
+            assert_eq!(gone("a.ts", &before, kept), ["LIMIT"], "{kept}");
+        }
+        // Here `this` is `exports`.
+        let kept = "this.a = 1;\n";
+        assert!(gone("a.js", "exports.b = 1;\n", kept).is_empty());
     }
 
     #[test]

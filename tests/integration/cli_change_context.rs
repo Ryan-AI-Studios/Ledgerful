@@ -729,3 +729,47 @@ fn change_context_lists_callers_of_the_edit_first__slow() {
         "{json}"
     );
 }
+
+/// 0827: two changed files with one public function each of the same name.
+#[test]
+#[allow(non_snake_case)]
+fn change_context_says_which_file_a_repeated_name_is_in__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    // The synthetic home of the child processes lives inside the repository.
+    fs::write(root.join(".git/info/exclude"), "home/\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let body = "pub fn load() -> u8 {\n    1\n}\n";
+    for (path, content) in [
+        ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+        ("src/a.rs", body),
+        ("src/b.rs", body),
+    ] {
+        fs::write(root.join(path), content).unwrap();
+    }
+    git_add_and_commit(root, "first");
+    let (stdout, stderr, code) = run_cli_isolated(root, &["init"]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    for path in ["src/a.rs", "src/b.rs"] {
+        fs::write(root.join(path), body.replace('1', "2")).unwrap();
+    }
+
+    let (stdout, stderr, code) = run_cli_isolated(root, &["change-context", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let reasons = json["riskReasons"].as_array().unwrap();
+    for expected in [
+        "Public symbol modified: load in src/a.rs",
+        "Public symbol modified: load in src/b.rs",
+    ] {
+        assert!(reasons.iter().any(|r| r == expected), "{expected}: {json}");
+    }
+    assert!(
+        !reasons.iter().any(|r| r == "Public symbol modified: load"),
+        "{json}"
+    );
+    let line = json["agentSummary"]["riskOneLiner"].as_str().unwrap();
+    assert!(line.contains(" in src/"), "{json}");
+}

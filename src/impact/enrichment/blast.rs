@@ -14,6 +14,7 @@ use crate::impact::packet::{
     SymbolChange, TestCoverage, primary_changes,
 };
 use crate::index::symbols::{META_IN_TESTS, Symbol};
+use crate::index::unnamed_tests;
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
 use miette::{IntoDiagnostic, Result};
 use rusqlite::{Connection, params_from_iter};
@@ -989,7 +990,8 @@ pub fn derive_structural_couplings(
     out
 }
 
-/// First production writer for `test_coverage` / test hints from `test_mapping`.
+/// First production writer for `test_coverage` / test hints from `test_mapping`
+/// and the links of `unnamed_tests`.
 pub fn populate_test_coverage(
     conn: &Connection,
     seeds: &[Seed],
@@ -1063,9 +1065,28 @@ pub fn populate_test_coverage(
             .or_default()
             .push(CoveringTest {
                 test_file,
-                test_symbol: test_sym,
+                test_symbol: Some(test_sym),
                 confidence: conf,
                 mapping_kind: kind,
+            });
+    }
+
+    // Test files whose test the index cannot name (0833, 0835). A failed read
+    // leaves them out, as above; the gap report then disagrees and says so.
+    for link in unnamed_tests::by_symbols(conn, &seed_ids).unwrap_or_default() {
+        hints.insert(link.test_file.clone());
+        // Only functions have covering tests; see `test_gaps`.
+        if link.symbol_kind != "Function" {
+            continue;
+        }
+        grouped
+            .entry((link.symbol, link.tested_file))
+            .or_default()
+            .push(CoveringTest {
+                test_file: link.test_file,
+                test_symbol: None,
+                confidence: 1.0,
+                mapping_kind: unnamed_tests::KIND.to_string(),
             });
     }
 
@@ -1073,6 +1094,8 @@ pub fn populate_test_coverage(
         .into_iter()
         .map(|((changed_symbol, changed_file), mut covering_tests)| {
             covering_tests.sort_unstable();
+            // Two functions of one name in the file share this entry (0834).
+            covering_tests.dedup();
             TestCoverage {
                 changed_symbol,
                 changed_file,
@@ -1913,8 +1936,43 @@ mod tests {
         assert_eq!(coverage.len(), 1);
         assert_eq!(coverage[0].changed_symbol, "seed_fn");
         assert_eq!(coverage[0].covering_tests.len(), 1);
-        assert_eq!(coverage[0].covering_tests[0].test_symbol, "test_seed");
+        assert_eq!(
+            coverage[0].covering_tests[0].test_symbol.as_deref(),
+            Some("test_seed")
+        );
         assert!(hints.iter().any(|h| h.contains("test_seed")));
+    }
+
+    #[test]
+    fn a_test_of_two_functions_of_one_name_is_listed_once() {
+        let conn = setup_conn();
+        let seed_f = insert_file(&conn, "src/seed.rs");
+        let test_f = insert_file(&conn, "tests/seed_test.rs");
+        let test_sym = insert_symbol(&conn, test_f, "test_seed", "crate::test_seed");
+        let mut seeds = Vec::new();
+        for qualified in ["crate::one::add", "crate::two::add"] {
+            let symbol_id = insert_symbol(&conn, seed_f, "add", qualified);
+            conn.execute(
+                "INSERT INTO test_mapping
+                 (test_symbol_id, test_file_id, tested_symbol_id, tested_file_id,
+                  confidence, mapping_kind, last_indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, 1.0, 'IMPORT', '2026-01-01T00:00:00Z')",
+                rusqlite::params![test_sym, test_f, symbol_id, seed_f],
+            )
+            .unwrap();
+            seeds.push(Seed {
+                symbol_id,
+                name: "add".into(),
+                file_path: "src/seed.rs".into(),
+                qualified_name: Some(qualified.into()),
+                change: None,
+            });
+        }
+
+        let (coverage, _) = populate_test_coverage(&conn, &seeds).unwrap();
+
+        assert_eq!(coverage.len(), 1);
+        assert_eq!(coverage[0].covering_tests.len(), 1);
     }
 
     #[test]

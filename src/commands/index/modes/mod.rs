@@ -5,7 +5,7 @@ use super::IndexArgs;
 use super::graph::{execute_contracts_index, execute_docs_index};
 use super::output::{IndexOutputStats, print_human_output, print_json_output};
 use super::repair::{RepairRequest, run_repair_metadata_in};
-use super::semantic::{execute_semantic_dry_run, execute_semantic_index};
+use super::semantic::{emit_semantic_json, execute_semantic_dry_run, execute_semantic_index};
 use crate::commands::helpers::get_layout;
 use crate::config::load::load_config;
 use crate::index::derived_steps::{self, RunFlags, StepStats};
@@ -21,16 +21,19 @@ use tracing::{info, warn};
 
 /// Mode-combination matrix for `ledgerful index`.
 ///
-/// Precedence (early-return order) is critical and must be preserved:
-/// 1. `--semantic-dry-run`  → preempts everything (returns immediately).
-/// 2. `--semantic` (without `--analyze-graph`) → early-returns.
-///    `--semantic --analyze-graph` falls through to the main path,
-///    where semantic enrichment is applied inside graph analysis.
-/// 3. `--docs` (without `--analyze-graph`) → early-returns.
-///    `--docs --analyze-graph` runs docs indexing then continues into
-///    the main path so graph analysis also executes.
-/// 4. Main path:
-///    - `--check` → health report then return.
+/// The order is critical and must be preserved:
+/// 1. `--semantic-dry-run` preempts everything and returns.
+/// 2. `--repair-metadata` returns.
+/// 3. `--check` reports and returns. It writes nothing, and names the options
+///    beside it that write as not run.
+/// 4. First parts, in this order: `--docs`, then `--semantic` (without
+///    `--analyze-graph`; with it, semantic enrichment is part of graph
+///    analysis). A failure stops the run.
+/// 5. Without another step they end the run. Another step is `--analyze-graph`,
+///    `--contracts`, `--export-docs`, `--scip` or `--auto-scip`, and for
+///    `--docs` without `--semantic` also `--full` or `--incremental`, which
+///    beside `--semantic` only choose its mode (0161).
+/// 6. Main path:
 ///    - `--incremental` / default full → full indexing pipeline.
 ///    - SCIP augment (`--auto-scip` / `--scip PATH`) is **mutually exclusive**
 ///      per call site (spec §2.2b): without `--analyze-graph`, only after
@@ -39,7 +42,9 @@ use tracing::{info, warn};
 ///      replaces the native index.
 ///    - `--analyze-graph` inside main path → centrality + KG build.
 ///    - `--contracts` inside main path → contract indexing.
-///    - `--export-docs` inside main path → doc export (only when not check).
+///    - `--export-docs` inside main path → doc export.
+///
+/// Under `--json` stdout holds one document: that of the last part.
 pub fn execute_index(args: IndexArgs) -> Result<()> {
     let layout = get_layout()?;
     let config = load_config(&layout).unwrap_or_else(|err| {
@@ -81,17 +86,43 @@ pub fn execute_index(args: IndexArgs) -> Result<()> {
     }
 
     let db_path = layout.state_subdir().join("ledger.db");
-    let storage = StorageManager::init_with_layout(&layout)?;
+    let mut storage = StorageManager::init_with_layout(&layout)?;
     let repo_path = layout.root.clone();
+
+    // ── Mode: check (0839: before the modes that write) ────────────────────
+    if args.check {
+        let not_run = not_run_by_check(&args);
+        if !not_run.is_empty() {
+            eprintln!(
+                "Not run beside --check, which writes nothing: {}",
+                not_run.join(", ")
+            );
+        }
+        let mut indexer = ProjectIndexer::new(storage, repo_path, config);
+        return execute_check_mode(&mut indexer, &args);
+    }
 
     // ── SCIP is no longer an early-return mode (0095) ─────────────────────
     // `--auto-scip` and `--scip PATH` are handled inside execute_main_mode
     // (no-graph) or exclusively inside run_graph_analysis (--analyze-graph).
 
-    // ── Mode: standalone semantic indexing ─────────────────────────────
+    let semantic_first = args.semantic && !args.analyze_graph;
+    let main_follows = has_main_path_step(&args);
+
+    // ── First part: docs ───────────────────────────────────────────────────
+    if args.docs {
+        let report = execute_docs_index(&layout, &storage)?;
+        let followed = semantic_first || main_follows;
+        report.emit(args.json, followed)?;
+        if !followed {
+            return Ok(());
+        }
+    }
+
+    // ── First part: semantic ───────────────────────────────────────────────
     // 0161: pass raw force_full / force_incremental / json (do not collapse Auto).
-    if args.semantic && !args.analyze_graph {
-        return execute_semantic_index(
+    if semantic_first {
+        let report = execute_semantic_index(
             &layout,
             storage,
             &config,
@@ -99,15 +130,14 @@ pub fn execute_index(args: IndexArgs) -> Result<()> {
             args.incremental,
             args.concurrency,
             args.json,
-        );
-    }
-
-    // ── Mode: docs (standalone or combined with graph) ───────────────────
-    if args.docs {
-        if !args.analyze_graph {
-            return execute_docs_index(&layout, &storage);
+        )?;
+        if let Some(report) = report {
+            emit_semantic_json(&report, main_follows)?;
         }
-        execute_docs_index(&layout, &storage)?;
+        if !main_follows {
+            return Ok(());
+        }
+        storage = StorageManager::init_with_layout(&layout)?;
     }
 
     let contracts_db_path = if args.contracts {
@@ -129,7 +159,35 @@ pub fn execute_index(args: IndexArgs) -> Result<()> {
     )
 }
 
-/// Main indexing pipeline: check, incremental/full index, all extraction phases,
+/// Whether `args` ask for a step that only the main path has.
+fn has_main_path_step(args: &IndexArgs) -> bool {
+    args.analyze_graph
+        || args.contracts
+        || args.export_docs
+        || args.scip.is_some()
+        || args.auto_scip
+        || (args.docs && !args.semantic && (args.full || args.incremental))
+}
+
+/// The options of `args` that write, which `--check` does not do.
+fn not_run_by_check(args: &IndexArgs) -> Vec<&'static str> {
+    [
+        ("--full", args.full),
+        ("--incremental", args.incremental),
+        ("--analyze-graph", args.analyze_graph),
+        ("--docs", args.docs),
+        ("--semantic", args.semantic),
+        ("--contracts", args.contracts),
+        ("--scip", args.scip.is_some()),
+        ("--auto-scip", args.auto_scip),
+        ("--export-docs", args.export_docs),
+    ]
+    .into_iter()
+    .filter_map(|(option, given)| given.then_some(option))
+    .collect()
+}
+
+/// Main indexing pipeline: incremental/full index, all extraction phases,
 /// contracts, search index rebuild, output formatting, and doc export.
 fn execute_main_mode(
     indexer: &mut ProjectIndexer,
@@ -139,11 +197,6 @@ fn execute_main_mode(
     contracts_db_path: Option<Utf8PathBuf>,
     documents: &[&str],
 ) -> Result<()> {
-    // ── Sub-mode: check ────────────────────────────────────────────────────
-    if args.check {
-        return execute_check_mode(indexer, args);
-    }
-
     // ── Sub-mode: incremental or full index ──────────────────────────────
     // Graph path still collapses: only explicit `-i` without `--full` is incremental.
     if args.analyze_graph {
@@ -291,7 +344,11 @@ fn execute_main_mode(
 
     let contracts_summary: Option<crate::contracts::index::ContractsIndexSummary> =
         if let Some(ref db_path) = contracts_db_path {
-            Some(execute_contracts_index(layout, db_path.as_std_path())?)
+            Some(execute_contracts_index(
+                layout,
+                db_path.as_std_path(),
+                args.json,
+            )?)
         } else {
             None
         };
@@ -331,8 +388,8 @@ fn execute_main_mode(
     }
 
     // ── Sub-mode: export-docs ────────────────────────────────────────────
-    if args.export_docs && !args.check {
-        execute_export_docs_mode(indexer, layout, documents)?;
+    if args.export_docs {
+        execute_export_docs_mode(indexer, layout, documents, args.json)?;
     }
 
     Ok(())
