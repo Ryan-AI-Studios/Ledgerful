@@ -163,14 +163,11 @@ pub fn map_impact_to_diagnostics(packet: &ImpactPacket) -> HashMap<PathBuf, Vec<
 /// reasons would read the same, they have the qualified name, the file or both
 /// (0827).
 fn class_in_reasons(packet: &ImpactPacket, path: &Path, symbol: &Symbol) -> Option<&'static str> {
-    let path = normalize_path(&path.to_string_lossy());
+    let place = format!(" in {}", normalize_path(&path.to_string_lossy()));
     let is_this = |told: &str| {
-        let (name, file) = match told.split_once(" in ") {
-            Some((name, file)) => (name, Some(file)),
-            None => (told, None),
-        };
-        (name == symbol.name || symbol.qualified_name.as_deref() == Some(name))
-            && file.is_none_or(|file| file == path)
+        // Another file stays part of the name, so it does not match.
+        let name = told.strip_suffix(&place).unwrap_or(told);
+        name == symbol.name || symbol.qualified_name.as_deref() == Some(name)
     };
     let classes: &[&'static str] = if symbol.is_exported() {
         &["Public"]
@@ -403,6 +400,19 @@ mod tests {
             packet.risk_reasons = vec![reason.to_string()];
             if let Some(symbols) = &mut packet.changes[0].symbols {
                 symbols[1].qualified_name = Some("Kit.edited".to_string());
+            }
+            assert_eq!(notes(&packet).len(), expected, "{reason}");
+        }
+
+        // A quoted method name can hold the same word.
+        for (reason, expected) in [
+            ("Public symbol modified: a in b", 1),
+            ("Public symbol modified: a in b in src/lib.rs", 1),
+            ("Public symbol modified: a", 0),
+        ] {
+            packet.risk_reasons = vec![reason.to_string()];
+            if let Some(symbols) = &mut packet.changes[0].symbols {
+                symbols[1].name = "a in b".to_string();
             }
             assert_eq!(notes(&packet).len(), expected, "{reason}");
         }
