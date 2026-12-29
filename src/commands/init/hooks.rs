@@ -2,9 +2,9 @@ use crate::commands::hook_repair::{
     HooksDirResolution, contains_legacy_gate_suffix, resolve_hooks_dir,
 };
 use crate::commands::hook_template::{
-    GateKind, INTENT_GATE_MARKER, LEDGER_GATE_MARKER, POST_COMMIT_GATE_MARKER, PostMergeInstall,
-    ensure_gate_on_hook_file, install_post_merge_gate, intent_gate_block, ledger_gate_block,
-    post_commit_gate_block,
+    GateKind, LEDGER_GATE_MARKER, PostMergeInstall, VERIFY_GATE_MARKER, ensure_gate_on_hook_file,
+    install_post_merge_gate, intent_gate_block, ledger_gate_block, post_commit_gate_block,
+    takes_shell_block, verify_gate_block,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{IntoDiagnostic, Result};
@@ -34,11 +34,23 @@ fn set_executable_unix(hook_path: &Utf8Path) -> Result<()> {
 }
 
 /// Install or stamp-aware-upgrade the ledger-gate block on pre-commit / pre-push.
-/// Uses shared ensure (0121) — no independent body-diff silent rewrite.
 pub(super) fn install_git_hook(
     root: &Utf8PathBuf,
     hook_name: &str,
     bypass_command: &str,
+) -> Result<bool> {
+    let block = ledger_gate_block(bypass_command);
+    install_block(root, hook_name, GateKind::Ledger, bypass_command, block)
+}
+
+/// Returns true when the hook got the block.
+/// Uses shared ensure (0121) — no independent body-diff silent rewrite.
+fn install_block(
+    root: &Utf8PathBuf,
+    hook_name: &str,
+    kind: GateKind,
+    bypass_command: &str,
+    block: String,
 ) -> Result<bool> {
     let Some(hooks_dir) = hooks_dir_for_install(root) else {
         return Ok(false);
@@ -46,106 +58,73 @@ pub(super) fn install_git_hook(
     fs::create_dir_all(&hooks_dir).into_diagnostic()?;
 
     let hook_path = hooks_dir.join(hook_name);
-    let hook_block = ledger_gate_block(bypass_command);
 
-    if hook_path.exists() {
-        let existing = fs::read_to_string(hook_path.as_std_path()).into_diagnostic()?;
-        if existing.contains(LEDGER_GATE_MARKER)
-            || contains_legacy_gate_suffix(&existing, GateKind::Ledger.as_str())
-        {
-            // Stamp-aware ensure: refresh stale product bodies only.
-            // Same-suffix legacy marker counts as present (0206-A2) — never raw-append.
-            let _ = ensure_gate_on_hook_file(&hook_path, GateKind::Ledger, bypass_command, false)?;
-            return Ok(false);
-        }
-        // Append to existing hook
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(hook_path.as_std_path())
-            .into_diagnostic()?;
-        let block = format!("\n{hook_block}");
-        file.write_all(block.as_bytes()).into_diagnostic()?;
-    } else {
-        let content = format!("#!/usr/bin/env bash\n\n{hook_block}");
+    if !hook_path.exists() {
+        let content = format!("#!/usr/bin/env bash\n\n{block}");
         fs::write(hook_path.as_std_path(), content).into_diagnostic()?;
         set_executable_unix(&hook_path)?;
+        return Ok(true);
     }
 
+    // One warning names every block of the hook.
+    let snippet = || match hook_name {
+        "pre-push" => format!("{block}{}", verify_gate_block(bypass_command)),
+        _ => block.clone(),
+    };
+    let existing = match fs::read_to_string(hook_path.as_std_path()) {
+        Ok(existing) => existing,
+        Err(e) => {
+            warn_not_written(
+                hook_name,
+                &format!("cannot be read as text ({e})"),
+                &snippet(),
+            );
+            return Ok(false);
+        }
+    };
+    if existing.contains(kind.marker()) || contains_legacy_gate_suffix(&existing, kind.as_str()) {
+        // Stamp-aware ensure: refresh stale product bodies only.
+        // Same-suffix legacy marker counts as present (0206-A2) — never raw-append.
+        let _ = ensure_gate_on_hook_file(&hook_path, kind, bypass_command, false)?;
+        return Ok(false);
+    }
+    if !takes_shell_block(&existing) {
+        warn_not_written(hook_name, NOT_A_SHELL_SCRIPT, &snippet());
+        return Ok(false);
+    }
+    // Append to existing hook
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(hook_path.as_std_path())
+        .into_diagnostic()?;
+    file.write_all(format!("\n{block}").as_bytes())
+        .into_diagnostic()?;
     Ok(true)
+}
+
+const NOT_A_SHELL_SCRIPT: &str = "is not a sh, bash, dash or zsh script";
+
+fn warn_not_written(hook_name: &str, why: &str, snippet: &str) {
+    eprintln!(
+        "Warning: {hook_name} hook: {hook_name} {why}; not written. Recommended snippet:\n{snippet}"
+    );
 }
 
 fn install_commit_msg_hook(root: &Utf8PathBuf) -> Result<bool> {
-    let Some(hooks_dir) = hooks_dir_for_install(root) else {
-        return Ok(false);
-    };
-    fs::create_dir_all(&hooks_dir).into_diagnostic()?;
-
-    let hook_path = hooks_dir.join("commit-msg");
-    let template = intent_gate_block();
-
-    if hook_path.exists() {
-        let existing = fs::read_to_string(hook_path.as_std_path()).into_diagnostic()?;
-        if existing.contains(INTENT_GATE_MARKER)
-            || contains_legacy_gate_suffix(&existing, GateKind::Intent.as_str())
-        {
-            let _ = ensure_gate_on_hook_file(
-                &hook_path,
-                GateKind::Intent,
-                "git commit --no-verify",
-                false,
-            )?;
-            return Ok(false);
-        }
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(hook_path.as_std_path())
-            .into_diagnostic()?;
-        let block = format!("\n{template}");
-        file.write_all(block.as_bytes()).into_diagnostic()?;
-    } else {
-        let content = format!("#!/usr/bin/env bash\n\n{template}");
-        fs::write(hook_path.as_std_path(), content).into_diagnostic()?;
-        set_executable_unix(&hook_path)?;
-    }
-
-    Ok(true)
+    let bypass = "git commit --no-verify";
+    install_block(
+        root,
+        "commit-msg",
+        GateKind::Intent,
+        bypass,
+        intent_gate_block(),
+    )
 }
 
 fn install_post_commit_hook(root: &Utf8PathBuf) -> Result<bool> {
-    let Some(hooks_dir) = hooks_dir_for_install(root) else {
-        return Ok(false);
-    };
-    fs::create_dir_all(&hooks_dir).into_diagnostic()?;
-
-    let hook_path = hooks_dir.join("post-commit");
-    let template = post_commit_gate_block();
-
-    if hook_path.exists() {
-        let existing = fs::read_to_string(hook_path.as_std_path()).into_diagnostic()?;
-        if existing.contains(POST_COMMIT_GATE_MARKER)
-            || contains_legacy_gate_suffix(&existing, GateKind::PostCommit.as_str())
-        {
-            let _ = ensure_gate_on_hook_file(
-                &hook_path,
-                GateKind::PostCommit,
-                "git commit --no-verify",
-                false,
-            )?;
-            return Ok(false);
-        }
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(hook_path.as_std_path())
-            .into_diagnostic()?;
-        let block = format!("\n{template}");
-        file.write_all(block.as_bytes()).into_diagnostic()?;
-    } else {
-        let content = format!("#!/usr/bin/env bash\n\n{template}");
-        fs::write(hook_path.as_std_path(), content).into_diagnostic()?;
-        set_executable_unix(&hook_path)?;
-    }
-
-    Ok(true)
+    let bypass = "git commit --no-verify";
+    let block = post_commit_gate_block();
+    install_block(root, "post-commit", GateKind::PostCommit, bypass, block)
 }
 
 fn install_post_merge_hook(root: &Utf8PathBuf) -> Result<bool> {
@@ -220,10 +199,25 @@ pub(super) fn install_pre_push_verify_block(root: &Utf8PathBuf) -> Result<()> {
     if !hook_path.exists() {
         return Ok(());
     }
+    let bypass_command = "git push --no-verify";
+    // An unreadable hook was reported with the ledger block.
+    let Ok(existing) = fs::read_to_string(hook_path.as_std_path()) else {
+        return Ok(());
+    };
+    let present = existing.contains(VERIFY_GATE_MARKER)
+        || contains_legacy_gate_suffix(&existing, GateKind::Verify.as_str());
+    if !present && !takes_shell_block(&existing) {
+        // Without the ledger block, the warning for it already named this one.
+        if existing.contains(LEDGER_GATE_MARKER) {
+            let block = verify_gate_block(bypass_command);
+            warn_not_written("pre-push", NOT_A_SHELL_SCRIPT, &block);
+        }
+        return Ok(());
+    }
     let _ = ensure_gate_on_hook_file(
         &hook_path,
         GateKind::Verify,
-        "git push --no-verify",
+        bypass_command,
         true, // append if marker absent
     )?;
     Ok(())

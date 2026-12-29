@@ -120,6 +120,13 @@ Notes:
 - Customised marker blocks that no longer match a known product body are
   **skipped** (unknown), never partial-rewritten.
 - Second apply is a no-op (“already current”).
+- All blocks are POSIX shell. `doctor` does not report a `ledger-gate:v2`,
+  `verify-gate:v3`, `intent-gate:v2` or `post-commit-gate:v2` block in a hook
+  whose first line names bash, because it works there. A refresh still replaces it.
+- `ledgerful init` does not add a block to a hook that is not a sh, bash, dash or
+  zsh script, or that cannot be read as text. It prints the block in a warning.
+  A hook without a first line that starts with `#!` gets the block, as Git runs
+  it with sh.
 - Merge commits need a `post-merge` hook. Where Ledgerful's post-commit block is
   installed and no post-merge block is, the refresh adds one
   (`post-merge:post-merge-gate (missing)`). A hook of your own is kept and the
