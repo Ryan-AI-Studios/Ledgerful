@@ -12,6 +12,7 @@
 
 use rusqlite::Connection;
 use std::io::BufRead;
+use std::path::Path;
 
 /// The versions involved in a pending migration, when one is needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,20 @@ pub(crate) fn auto_migrated_notice(pending: PendingMigration) -> String {
         old = pending.old,
         new = pending.new
     )
+}
+
+/// The notice for an existing `ledger.db` of 0 bytes, which SQLite takes for a
+/// new database (0851). `None` for a missing file, as in a new project, and for
+/// a file with bytes. Ask before anything opens the file.
+pub(crate) fn emptied_database_notice(db_path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(db_path).ok()?;
+    (meta.is_file() && meta.len() == 0).then(|| {
+        format!(
+            "[WARN] Ledgerful's database file was empty: \"{}\". A new database was made there. \
+             Earlier records, if there were any, are not in it.",
+            db_path.display()
+        )
+    })
 }
 
 /// Testable core of the migration gate. `interactive` and `input` are
