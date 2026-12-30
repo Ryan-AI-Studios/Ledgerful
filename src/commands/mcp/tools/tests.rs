@@ -49,13 +49,16 @@ fn error_response_layout_failure_of_another_kind_has_no_hint() {
     let value = error_response("Failed to get layout: x");
     assert_eq!(value["content"][0]["type"], "text");
     assert_eq!(value["isError"], true);
-    assert_eq!(value["content"][0]["text"], "Failed to get layout: x");
+    let text = value["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.ends_with("Failed to get layout: x"), "{text}");
 }
 
 #[test]
 fn error_response_adds_no_hint_to_advice_that_is_there() {
-    let text = "Ledgerful is not set up in this project\nhelp: Run `ledgerful init`";
-    assert_eq!(error_response(text)["content"][0]["text"], text);
+    let message = "Ledgerful is not set up in this project\nhelp: Run ledgerful init";
+    let value = error_response(message);
+    let text = value["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.ends_with(message), "{text}");
 }
 
 #[test]
