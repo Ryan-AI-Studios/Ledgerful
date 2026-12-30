@@ -165,6 +165,50 @@ class Main {
 }
 
 #[test]
+fn private_fields_and_nested_types_are_not_inherited() {
+    let outer = |private: &str| {
+        format!(
+            r#"package a;
+import b.Entry;
+class Outer {{
+  Left x;
+  static class Base {{
+    {private} Right x;
+    {private} static class Entry {{ static void go() {{}} }}
+    void own() {{ x.go(); Entry.go(); }}
+  }}
+  class Inner extends Base {{
+    void run() {{ x.go(); Entry.go(); }}
+  }}
+}}"#
+        )
+    };
+    let left = "package a; class Left { void go() {} }";
+    let right = "package a; class Right { void go() {} }";
+    let entry = "package b; public class Entry { public static void go() {} }";
+    let all = |private: &str| {
+        let outer = outer(private);
+        let project = [
+            ("a/Outer.java", outer.as_str()),
+            ("a/Left.java", left),
+            ("a/Right.java", right),
+            ("b/Entry.java", entry),
+        ];
+        targets(&project, "a/Outer.java")
+    };
+    let nested = "a.Outer.Base.Entry.go";
+    assert_eq!(
+        all("private"),
+        ["a.Right.go", nested, "a.Left.go", "b.Entry.go"]
+    );
+    // Control: without `private` both are inherited.
+    assert_eq!(
+        all("protected"),
+        ["a.Right.go", nested, "a.Right.go", nested]
+    );
+}
+
+#[test]
 fn a_variable_hides_a_type_and_the_innermost_declaration_wins() {
     let main = r#"package a;
 class Main {

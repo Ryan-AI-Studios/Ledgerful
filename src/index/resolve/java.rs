@@ -284,6 +284,7 @@ impl<'a> Lookup<'_, 'a> {
 
     /// The type `name` that `t` declares or inherits.
     fn member_type(&self, t: Type<'a>, name: &str, busy: &mut HashSet<i64>) -> Option<Named<'a>> {
+        let start = t.row.symbol_id;
         let mut seen = HashSet::new();
         let mut level = vec![t];
         while !level.is_empty() {
@@ -295,7 +296,10 @@ impl<'a> Lookup<'_, 'a> {
                 }
                 let qualified = format!("{}.{name}", t.row.qualified_name);
                 if let Some(own) = self.own_type(&qualified, t.row.file_id) {
-                    found.push(own);
+                    // A private one is not inherited, and hides what is above it.
+                    if !own.facts.private || t.row.symbol_id == start {
+                        found.push(own);
+                    }
                     continue;
                 }
                 for above in self.supertypes(t, busy) {
@@ -513,6 +517,10 @@ impl<'a> Lookup<'_, 'a> {
                 continue;
             }
             if let Some(written) = c.facts.fields.get(name) {
+                // A private one is not inherited, and hides what is above it.
+                if c.row.symbol_id != t.row.symbol_id && c.facts.own_fields.contains(name) {
+                    continue;
+                }
                 return (Some((c, written.as_str())), outside);
             }
             for s in self.supertypes(c, &mut busy).into_iter().rev() {

@@ -79,6 +79,12 @@ pub(crate) struct JavaType {
     /// Name of a field to its written type; empty when that says nothing.
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
+    /// The private fields, which a subtype does not inherit.
+    #[serde(default)]
+    pub own_fields: BTreeSet<String>,
+    /// A private nested type, which a subtype of the outer one does not inherit.
+    #[serde(default)]
+    pub private: bool,
     /// Methods that the compiler writes: the accessors of a record.
     #[serde(default)]
     pub generated: BTreeSet<String>,
@@ -205,6 +211,7 @@ pub(crate) fn type_facts<'t>(node: Node<'t>, above: &[Node<'t>], content: &str) 
         ),
         enumeration: node.kind() == "enum_declaration",
         open: has_lombok(node, content),
+        private: has_literal_modifier(node, "private"),
         ..JavaType::default()
     };
     let parameters: Vec<String> = above
@@ -303,6 +310,9 @@ pub(crate) fn type_facts<'t>(node: Node<'t>, above: &[Node<'t>], content: &str) 
                     } else {
                         field_type(written.clone())
                     };
+                    if has_literal_modifier(member, "private") {
+                        facts.own_fields.insert(name.clone());
+                    }
                     facts.fields.insert(name, written);
                 }
             }

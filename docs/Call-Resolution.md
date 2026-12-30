@@ -1252,7 +1252,8 @@ type of an import on demand (`import a.b.*;`). An import of something outside th
 ends the search. Two types at one step are `AMBIGUOUS`, such as two files of the project
 that declare `com.x.Foo`. `Outer.Inner` and a name written in full work too. A name such
 as `String` or `Object` is a type of the project only when a step before the imports on
-demand finds it.
+demand finds it. A private nested type is not inherited. A type nested in a superclass or
+interface outside the project is not known, so the search goes on with the next step.
 
 **The calls that are followed:**
 
@@ -1266,7 +1267,7 @@ demand finds it.
 - `name()`, `this.name()`, `super.name()`, `Outer.this.name()` and
   `Interface.super.name()`. A plain call takes the method of the type around it, then of
   its superclasses and interfaces, then the same for the outer type, then a static
-  import. A private method is not inherited.
+  import. Private methods and fields are not inherited.
 - `new X()` goes to the constructor of `X`. A class without a written constructor has
   nothing to link to.
 
@@ -1296,6 +1297,10 @@ An unlinked call is stored with a name that the file alone gives: `x.name`, `new
 `{name}.external` when the file has no method of that name, `{name}.overload` when it has
 several. For that name, `new example.Box()` is compared with the type path
 after the file package.
+
+`index` and `index --incremental` build the call graph anew, so they see a changed
+superclass or import. `watch` does not read the callers again: a call in a file that did
+not change keeps its old target, while that exists, until the next index.
 
 ## Declarations in C and C++ (0868)
 
