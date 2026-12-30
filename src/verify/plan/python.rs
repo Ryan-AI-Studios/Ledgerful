@@ -84,7 +84,7 @@ const ROOT_DOC_STEMS: &[&str] = &[
 ];
 const ROOT_DOC_EXTS: &[&str] = &["md", "mdx", "txt", "rst", "adoc"];
 const SPECIAL_CHARS: &[char] = &['[', ']', '*', '?', '{', '}', '%', '^'];
-const CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other file of the project has the module name)";
+const CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other module of the project has the name)";
 const REMEDY: &str = concat!(
     "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or ",
     own_checks_remedy!()
@@ -165,7 +165,7 @@ fn is_skipped_file(root: &Path, relative: &Path) -> bool {
     in_skipped_dir || in_virtual_environment(root, &root.join(relative))
 }
 
-/// `.py` paths by lowercase file name.
+/// `.py` paths by [`module_file`].
 pub(super) type ModuleFiles = BTreeMap<String, BTreeSet<String>>;
 
 /// None when the walk reaches the cap or cannot read an entry: no module name
@@ -180,13 +180,12 @@ pub(super) fn module_files_within(root: &Path, max_entries: usize) -> Option<Mod
         if entry.file_type().is_some_and(|kind| kind.is_dir()) {
             continue;
         }
-        let lower = entry.file_name().to_string_lossy().to_lowercase();
-        if !lower.ends_with(".py") {
-            continue;
-        }
         let relative = entry.path().strip_prefix(root).ok()?;
         let path = relative.to_string_lossy().replace('\\', "/");
-        files.entry(lower).or_default().insert(path);
+        let name = module_file(&path);
+        if name.ends_with(".py") {
+            files.entry(name).or_default().insert(path);
+        }
     }
     Some(files)
 }
@@ -242,6 +241,16 @@ fn split_py_path(path: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     Some((dir, stem, ext))
+}
+
+/// The lowercase file name of the module: `cart.py` for `cart.py` and for the
+/// package `cart/__init__.py`.
+fn module_file(path: &str) -> String {
+    let lower = path.to_lowercase();
+    let package = lower
+        .strip_suffix("/__init__.py")
+        .map(|folder| format!("{}.py", file_name(folder)));
+    package.unwrap_or_else(|| file_name(&lower).to_string())
 }
 
 fn file_name(path: &str) -> &str {
@@ -532,7 +541,7 @@ fn shortened_tests(script: &str, repo_root: &Path) -> Vec<String> {
     Vec::new()
 }
 
-/// Another file of the project with the file name of `script`. The path that
+/// Another module of the project with the name of `script`. The path that
 /// `script` was moved from does not count.
 fn other_module(
     script: &str,
@@ -540,11 +549,11 @@ fn other_module(
     collected: &Collected,
     repo_root: &Path,
 ) -> Option<String> {
-    let name = file_name(script).to_lowercase();
+    let name = module_file(script);
     let changed = collected
         .changed
         .iter()
-        .filter(|path| file_name(path).to_lowercase() == name);
+        .filter(|path| module_file(path) == name);
     let moved_from = |path: &str| {
         collected
             .rename_destinations

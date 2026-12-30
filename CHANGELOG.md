@@ -22,7 +22,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- On a Python project `verify --scope fast` now finds `tests/test_cart.py` for `shop/cart.py` (also `test/`, `cart_test.py` and partly mirrored folders such as `tests/db/` for `shop/db/cart.py`) when no other file is called `cart.py`. Before, it refused. With two such files it still refuses and names them.
+- `ledger status --compact --exit-code`, which the Git hooks run, now says on standard error what blocks: up to three pending transactions, oldest first, with their file and the complete `ledger commit` command, and up to three files with unaudited drift with the `ledger reconcile` command. Observe mode prints the same lines. Standard output, exit codes, `--json` and the installed hooks are unchanged.
+- On a Python project `verify --scope fast` now finds `tests/test_cart.py` for `shop/cart.py` (also `test/`, `cart_test.py` and partly mirrored folders such as `tests/db/` for `shop/db/cart.py`) when no other module (`cart.py`, or a package folder `cart`) has the name. Before, it refused. With two such modules it still refuses and names them.
 - `config set` also takes the key and the value as two arguments: `config set gate.mode enforce`.
 - A refused `verify --scope fast` in text form (also `--dry-run`) no longer prints its reason twice: it stays on standard output, and standard error says that no check ran. `--json`, the pre-push hook and MCP answers are unchanged.
 - The message for a program that process policy does not allow no longer tells you to add a second `[verify]` table, which made `config.toml` invalid. It gives a `config set` command that keeps your own `allowed_commands`, or, for a denied program, says to remove it from `denied_commands`.

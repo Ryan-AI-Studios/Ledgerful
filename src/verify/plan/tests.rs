@@ -7573,7 +7573,7 @@ fn python_fast_pin_nested_rust_memo_with_python_markers_cargo_selected_as_withou
 
 const PY_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config";
 
-const PY_CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other file of the project has the module name)";
+const PY_CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other module of the project has the name)";
 
 fn py_refusal(trigger: &str) -> String {
     pinned_refusal(&format!("{trigger}; {PY_REMEDY}"))
