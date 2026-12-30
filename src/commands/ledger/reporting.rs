@@ -298,16 +298,13 @@ fn ledger_status(opts: LedgerStatusOpts) -> Result<()> {
     let unaudited = tx_mgr
         .get_all_unaudited()
         .map_err(|e| miette::miette!("{}", e))?;
-    let pending_count = pending.len();
-    let unaudited_count = unaudited.len();
-
     if compact {
         return status_compact(
             &layout,
             &config,
             &signals,
-            pending_count,
-            unaudited_count,
+            &pending,
+            &unaudited,
             exit_code,
             strict_observe_signal,
         );
@@ -500,11 +497,13 @@ fn status_compact(
     layout: &crate::state::layout::Layout,
     config: &crate::config::model::Config,
     signals: &LifecycleSignals,
-    pending_count: usize,
-    unaudited_count: usize,
+    pending: &[Transaction],
+    unaudited: &[Transaction],
     exit_code: bool,
     strict_observe_signal: bool,
 ) -> Result<()> {
+    let pending_count = pending.len();
+    let unaudited_count = unaudited.len();
     let (line, recover) = format_compact_status(
         layout.root.as_str(),
         pending_count,
@@ -515,6 +514,11 @@ fn status_compact(
     if let Some(hint) = recover {
         eprintln!("  Recover with: {hint}");
     }
+    if exit_code {
+        for blocker in blocker_lines(pending, unaudited) {
+            eprintln!("{blocker}");
+        }
+    }
     apply_exit_code(
         config,
         exit_code,
@@ -524,6 +528,63 @@ fn status_compact(
         signals,
     );
     Ok(())
+}
+
+/// How many pending transactions and drifted files the gate names.
+const BLOCKERS_SHOWN: usize = 3;
+
+/// What blocks the gate and how to settle it, oldest pending transaction first.
+fn blocker_lines(pending: &[Transaction], unaudited: &[Transaction]) -> Vec<String> {
+    let mut lines = Vec::new();
+    // `get_all_pending` lists the newest first.
+    for tx in pending.iter().rev().take(BLOCKERS_SHOWN) {
+        lines.push(format!(
+            "[Ledgerful] Pending: {}",
+            escape_control_chars(&tx.entity)
+        ));
+        lines.push(format!(
+            "[Ledgerful]   ledgerful ledger commit {} --summary \"...\" --reason \"...\"",
+            tx.tx_id
+        ));
+    }
+    if pending.len() > BLOCKERS_SHOWN {
+        lines.push(format!(
+            "[Ledgerful] and {} more pending. See all: ledgerful ledger status",
+            pending.len() - BLOCKERS_SHOWN
+        ));
+    }
+    for tx in unaudited.iter().take(BLOCKERS_SHOWN) {
+        lines.push(format!(
+            "[Ledgerful] Unaudited drift: {}",
+            escape_control_chars(&tx.entity)
+        ));
+    }
+    if unaudited.len() > BLOCKERS_SHOWN {
+        lines.push(format!(
+            "[Ledgerful] and {} more drifted. See all: ledgerful ledger status",
+            unaudited.len() - BLOCKERS_SHOWN
+        ));
+    }
+    if !unaudited.is_empty() {
+        lines.push(
+            "[Ledgerful] Settle all drift: ledgerful ledger reconcile --all --reason \"...\""
+                .to_string(),
+        );
+    }
+    lines
+}
+
+/// A control character prints escaped, so a name cannot forge a line.
+fn escape_control_chars(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_control() {
+                ch.escape_default().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1187,6 +1248,42 @@ mod status_json_tests {
             }
         }
         out
+    }
+
+    fn open_tx(tx_id: &str, entity: &str) -> Transaction {
+        Transaction {
+            tx_id: tx_id.to_string(),
+            operation_id: None,
+            status: "PENDING".to_string(),
+            category: Category::Bugfix,
+            entity: entity.to_string(),
+            entity_normalized: entity.to_string(),
+            planned_action: None,
+            session_id: "s".to_string(),
+            source: "CLI".to_string(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+            resolved_at: None,
+            detected_at: None,
+            drift_count: 0,
+            first_seen_at: None,
+            last_seen_at: None,
+            issue_ref: None,
+            snapshot_id: None,
+        }
+    }
+
+    #[test]
+    fn blocker_lines_list_oldest_first_and_escape_the_entity() {
+        // Newest first, as `get_all_pending` lists them.
+        let pending = [open_tx("new", "src/n.rs"), open_tx("old", "a\nb")];
+        let lines = blocker_lines(&pending, &[]);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "[Ledgerful] Pending: a\\nb");
+        assert_eq!(
+            lines[1],
+            "[Ledgerful]   ledgerful ledger commit old --summary \"...\" --reason \"...\""
+        );
+        assert_eq!(lines[2], "[Ledgerful] Pending: src/n.rs");
     }
 
     #[test]

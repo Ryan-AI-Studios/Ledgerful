@@ -758,6 +758,12 @@ alias of `ledger status`; no `--global` / `--all`). Combined `--help`
 Observe-mode would-block diagnostics go to **stderr** via `cli_summary`
 `warn!`. Stdout remains parseable JSON alone.
 
+`ledger status --compact --exit-code` in text form also prints on stderr what
+blocks, in observe and enforce mode: at most three pending transactions (oldest
+first) with the entity and the `ledger commit` command with the full id, and at
+most three drifted files with `ledger reconcile --all`, with a count of the rest.
+These lines are for people and are not a stable format.
+
 ### Invocation
 
 ```powershell
