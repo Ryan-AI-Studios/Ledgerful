@@ -15,7 +15,7 @@ use crate::index::call_graph::{
     this_mark,
 };
 use crate::index::module_exports::{
-    GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_STAR,
+    GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_STAR, GIVEN_TYPE,
 };
 use std::collections::HashSet;
 
@@ -44,6 +44,12 @@ pub struct Made {
     /// The imports that the class can be; with `own`, those of the imported
     /// class above it.
     pub(crate) from: Vec<ModuleRef>,
+    /// The class comes from a written type, so an interface is followed too
+    /// (0847).
+    pub(crate) typed: bool,
+    /// What to try when this gives no method: the written type behind the call
+    /// of a function (0847).
+    pub(crate) otherwise: Option<Box<Made>>,
 }
 
 /// What a module says of a name.
@@ -77,6 +83,8 @@ struct Search<'s, 'a> {
     /// The method is a constructor: only a class that surely declares it has it
     /// (0822).
     constructs: bool,
+    /// The class comes from a written type, which can name an interface (0847).
+    written: bool,
     /// The method is called on an object: not where the name can be a value
     /// (0845).
     object: bool,
@@ -243,6 +251,19 @@ impl<'a> Search<'_, 'a> {
             return Answer::Nothing;
         }
         let mut answer = Answer::Nothing;
+        // What is a type only has a row of its own. A written type means it
+        // also where a value has the name.
+        if self.written
+            && let Some(line) = self.row(file_id, &format!("{GIVEN_TYPE}{name}"))
+        {
+            return match line.split('\t').collect::<Vec<_>>().as_slice() {
+                ["from", module, member] => match self.file_of(file_id, module) {
+                    Some(file) => self.method_given(file, member, method, depth + 1),
+                    None => self.outside(),
+                },
+                _ => self.method_in(file_id, line, method),
+            };
+        }
         let Some(rows) = self.row(file_id, &format!("{GIVEN_NAME}{name}")) else {
             if name == "default" {
                 return self.method_of_itself(file_id, method);
@@ -418,7 +439,16 @@ impl<'a> Search<'_, 'a> {
 /// of the class itself, or of one above a class of the calling file. `None`
 /// unless that is one sure method.
 pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
-    let made = input.reach?.made?;
+    let mut made = input.reach?.made?;
+    loop {
+        if let Some(found) = resolve_one(input, made) {
+            return Some(found);
+        }
+        made = made.otherwise.as_deref()?;
+    }
+}
+
+fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
     let python = match input.family(input.caller_file_id)? {
         Family::Python => true,
         Family::Script => false,
@@ -431,6 +461,7 @@ pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        written: made.typed,
         object: true,
         member: None,
     };
@@ -491,6 +522,7 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        written: false,
         object: false,
         member: None,
     };
@@ -536,6 +568,7 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        written: false,
         object: false,
         member: None,
     };
@@ -576,6 +609,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        written: false,
         object: false,
         member: None,
     };
@@ -616,6 +650,7 @@ pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<Re
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        written: false,
         object: false,
         member: None,
     };
@@ -645,6 +680,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         asked: HashSet::new(),
         settled: false,
         constructs: false,
+        written: false,
         object: false,
         member: None,
     };
@@ -721,6 +757,7 @@ pub(crate) fn resolve_constructor(
         asked: HashSet::new(),
         settled: false,
         constructs: true,
+        written: false,
         object: false,
         member: None,
     };

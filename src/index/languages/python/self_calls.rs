@@ -96,6 +96,8 @@ pub(crate) struct SelfClasses<'c> {
     /// Names that are assigned or declared outside class bodies.
     bound: HashSet<&'c str>,
     declared: HashMap<usize, Declared>,
+    /// Each class by the byte where it starts.
+    starts: HashMap<usize, usize>,
 }
 
 impl<'c> SelfClasses<'c> {
@@ -126,6 +128,9 @@ impl<'c> SelfClasses<'c> {
                     .map(|child| (child, inside)),
             );
         }
+        read.starts = (read.classes.iter().enumerate())
+            .map(|(index, class)| (class.start, index))
+            .collect();
         read.lines = (0..read.classes.len())
             .map(|class| read.line(class, modules, imports))
             .collect();
@@ -492,6 +497,25 @@ impl<'c> SelfClasses<'c> {
 
     pub(super) fn name(&self, class: usize) -> Option<&'c str> {
         self.classes.get(class).map(|class| class.name)
+    }
+
+    /// Where the classes of the file start that are surely above the class that
+    /// starts at `start`, in the order in which Python asks them, up to the
+    /// first that is not of the file (0847).
+    pub(crate) fn above(&self, start: usize) -> Vec<usize> {
+        let line = self.starts.get(&start).map(|&class| &self.lines[class]);
+        let Some(line) = line.filter(|line| !line.closed) else {
+            return Vec::new();
+        };
+        line.steps
+            .iter()
+            .take(line.sure)
+            .skip(1)
+            .map_while(|step| match *step {
+                Step::File(class) => Some(self.classes[class].start),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The mark of `self.name()` in the only class `class` of the file, which

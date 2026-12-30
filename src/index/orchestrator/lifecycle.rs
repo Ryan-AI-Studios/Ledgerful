@@ -1171,9 +1171,9 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// of Python makes on itself (0823), with a second reading of the forms that
 /// the grammar cannot read (0826), with what a call on an object of a class may
 /// not be (0845), and with the names that a script writes on a function or a
-/// class as `X.name = Y` (0846).
+/// class as `X.name = Y` (0846), and with what a written type can take from them (0847).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "14";
+const SCRIPT_FACTS: &str = "15";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

@@ -29,6 +29,18 @@ Before, every file below any folder `spec` was a test. So product code such as `
 
 In JavaScript and TypeScript, after `Card.Header = Header;` a `<Card.Header />`, `Card.Header()` or `new Card.Header()` that had no target is now a call of `Header`. A changed `Header` names more users, so `riskLevel` can be higher and `dead-code` can name fewer functions. `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). No migration and no `schemaVersion` change. What is linked and what is not: `docs/Call-Resolution.md`, "A name written on a function or class".
 
+### A method called on a field or a typed parameter names its class (0847)
+
+In Python, `self.db.fetch()` after `self.db = Database()` is now linked to `Database.fetch`. So is `this.repo.save()` in TypeScript and JavaScript after `private repo: Repo` or `this.repo = new Repo()`, and `client.get()` on a parameter or variable with a written type in Python and TypeScript. Before, these calls had no sure target, so a changed method could miss these callers.
+
+- A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
+- A written type of an interface, a `Protocol` or an abstract class links to the method of that type, not to the methods of the classes that implement it.
+- A call that is stored with its object, such as `this.repo.save`, changes only when it was `UNRESOLVED`. `this.#repo.save()`, `this.repo?.save()`, `this.repo!.save()` and `client!.get()` are stored by the method name alone. With a sure class they now go to its method, also when they were linked by name to another method or were `AMBIGUOUS`. So another method can lose callers. Without a sure class they keep the answer by name.
+- `import type` and `{ type Kit }` count for a written type only.
+- `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method called on a field or a typed name".
+
 ### A method called on a variable names its class (0845)
 
 In TypeScript, JavaScript and Python, `kit.run()` after `kit = new Kit()` or `kit = Kit()` is now linked to `Kit.run`, and so is Python's `Kit().run()`. Before, `kit.run()` was stored as `kit.run` `UNRESOLVED`, and `Kit().run()` as `run`, linked by that name alone, so a change of `Kit.run` could miss its callers.
