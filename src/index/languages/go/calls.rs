@@ -123,6 +123,9 @@ fn package_mark(names: &GoNames, x: &str, f: &str, at: usize) -> Option<(String,
         mark.push_str(path);
         named |= alias || default_package_name(path) == x;
     }
+    if names.unsure() {
+        mark.push_str(" .");
+    }
     let callee = if named {
         format!("{x}.{f}")
     } else {

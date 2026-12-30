@@ -267,3 +267,74 @@ func run(v T) {
         ]
     );
 }
+
+#[test]
+fn an_unknown_package_is_no_value_of_the_project() {
+    let main = r#"package main
+import (
+    "os"
+    "github.com/redis/go-redis/v9"
+)
+func main(v T) {
+    redis.Open()
+    client.Open()
+    db.Open()
+    other.Open()
+    local.Open()
+    T.Open(v)
+    v.Open()
+    held := v
+    held.Open()
+    error.Open()
+}
+"#;
+    // `pool` stands only in front of a `.`, so no file declares it.
+    let vars = "package main\ntype T struct{}\nvar (\n client T\n db, other = pool.Two()\n)\n";
+    let project: &[File] = &[
+        MODULE,
+        ("app/main.go", main, &[]),
+        ("app/vars.go", vars, &["T.Open"]),
+        (
+            "app/more.go",
+            "package main\nvar local = embedded{T{}}\n",
+            &[],
+        ),
+    ];
+    let method = "app/vars.go:T.Open";
+    assert_eq!(
+        targets(project, "app/main.go"),
+        [
+            "UNRESOLVED redis.Open",
+            method,
+            method,
+            method,
+            method,
+            method,
+            method,
+            method,
+            method,
+        ]
+    );
+}
+
+#[test]
+fn an_unsure_name_keeps_the_match_by_name() {
+    let project = |imports: &str| {
+        let main = format!("package main\nimport (\n{imports}\n)\nfunc f() {{ x.Open() }}\n");
+        let lib: &[&str] = &["T.Open"];
+        let files: &[File] = &[
+            MODULE,
+            ("app/main.go", &main, &[]),
+            ("app/b.go", "package main\n", lib),
+        ];
+        targets(files, "app/main.go")
+    };
+    let kept = ["app/b.go:T.Open"];
+    // The names of the standard library are known.
+    assert_eq!(project("\"os\"\n\"net/http\""), kept);
+    // A dot import can bring `x`.
+    assert_eq!(project(". \"g.com/dot\"\n\"g.com/y\""), kept);
+    // An alias says the name.
+    assert_eq!(project("y \"g.com/y\""), kept);
+    assert_eq!(project("\"g.com/y\""), ["UNRESOLVED x.Open"]);
+}

@@ -1203,6 +1203,12 @@ package.
   folder's files (not `_test.go` files), so `…/my-util` can be `util` and `…/v8` can be
   `redis`. For a package from outside, the last part of the path serves, without a
   major version such as `v8` or `.v3`.
+- **A name that no import has.** A package from outside can be named unlike its path,
+  such as `redis` of `…/go-redis/v9`. When `x` of `x.Name()` is no local name, no file of
+  the folder declares it for the package, and the file has an import from outside (with a
+  `.` in the first part of its path, and no alias), the call is one into that package and
+  stays unlinked. In a file with a dot import or a syntax error this is not told, and the
+  call is matched as a method call.
 - **The target.** A function (no method) of that name in a file of the folder, not in a
   `_test.go` file. Several, such as files for different systems, are `AMBIGUOUS`. None, as
   for a type conversion `pkg.Type(x)`, stays unlinked.

@@ -3,7 +3,7 @@
 
 use super::common::node_text;
 use miette::{IntoDiagnostic, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 /// One `import` of a file. Blank imports are left out: they bring no name in.
@@ -21,6 +21,9 @@ pub(crate) struct GoNames {
     imports: Vec<GoImport>,
     /// Name -> the byte ranges where it is a local name, sorted and apart.
     local: HashMap<String, Vec<(usize, usize)>>,
+    /// A dot import brings names that the file does not write, and a file with
+    /// errors may hide a local one.
+    unsure: bool,
 }
 
 impl GoNames {
@@ -60,6 +63,7 @@ impl GoNames {
                 joins
             });
         }
+        names.unsure = root.has_error() || names.dot_imports().next().is_some();
         names
     }
 
@@ -179,12 +183,74 @@ impl GoNames {
         self.imports.iter().filter(plain).collect()
     }
 
+    /// Whether a name of the file that is no local one can be something that
+    /// neither an import nor its folder declares.
+    pub(crate) fn unsure(&self) -> bool {
+        self.unsure
+    }
+
     /// The paths of the dot imports.
     pub(crate) fn dot_imports(&self) -> impl Iterator<Item = &str> {
         let dot = |import: &&GoImport| import.alias.as_deref() == Some(".");
         let paths = self.imports.iter().filter(dot);
         paths.map(|import| import.path.as_str())
     }
+}
+
+/// Adds the words that stand outside every brace and neither follow a `.` nor
+/// stand before one or a string. Every name that the file declares for its
+/// package is one, also of a `var (..)`, and more can be.
+pub(crate) fn top_words(content: &str, words: &mut HashSet<String>) {
+    let bytes = content.as_bytes();
+    let in_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii();
+    let (mut i, mut depth, mut last) = (0, 0usize, 0);
+    let mut word = None;
+    while let Some(&b) = bytes.get(i) {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"//") {
+            i += rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            continue;
+        }
+        if rest.starts_with(b"/*") {
+            let end = rest.windows(2).skip(2).position(|pair| pair == b"*/");
+            i += end.map_or(rest.len(), |end| end + 4);
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(word) = word.take()
+            && !matches!(b, b'.' | b'"' | b'`')
+        {
+            words.insert(String::from(word));
+        }
+        let start = i;
+        i += 1;
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            b'"' | b'\'' | b'`' => {
+                while let Some(&c) = bytes.get(i) {
+                    i += if c == b'\\' && b != b'`' { 2 } else { 1 };
+                    if c == b {
+                        break;
+                    }
+                }
+            }
+            _ if in_word(b) => {
+                while bytes.get(i).is_some_and(|&c| in_word(c)) {
+                    i += 1;
+                }
+                if depth == 0 && last != b'.' && !b.is_ascii_digit() {
+                    word = content.get(start..i);
+                }
+            }
+            _ => {}
+        }
+        last = b;
+    }
+    words.extend(word.map(String::from));
 }
 
 fn opens_scope(kind: &str) -> bool {
@@ -289,6 +355,32 @@ mod tests {
         // The names of a function type and of the package hide nothing.
         assert_eq!(local_at("func f() { var cb func(x int); @a() }"), [false]);
         assert_eq!(local_at("var x = 1\nfunc f() { @a() }"), [false]);
+    }
+
+    #[test]
+    fn the_names_of_a_package_are_among_its_top_words() {
+        let code = r#"package p
+import r "m/redis"
+// ghost
+/* ghost */
+var (
+    client r.Client
+    db, other = open("ghost")
+)
+var a, b = pool.New(), '{'
+const c = `} ghost`
+type T struct{ inner int }
+func (s *T) Run() { body := 1 }
+var last = 1
+"#;
+        let mut words = HashSet::new();
+        top_words(code, &mut words);
+        for name in ["client", "db", "other", "a", "b", "c", "T", "Run", "last"] {
+            assert!(words.contains(name), "{name}");
+        }
+        for name in ["r", "pool", "ghost", "inner", "body", "Client"] {
+            assert!(!words.contains(name), "{name}");
+        }
     }
 
     #[test]

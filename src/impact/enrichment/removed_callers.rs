@@ -651,6 +651,12 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// Whether a Go file `caller` can see what `path` has: what only a `_test.go`
+/// file has is there for tests.
+fn go_sees(caller: &str, path: &str) -> bool {
+    caller.ends_with("_test.go") || !path.ends_with("_test.go")
+}
+
 fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
@@ -1085,6 +1091,7 @@ impl Finder<'_> {
             return self.named(family, name, |t| {
                 let folder = folder_of(&t.path);
                 !t.method
+                    && go_sees(&call.file, &t.path)
                     && (folder == folder_of(&call.file)
                         || dots.iter().flatten().any(|dot| dot == folder))
             });
@@ -1140,6 +1147,7 @@ impl Finder<'_> {
             }
             Family::Go => {
                 t.method
+                    && go_sees(&call.file, &t.path)
                     && (name.starts_with(char::is_uppercase)
                         || folder_of(&t.path) == folder_of(&call.file))
             }
@@ -1207,12 +1215,13 @@ impl Finder<'_> {
         };
         let mut found = self.in_files(family, name, &files);
 
-        // `x.name` of a Go import: a function that left that folder.
+        // `x.name` of a Go import: a function that left that folder. A Go call
+        // is stored with a `.` only for a package, so it is no method of a type.
         if family == Family::Go
             && let [x] = qualifier
         {
+            outside = true;
             let imports = self.go_imports(call, Some(x));
-            outside = !imports.is_empty();
             if let [Some(folder)] = imports.as_slice() {
                 found.extend(self.left(family, name, |t| {
                     !t.method
@@ -1314,6 +1323,29 @@ mod tests {
             status: "UNRESOLVED".to_string(),
             evidence: String::new(),
             confidence: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_go_product_file_does_not_call_what_only_a_test_file_had() {
+        let go = |path: &str, qualified: Option<&str>| Target {
+            path: path.to_string(),
+            new_path: path.to_string(),
+            family: Some(Family::Go),
+            ..target("helper", qualified)
+        };
+        for (kind, qualified) in [("DIRECT", None), ("METHOD_CALL", Some("T.helper"))] {
+            let from = |file: &str| Call {
+                file: file.to_string(),
+                ..call(2, "helper", kind)
+            };
+            let targets = [go("pkg/a_test.go", qualified)];
+            let tests = finder(&targets, &["helper"]);
+            assert_eq!(tests.target_of(&from("pkg/b.go")), None, "{kind}");
+            assert_eq!(tests.target_of(&from("pkg/b_test.go")), Some(0), "{kind}");
+            let targets = [go("pkg/a.go", qualified)];
+            let product = finder(&targets, &["helper"]);
+            assert_eq!(product.target_of(&from("pkg/b.go")), Some(0), "{kind}");
         }
     }
 
