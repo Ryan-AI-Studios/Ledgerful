@@ -99,6 +99,10 @@ impl CouplingProvider {
                 context.add_warning(format!("callers of removed functions failed: {e}"));
                 Default::default()
             });
+        packet
+            .change_basis
+            .removed_imports
+            .clone_from(&removed.imports);
         // A symbol that is not indexed yet binds no seed; its callers are unknown too.
         let has_changed_symbols = !removed.ids.is_empty()
             || packet

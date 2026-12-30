@@ -1393,7 +1393,9 @@ A route is method, path, framework and registration file (0858), for both
 script compiled from a TypeScript file is listed under that file when both
 register the route, their names differ only in the extension, and the script is
 beside the source or in a `dist`, `build`, `out` or `lib` folder of the same
-project.
+project. In a build folder, the folders behind it are those of the source
+without at most one root folder such as `src`, so `dist/worker/index.js` is not
+`api/src/index.ts`.
 
 A TypeScript or JavaScript handler written in place has no symbol. It is matched
 (`inline_handler`, 0857) when its text calls a name that the registration file

@@ -52,6 +52,10 @@ impl InlineCalls {
         }
         let mut targets = edited_symbols(changes, packet);
         calls.add_edges(edges, &files, &mut targets);
+        // Before the uses, so that an older index shows the target as removed too.
+        if let Some(packet) = packet {
+            calls.add_removed(&packet.change_basis.removed_imports, &files);
+        }
         calls.add_uses(conn, &files, &targets)?;
         Ok(calls)
     }
@@ -76,6 +80,23 @@ impl InlineCalls {
                 callers.push((from, edge.from_symbol.clone()));
             }
             targets.extend(callers);
+        }
+    }
+
+    /// The imports of functions that are gone: no edge or use need be left.
+    fn add_removed(&mut self, imports: &BTreeSet<(String, String)>, files: &BTreeSet<&str>) {
+        for (file, written) in imports {
+            if !files.contains(file.as_str()) {
+                continue;
+            }
+            let evidence = format!("{REMOVED_EVIDENCE}call_expr:{written}()");
+            let found = MatchCandidate {
+                kind: MatchKind::InlineHandler,
+                confidence_class: None,
+                evidence: Some(capped_evidence(&evidence)),
+                collapse_priority: 0,
+            };
+            self.add(file, &evidence, found);
         }
     }
 
