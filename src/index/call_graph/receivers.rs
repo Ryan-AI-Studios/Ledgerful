@@ -282,8 +282,9 @@ impl<'c> Receivers<'c> {
     /// The method that `call` calls on an object of a class that the code
     /// surely names: `kit.run()` after `kit = Kit()` or `const kit = new
     /// Kit()`, and Python's `Kit().run()` (0845), also `self.db.run()`,
-    /// `this.repo.run()` and a typed parameter (0847). The class is looked up
-    /// where the object is made or the type written. `has_method` says whether
+    /// `this.repo.run()` and a typed parameter (0847), and Python's `Kit.run()`
+    /// on the class itself (0850). The class is looked up where the object is
+    /// made, the type written or the class named. `has_method` says whether
     /// the project has a method of the name; else the file is not read for
     /// this.
     pub(crate) fn made(
@@ -319,8 +320,9 @@ impl<'c> Receivers<'c> {
             .map(|(field, _)| field);
         // `this.repo.run()`, `client!.run()` and `this.repo?.run()`.
         let kept_elsewhere = !python && ["this.", "!.", "?."].iter().any(|of| text.contains(of));
-        // Python keeps `Kit().run()` as `run`.
-        let may = variable.is_some() || self_field.is_some() || kept_elsewhere || (python && bare);
+        // Python keeps `Kit().run()` as `run`, and every dotted name can be a
+        // call on a class (0850).
+        let may = variable.is_some() || self_field.is_some() || kept_elsewhere || python;
         // The grammar does not read a line break after `new`. Looked for once, as
         // a long file has many calls.
         let constructs = || {
@@ -349,13 +351,17 @@ impl<'c> Receivers<'c> {
             Some(fields::Receiver::Name(name)) => self.on_variable(scopes, name, at, method),
             None => match (self_field, variable) {
                 (Some(field), _) => self.on_self_field(scopes, at, field, method),
-                (None, Some(variable)) => self.on_variable(scopes, variable, at, method),
+                // A name that surely holds an object is not taken for a class.
+                (None, Some(variable)) if !python || scopes.variable(variable, at).is_some() => {
+                    self.on_variable(scopes, variable, at, method)
+                }
                 (None, None) if python && bare => {
                     let &(class, made_at) = scopes.objects.calls.get(&span)?;
                     let found = scopes.class_at(class, made_at)?;
                     self.method_on(scopes, class, found, made_at, method)
                 }
-                (None, None) => None,
+                (None, _) if python => self.on_class(scopes, callee, at, method),
+                (None, _) => None,
             },
         }
     }
@@ -391,7 +397,7 @@ impl<'c> Receivers<'c> {
         }
     }
 
-    /// The call of `method` on an object of the class `class`, of which
+    /// The call of `method` on the class `class` or an object of it, of which
     /// [`Scopes::class_at`] says `found` at `made_at`.
     fn method_on(
         &self,
@@ -415,6 +421,8 @@ impl<'c> Receivers<'c> {
             own: declared_at.map(|_| class.to_string()),
             above: None,
             from,
+            within: None,
+            on_class: false,
             typed: false,
             otherwise: None,
         };
@@ -1356,7 +1364,8 @@ fn constructed_call(walk: &mut Walk<'_>, node: Node) {
     }
 }
 
-/// The `name.attribute` that an assignment target of Python gives a value (0845).
+/// The `name.attribute`, or `a.b.attribute`, that an assignment target of Python
+/// gives a value (0845, 0850).
 fn patched_python(walk: &mut Walk<'_>, target: Node) {
     let content = walk.content;
     let mut nodes = vec![target];
@@ -1365,7 +1374,7 @@ fn patched_python(walk: &mut Walk<'_>, target: Node) {
         if let Some(object) = node.child_by_field_name("object")
             && let Some(attribute) = node.child_by_field_name("attribute")
         {
-            if object.kind() == "identifier" {
+            if matches!(object.kind(), "identifier" | "attribute") {
                 let patched = (text(object, content), text(attribute, content));
                 walk.objects.patched.insert(patched);
             }
