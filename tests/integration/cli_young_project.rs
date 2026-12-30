@@ -113,7 +113,17 @@ fn short_history_is_said_once_and_is_not_a_log_warning() {
 #[test]
 fn log_lines_are_short_unless_detail_is_asked_for() {
     let project = Project::new();
-    // `ask` logs this warning when no embedding backend is configured.
+    // `ask` logs this warning when a backend is configured and there is no
+    // semantic index.
+    let config = project.root.join(".ledgerful").join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let configured = text.replacen(
+        "\n[local_model]",
+        "\n[local_model]\nembedding_url = \"http://127.0.0.1:9\"",
+        1,
+    );
+    assert_ne!(configured, text);
+    fs::write(&config, configured).unwrap();
     let message = "Semantic context skipped";
 
     let plain = project.run(&["ask", "what changed"]).stderr;

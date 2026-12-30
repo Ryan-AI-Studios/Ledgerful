@@ -13,6 +13,7 @@ use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
     SymbolChange, TestCoverage, primary_changes,
 };
+use crate::index::resolve::{Family, file_family};
 use crate::index::symbols::{META_IN_TESTS, Symbol};
 use crate::index::unnamed_tests;
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
@@ -154,6 +155,37 @@ pub(crate) const NO_CALLER_NOTE: &str = "No reverse callers found for bound seed
 
 pub(crate) const NO_REMOVED_CALLER_NOTE: &str =
     "No call that still names a removed function was found (zero edges is not isolation)";
+
+pub(crate) const JAVA_CALLERS_UNKNOWN_NOTE: &str = "Callers are unknown for Java: a call from another Java file is followed only where it names the class in full.";
+
+/// What to say about the callers of a changed symbol of `family`, or `None` when
+/// an ordinary call from another file is followed. Every indexed language is
+/// listed, and `cli_misleading_messages` checks each against the index.
+fn unknown_callers_note(family: Family) -> Option<&'static str> {
+    match family {
+        Family::Rust | Family::Script | Family::C | Family::Python | Family::Go => None,
+        Family::Java => Some(JAVA_CALLERS_UNKNOWN_NOTE),
+    }
+}
+
+/// Add [`unknown_callers_note`] for the changed files that define symbols. When
+/// all of them have one, "no callers found" would read as a result, so it goes.
+pub(crate) fn push_unknown_callers(changes: &[ChangedFile], notes: &mut Vec<String>) {
+    let found: Vec<Option<&str>> = changes
+        .iter()
+        .filter(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()))
+        .map(|change| file_family(&change.path.to_string_lossy()).and_then(unknown_callers_note))
+        .collect();
+    if found.iter().all(Option::is_none) {
+        return;
+    }
+    if found.iter().all(Option::is_some) {
+        notes.retain(|note| note != NO_CALLER_NOTE && note != NO_REMOVED_CALLER_NOTE);
+    }
+    notes.extend(found.into_iter().flatten().map(str::to_string));
+    notes.sort_unstable();
+    notes.dedup();
+}
 
 fn unavailable_sentence(label: &str, exe: &str) -> String {
     format!(

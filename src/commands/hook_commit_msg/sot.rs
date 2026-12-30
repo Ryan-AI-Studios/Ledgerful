@@ -76,7 +76,8 @@ fn scan_ledger_uuid_lines(msg: &str, key: &str) -> Option<String> {
 /// 1. AlreadyCommitted — verified msg ref is COMMITTED
 /// 2. LinkPending — verified msg ref is PENDING, OR exactly one open PENDING
 ///    globally and no conflicting/missing msg ref
-/// 3. AmbiguousMulti — N>1 pending, no verified msg ref
+/// 3. AmbiguousMulti — N>1 pending, no verified msg ref (the caller then links
+///    the one opened for the entity of the commit, if there is one)
 /// 4. Fallback — everything else (incl. extracted but Missing)
 ///
 /// `ref_status` is `Some` only when `extracted` is `Some` and the caller looked
@@ -145,9 +146,11 @@ fn discard_stranded_rows(
     });
 }
 
-/// DB-backed resolve of provenance SoT for the commit-msg hook.
+/// DB-backed resolve of provenance SoT for the commit-msg hook. `entity` is what
+/// the commit would be recorded as.
 pub(super) fn resolve_provenance_sot(
     raw_commit_msg: &str,
+    entity: &str,
     layout: &Layout,
     config: &Config,
     automatic_merge: bool,
@@ -207,9 +210,23 @@ pub(super) fn resolve_provenance_sot(
         None
     };
 
-    Ok(classify_provenance_sot(
-        extracted.as_deref(),
-        &pending_ids,
-        ref_status,
-    ))
+    let class = classify_provenance_sot(extracted.as_deref(), &pending_ids, ref_status);
+    if !automatic_merge
+        && matches!(
+            class,
+            ProvenanceSotClass::AmbiguousMulti | ProvenanceSotClass::Fallback
+        )
+    {
+        // One entity has one open transaction. A new entry for the entity of
+        // this commit would be refused, and the commit with it.
+        let normalized = tx_mgr
+            .entity_normalized(entity)
+            .unwrap_or_else(|_| entity.to_string());
+        if let Some(own) = pending.iter().find(|tx| tx.entity_normalized == normalized) {
+            return Ok(ProvenanceSotClass::LinkPending {
+                tx_id: own.tx_id.clone(),
+            });
+        }
+    }
+    Ok(class)
 }

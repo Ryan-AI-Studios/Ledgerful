@@ -87,6 +87,7 @@ mod cli_ledger_validator_list;
 mod cli_local_names;
 mod cli_member_values;
 mod cli_migration_prompt;
+mod cli_misleading_messages;
 mod cli_module_calls;
 mod cli_module_function;
 mod cli_named_callers;

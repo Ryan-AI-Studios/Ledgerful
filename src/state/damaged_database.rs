@@ -38,6 +38,11 @@ pub fn damaged_database_help(error: &miette::Report) -> Option<String> {
     advice(&state_of_damage(error)?)
 }
 
+/// [`damaged_database_help`] for the state folder that the caller already has.
+pub(crate) fn damaged_database_help_in(error: &miette::Report, state: &Path) -> Option<String> {
+    names_damage(error).then(|| advice(state)).flatten()
+}
+
 /// What the files in the state folder call for.
 fn advice(state: &Path) -> Option<String> {
     let db = state.join("ledger.db");
@@ -58,15 +63,18 @@ fn advice(state: &Path) -> Option<String> {
 
 /// The project's state folder, looked up only for an error that names damage.
 fn state_of_damage(error: &miette::Report) -> Option<PathBuf> {
-    let names_damage = error.chain().any(|cause| {
-        let text = cause.to_string();
-        DAMAGE_TEXTS.iter().any(|damage| text.contains(damage))
-    });
-    if !names_damage {
+    if !names_damage(error) {
         return None;
     }
     let layout = get_layout_or_cwd_if_not_git().ok()?;
     Some(layout.state_subdir().into_std_path_buf())
+}
+
+fn names_damage(error: &miette::Report) -> bool {
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        DAMAGE_TEXTS.iter().any(|damage| text.contains(damage))
+    })
 }
 
 /// Absolute, and with the separators of this system.

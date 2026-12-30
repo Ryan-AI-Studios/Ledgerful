@@ -582,6 +582,10 @@ pub(crate) fn gather_semantic_and_kg_with(
             evidence.read_failed = read_failed;
             (chunks, SemanticGatherKind::Succeeded)
         }
+        SemanticGather::NotConfigured => {
+            tracing::debug!("Semantic context skipped: embedding backend not configured");
+            (Vec::new(), SemanticGatherKind::Skipped)
+        }
         SemanticGather::Skipped { reason } => {
             tracing::warn!("Semantic context skipped: {reason}");
             (Vec::new(), SemanticGatherKind::Skipped)

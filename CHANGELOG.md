@@ -41,6 +41,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Cleaner output, also in a young project. Log lines have color codes only on a terminal without `NO_COLOR`, and without `--verbose` or `RUST_LOG` they are the level and the message (servers and `watch` keep the time). Fewer than ten commits is no longer logged as a failure: `impact`, `change-context` and `verify` say once that the temporal analysis was not run, with the numbers, and `verify` no longer logs as a warning what it prints itself. `viz` and `graph export` now say when the call graph has not been built and name `ledgerful index --analyze-graph` (0854).
 - A command that needs the project database, in a project without one, now says that Ledgerful is not set up there, names the path and advises `ledgerful init`. Before, it said `unable to open database file`, or advised `ledgerful scan`, which makes no database. `change-context` reports this as a missing database, not as a folder that is not writable, and its `nextActions` name `ledgerful init`. Outside a Git repository, `Could not find a git repository` now comes with advice too, and the MCP server no longer advises `ledgerful init` there (0853).
 
+### Fixed
+
+- A `git commit` of a file with an open transaction was refused with "already has a PENDING transaction" when other transactions were open too, also in observe mode. The commit now records the transaction of its own file or folder, and the others stay open (0867).
+- `change-context` on a damaged `ledger.db` or graph store gives the same advice as `doctor` in `nextActions`, in place of `init` and `index --incremental`, which fail on it (0867).
+- In observe mode, when open transactions are the only reason, the would-block warning now says that it blocks nothing and what closes them, in place of the advice to change the gate mode (0867).
+- `ask` no longer warns that semantic context was skipped when no embedding backend is configured. A configured backend that fails still warns (0867).
+- A change in Java code now says that callers are unknown, because a call from another Java file is followed only where it names the class in full. `change-context` says it in `summary` and `blast.honestyNotes` (0867).
+- The post-commit hook offers `recover-orphan` only when there is a pending entry. Otherwise it says in one line that it was skipped and why, for example for a config file that cannot be read, and does no further work for that commit (0867).
+- The help of a refused `ledger start` no longer offers `--force` for an entity that already has an open transaction, and names `ledger rollback` in place of `abort` (0867).
+
 ## [0.2.27] - 2026-12-29
 
 **Breaking:** the first command of this release upgrades the project database (`ledger.db`) to schema 65. An older `ledgerful` can still read it but no longer write to it, and Git commits and pushes are blocked while an older one runs in the hooks. Update every copy on the machine, see `docs/breaking.md`.

@@ -28,14 +28,12 @@ pub struct CollisionHit {
 /// Refused `ledger start` because a PENDING entity overlaps.
 #[derive(Debug, Error, Diagnostic)]
 #[error("{message}")]
-#[diagnostic(
-    code(ledger::pending_entity_collision),
-    help(
-        "Commit or abort the pending transaction first, or pass --force on ledger start. start --force bypasses this lock; commit --force bypasses the verification gate."
-    )
-)]
+#[diagnostic(code(ledger::pending_entity_collision))]
 pub struct PendingEntityCollision {
     pub message: String,
+    /// Depends on whether the new entity is the one that is open.
+    #[help]
+    pub help: String,
 }
 
 /// Slash-normalize, trim trailing `/` only, lowercase. Empty after that overlaps nothing.
