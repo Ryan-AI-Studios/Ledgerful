@@ -216,21 +216,17 @@ fn java_index_user_and_store_fixture() {
         }),
         "create → save must resolve; edges={edge_rows:?}"
     );
+    // 0870: `obj` is written as a `Store`, and one row holds both overloads.
+    let from_call_on: Vec<_> = edge_rows
+        .iter()
+        .filter(|(caller, ..)| caller == "com.example.Store.callOn")
+        .collect();
+    assert_eq!(from_call_on.len(), 2, "edges={edge_rows:?}");
     assert!(
-        edge_rows.iter().any(|(caller, status, unresolved, _)| {
-            caller == "com.example.Store.callOn"
-                && status == "UNRESOLVED"
-                && unresolved.as_deref() == Some("obj.save")
+        from_call_on.iter().all(|(_, status, _, callee)| {
+            status == "RESOLVED" && callee.as_deref() == Some("com.example.Store.save")
         }),
-        "obj.save() stays UNRESOLVED; edges={edge_rows:?}"
-    );
-    assert!(
-        edge_rows.iter().any(|(caller, status, unresolved, _)| {
-            caller == "com.example.Store.callOn"
-                && status == "UNRESOLVED"
-                && unresolved.as_deref() == Some("save.overload")
-        }),
-        "bare overload save() stays UNRESOLVED; edges={edge_rows:?}"
+        "obj.save() and save() reach Store.save; edges={edge_rows:?}"
     );
     assert!(
         edge_rows.iter().any(|(caller, status, _, callee)| {
@@ -249,12 +245,12 @@ fn java_index_user_and_store_fixture() {
         "new Ghost() with no same-file type stays UNRESOLVED; edges={edge_rows:?}"
     );
     assert!(
-        edge_rows.iter().any(|(caller, status, unresolved, _)| {
+        edge_rows.iter().any(|(caller, status, _, callee)| {
             caller == "com.example.Widget.make"
-                && status == "UNRESOLVED"
-                && unresolved.as_deref() == Some("new.Dual")
+                && status == "RESOLVED"
+                && callee.as_deref() == Some("com.example.Dual.<init>")
         }),
-        "two-constructor new Dual() stays UNRESOLVED; edges={edge_rows:?}"
+        "new Dual() reaches the row of its constructors; edges={edge_rows:?}"
     );
 }
 

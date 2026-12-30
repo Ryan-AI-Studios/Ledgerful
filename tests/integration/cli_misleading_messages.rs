@@ -7,7 +7,7 @@ use tempfile::{TempDir, tempdir};
 
 use crate::common::{git_add_and_commit, isolated_command, nested_repo_root, setup_git_repo};
 
-const JAVA_UNKNOWN: &str = "Callers are unknown for Java:";
+const JAVA_UNKNOWN: &str = "Callers may be missing for Java:";
 
 struct Project {
     tmp: TempDir,
@@ -244,9 +244,10 @@ fn ask_without_an_embedding_backend_does_not_warn() {
 
 /// Every language whose calls are indexed, with a call from one file to a
 /// function of another, and whether the index follows it. A language that gains
-/// this fails here: change `unknown_callers_note` with it.
+/// this fails here: change `unknown_callers_note` with it. Java is followed
+/// only where the type is written (0870), so it keeps its sentence.
 #[test]
-fn callers_are_called_unknown_exactly_where_calls_between_files_are_not_followed() {
+fn calls_between_files_are_followed_and_only_java_says_what_is_not() {
     type Files = &'static [(&'static str, &'static str)];
     // The first file holds the function that is called.
     let table: [(&str, bool, Files); 6] = [
@@ -306,7 +307,7 @@ fn callers_are_called_unknown_exactly_where_calls_between_files_are_not_followed
         ),
         (
             "Java",
-            false,
+            true,
             &[
                 (
                     "com/x/Util.java",
@@ -344,10 +345,10 @@ fn callers_are_called_unknown_exactly_where_calls_between_files_are_not_followed
         let summary = packet["summary"].as_str().unwrap();
         assert_eq!(
             summary.contains(JAVA_UNKNOWN),
-            !followed,
+            language == "Java",
             "{language}: {summary}"
         );
-        if !followed {
+        if language == "Java" {
             let notes = packet["blast"]["honestyNotes"].to_string();
             assert!(notes.contains(JAVA_UNKNOWN), "{language}: {notes}");
             assert!(!notes.contains("No reverse callers found"), "{notes}");
@@ -355,9 +356,9 @@ fn callers_are_called_unknown_exactly_where_calls_between_files_are_not_followed
     }
 }
 
-/// The other half of the sentence about Java.
+/// A Java class named in full and an imported one are both followed.
 #[test]
-fn a_java_call_that_names_the_class_in_full_is_followed() {
+fn a_java_call_of_another_package_is_followed() {
     let project = Project::new(&[
         (
             "com/x/Util.java",
@@ -375,7 +376,7 @@ fn a_java_call_that_names_the_class_in_full_is_followed() {
     project.ok(&["index", "--analyze-graph"]);
     let database =
         rusqlite::Connection::open(project.root.join(".ledgerful/state/ledger.db")).unwrap();
-    let callers: Vec<String> = database
+    let mut callers: Vec<String> = database
         .prepare(
             "SELECT f.file_path FROM structural_edges e
              JOIN project_files f ON f.id = e.caller_file_id
@@ -386,7 +387,8 @@ fn a_java_call_that_names_the_class_in_full_is_followed() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(callers, ["com/y/Main.java"]);
+    callers.sort();
+    assert_eq!(callers, ["com/y/Main.java", "com/y/Other.java"]);
 }
 
 #[test]

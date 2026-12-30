@@ -80,6 +80,7 @@ mod cli_init;
 mod cli_inline_handlers;
 mod cli_inline_modules;
 mod cli_intent_demo;
+mod cli_java_calls;
 mod cli_json_list_envelope;
 mod cli_ledger_gc;
 mod cli_ledger_graph;

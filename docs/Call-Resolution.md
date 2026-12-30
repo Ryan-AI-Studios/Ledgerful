@@ -1240,6 +1240,61 @@ written as `api.Checkout` in a route when several functions have that name (it i
 by name, as before); after a function is removed or renamed, a file that calls it only
 outside every function (its calls inside functions are found).
 
+## Java calls (0870)
+
+Java writes its types, so a Java call follows the type to the method. No Java call is
+matched by its name alone.
+
+**A type name** in a file means, in this order: a type parameter or a local class
+(never linked); a type nested in a type around the call or in what that type extends or
+implements; a type of the same file; a single-type import; a type of the same package; a
+type of an import on demand (`import a.b.*;`). An import of something outside the project
+ends the search. Two types at one step are `AMBIGUOUS`, such as two files of the project
+that declare `com.x.Foo`. `Outer.Inner` and a name written in full work too. A name such
+as `String` or `Object` is a type of the project only when a step before the imports on
+demand finds it.
+
+**The calls that are followed:**
+
+- `Type.name()` goes to the method `name` of that type, or of the nearest superclass, or
+  of an interface that has it.
+- `x.name()` goes to the method of the written type of `x`: a parameter, a local
+  variable, a field (`this.x` too, and a field of a superclass of the project), the
+  variable of `for (T x : ..)`, `catch`, `try (..)` or `instanceof T x`, a record
+  pattern, and `var x = new T()`. The innermost declaration wins, so a variable hides a
+  type of the same name.
+- `name()`, `this.name()`, `super.name()`, `Outer.this.name()` and
+  `Interface.super.name()`. A plain call takes the method of the type around it, then of
+  its superclasses and interfaces, then the same for the outer type, then a static
+  import. A private method is not inherited.
+- `new X()` goes to the constructor of `X`. A class without a written constructor has
+  nothing to link to.
+
+The index keeps one row for all overloads of a name in a type. The number of arguments
+chooses between the rows of a type and its supertypes; the types of the arguments are not
+read.
+
+A superclass or interface outside the project ends the search for a method that was not
+found before it, as the method can come from there. So do the methods of
+`java.lang.Object` and of an enum, the accessors of a record that are not written, and a
+type with a Lombok annotation that writes members.
+
+A call on an interface goes to the method of the interface. A change of an
+implementation therefore does not name those callers.
+
+**Not followed:** a call on the result of a call (`a.b().c()`) or on a field of a
+variable (`a.b.c()`), a lambda parameter without a type, `var` from anything but `new`,
+a variable whose type is a type parameter or an array, a pattern variable outside the
+`if`, `while`, `&&` or `case` that binds it, `new Foo().name()` and `((Foo) x).name()`,
+`outer.new Inner()`, `this(..)` and `super(..)`, calls inside the body of an anonymous
+class or enum constant, calls outside every method, method references, reflection,
+generated methods, and Kotlin, Groovy and other sources.
+
+An unlinked call is stored with a name that the file alone gives: `x.name`, `new.{type}`,
+`{name}.external` when the file has no method of that name, `{name}.overload` when it has
+several. For that name, `new example.Box()` is compared with the type path after the file
+package.
+
 ## Declarations in C and C++ (0868)
 
 A header declares a function and a source file defines it. Both have a row, and a call
@@ -1622,23 +1677,7 @@ unique local function nor a same-file Method named `loads` can absorb
 `json.loads`. The same rule applies to Rust `use std::fs` + `fs::write` even
 when a local `mod fs` exists elsewhere in the crate.
 
-Java same-file bare and `this` calls use the file-level `method_declaration`
-count. One definition keeps the bare name and `RESOLVED`. Zero definitions use
-`{name}.external` and `UNRESOLVED`. More than one uses `{name}.overload` and
-`UNRESOLVED`. `{name}.external` records that this file has no
-`method_declaration` of that simple name. It does not prove the target lives
-outside the project: a superclass or same-package method can still exist. A
-scoped `new` binds a single one-constructor type only when the type segments
-equal that type's qualified name, or are a segment suffix of the type path
-after the file package (`new Other.Inner()` can bind
-`….Other.Inner.<init>` and does not bind `….NotOther.Inner`). A suffix that includes a package
-segment does not bind (`new example.Box()` does not bind `com.example.Box`).
-An unresolved `new.{type}` records that this file had no single
-one-constructor match. Another file can still declare that type. Java caller names
-are the symbol qualified name (`com.example.User.create`,
-`com.example.A.<init>`). A dotted caller matches `qualified_name` on a callable
-kind only and does not fall through to the simple name. Receiver calls, extra
-constructors, and `ctor.this` / `ctor.super` stay `UNRESOLVED`.
+Java calls have their own rules, in [Java calls](#java-calls-0870).
 
 ## Downstream impact
 

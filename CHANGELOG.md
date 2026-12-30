@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** a Java call now follows the type that the file writes: `cart.total()` on a parameter or field, `Money.of()`, `new Order()` and inherited methods reach the method of that type in another file, so a changed method names its callers. Before, a call into another file was followed only where it named the class in full. Where a type or a method can come from outside the project, there is no link. The next `ledgerful index` reads the Java files of an older index again.
+
 **Breaking:** in C and C++ a call now goes to the definition of a function, not to its declaration in a header. Before, such a call was `AMBIGUOUS`, so a changed function could miss its callers. A `static` function of another source file is no longer a target, and a change of a declaration alone names the callers. A C++ call on another object, such as `list.push_back()`, is `AMBIGUOUS` when the standard library has a method of that name or several methods have it, and `std::move()` is never linked: some of these had a wrong target before. More callers can raise `riskLevel`. Run `ledgerful index --analyze-graph` to read the C and C++ files again and rebuild the call graph. Details in `docs/breaking.md` (0868).
 
 **Breaking:** in Go `cart.New()` is now a call of the function `New` of that package, found through `go.mod`, so a changed function names its callers and affected routes in other packages. Before, such calls were almost never linked. Links that Go does not have are gone, such as `len()` to a method `len`. Run `ledgerful index --analyze-graph` to rebuild the call graph. Details in `docs/breaking.md` (0863).
@@ -49,7 +51,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `change-context` on a damaged `ledger.db` or graph store gives the same advice as `doctor` in `nextActions`, in place of `init` and `index --incremental`, which fail on it (0867).
 - In observe mode, when open transactions are the only reason, the would-block warning now says that it blocks nothing and what closes them, in place of the advice to change the gate mode (0867).
 - `ask` no longer warns that semantic context was skipped when no embedding backend is configured. A configured backend that fails still warns (0867).
-- A change in Java code now says that callers are unknown, because a call from another Java file is followed only where it names the class in full. `change-context` says it in `summary` and `blast.honestyNotes` (0867).
+- A change in Java code now says what callers can be missing: those of a call on a value whose type is not written, through a method reference or reflection, or into a type from outside the project. `change-context` says it in `summary` and `blast.honestyNotes` (0867, 0870).
 - The post-commit hook offers `recover-orphan` only when there is a pending entry. Otherwise it says in one line that it was skipped and why, for example for a config file that cannot be read, and does no further work for that commit (0867).
 - The help of a refused `ledger start` no longer offers `--force` for an entity that already has an open transaction, and names `ledger rollback` in place of `abort` (0867).
 

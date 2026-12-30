@@ -18,6 +18,18 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Java calls follow the written type (0870)
+
+`cart.total()`, `Money.of()`, `new Order()` and inherited methods are now calls of the method of that type, also in another file. Before, a call into another file was followed only where it named the class in full.
+
+Links can change or go:
+
+- A plain call `name()` no longer reaches a method of another type of the same file that is not around it or a supertype of it.
+- A call of an inherited method, or one on a variable, was `UNRESOLVED` and can now be `RESOLVED` or `AMBIGUOUS`.
+- `new X()` reaches the constructor of `X` also when `X` has several, and an anonymous `new X() {}` reaches it too.
+
+A changed function can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can list less. The next `ledgerful index` reads the Java files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
+
 ### Calls in C and C++ go to the definition (0868)
 
 A function that a header declares and a source file defines has two rows. A call now goes to the definition. Before, it was `AMBIGUOUS`, or it went to a prototype in the calling file.

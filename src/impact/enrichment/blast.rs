@@ -156,7 +156,7 @@ pub(crate) const NO_CALLER_NOTE: &str = "No reverse callers found for bound seed
 pub(crate) const NO_REMOVED_CALLER_NOTE: &str =
     "No call that still names a removed function was found (zero edges is not isolation)";
 
-pub(crate) const JAVA_CALLERS_UNKNOWN_NOTE: &str = "Callers are unknown for Java: a call from another Java file is followed only where it names the class in full.";
+pub(crate) const JAVA_CALLERS_UNKNOWN_NOTE: &str = "Callers may be missing for Java: a call is not followed on a value whose type is not written (a chain of calls, a lambda parameter), through a method reference or reflection, or into a type from outside the project.";
 
 /// What to say about the callers of a changed symbol of `family`, or `None` when
 /// an ordinary call from another file is followed. Every indexed language is

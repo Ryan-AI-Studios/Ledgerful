@@ -6,7 +6,8 @@ use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
 use crate::index::resolve::{
-    C_FACTS, C_FACTS_KEY, Family, RUST_FACTS, RUST_FACTS_KEY, file_family,
+    C_FACTS, C_FACTS_KEY, Family, JAVA_FACTS, JAVA_FACTS_KEY, RUST_FACTS, RUST_FACTS_KEY,
+    file_family,
 };
 use crate::index::rows as row_helpers;
 use crate::index::types::{ProjectFile, ProjectSymbol, symbol_to_project_symbol};
@@ -321,6 +322,8 @@ pub(crate) fn incremental_index_with(
     // 0868: and C and C++ files, for the marks of declarations and internal
     // linkage and for the source files that they include.
     let reread_c = lacks_facts(&indexer.storage, C_FACTS_KEY, C_FACTS)?;
+    // 0870: and Java files, for their imports and what their types declare.
+    let reread_java = lacks_facts(&indexer.storage, JAVA_FACTS_KEY, JAVA_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -338,6 +341,7 @@ pub(crate) fn incremental_index_with(
                     if existing.content_hash.as_deref() != Some(&hash)
                         || (reread_rust && relative.ends_with(".rs"))
                         || (reread_c && file_family(&relative) == Some(Family::C))
+                        || (reread_java && file_family(&relative) == Some(Family::Java))
                         || (reread_scripts
                             && [
                                 ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py",
@@ -1147,6 +1151,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
         (RUST_FACTS_KEY, RUST_FACTS),
         (SCRIPT_FACTS_KEY, SCRIPT_FACTS),
         (C_FACTS_KEY, C_FACTS),
+        (JAVA_FACTS_KEY, JAVA_FACTS),
     ] {
         tx.execute(
             "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",

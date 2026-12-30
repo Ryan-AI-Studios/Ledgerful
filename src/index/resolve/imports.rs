@@ -11,6 +11,7 @@ use super::{ambiguous, inline, is_default_export, resolved, unresolved};
 use crate::index::bindings::{BindingInfo, is_use};
 use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::call_graph::ResolutionStatus;
+use crate::index::languages::java::facts::JavaType;
 use crate::index::module_exports::GIVEN_ITSELF;
 use crate::index::module_path::expand_rooted_callee;
 use crate::index::python_builtins::is_python_stdlib;
@@ -89,6 +90,8 @@ const NODE_MODULES: [&str; 51] = [
 pub struct ImportIndex {
     /// The Go modules and packages (0863).
     go: GoProject,
+    /// The Java types by symbol id (0870), from [`ImportIndex::read_java`].
+    pub(super) java: HashMap<i64, JavaType>,
     paths: HashMap<i64, String>,
     ids: HashMap<String, i64>,
     rust: HashMap<i64, Location>,

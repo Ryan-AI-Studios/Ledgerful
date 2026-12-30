@@ -1,4 +1,5 @@
 use crate::index::bindings::{FileBinding, rust_use_is_local, sort_bindings};
+use crate::index::languages::java::facts::java_bindings;
 use crate::index::languages::typescript::{select_ts_language, select_ts_query};
 use crate::index::query_cache;
 use crate::index::resolve::INCLUDES_BINDING;
@@ -273,6 +274,7 @@ pub fn extract_file_bindings(path: &Path, content: &str) -> Result<Option<Vec<Fi
         "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "h++" => {
             return extract_cpp_bindings(content);
         }
+        "java" => java_bindings(content),
         _ => return Ok(None),
     };
 

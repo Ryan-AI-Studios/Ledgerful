@@ -9,9 +9,10 @@ use crate::index::resolve::{
     Around, Family, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput,
     ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
     is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
-    resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_loaded, resolve_made,
-    resolve_member, resolve_module_call, resolve_own_name, resolve_required, resolve_script_method,
-    resolve_tag, resolve_this, resolve_value, rust_method_call, unlinked_call,
+    resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_java, resolve_loaded,
+    resolve_made, resolve_member, resolve_module_call, resolve_own_name, resolve_required,
+    resolve_script_method, resolve_tag, resolve_this, resolve_value, rust_method_call,
+    unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -493,6 +494,10 @@ pub(crate) fn around_call<'w>(
 /// stays as the other rules leave it. A call on a class that is surely that of
 /// the name also replaces `AMBIGUOUS` (0850).
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    // Java has its own rules, and no lookup by name after them (0870).
+    if let Some(found) = resolve_java(&input, call) {
+        return found;
+    }
     let bare = !call.callee_name.contains('.');
     if bare && let Some(found) = resolve_made(&input) {
         return found;
@@ -870,7 +875,7 @@ impl<'a> CallGraphBuilder<'a> {
 
         // No import means a file that is gone, whose row stays: after `x.ts` became
         // `x.tsx`, `./x` is the new one.
-        let imports = ImportIndex::new(
+        let mut imports = ImportIndex::new(
             &self.repo_path,
             file_rows
                 .iter()
@@ -878,6 +883,7 @@ impl<'a> CallGraphBuilder<'a> {
                 .map(|(id, path, _, _)| (*id, path.as_str())),
         );
 
+        imports.read_java(symbol_rows.iter().map(|row| (row.0, row.6.as_deref())));
         let rust_facts = RustFacts::new(
             &imports,
             symbol_rows

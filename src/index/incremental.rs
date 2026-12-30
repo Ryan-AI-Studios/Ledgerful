@@ -775,7 +775,7 @@ impl IncrementalSyncEngine {
 
         let bindings_by_file = load_all_file_bindings(conn)?;
         // As in the call graph builder: no import means a file that is gone.
-        let imports = ImportIndex::new(
+        let mut imports = ImportIndex::new(
             repo_path,
             file_paths
                 .iter()
@@ -783,6 +783,11 @@ impl IncrementalSyncEngine {
                 .map(|(id, path)| (*id, path.as_str())),
         );
 
+        imports.read_java(
+            declared
+                .iter()
+                .map(|(id, _, _, metadata)| (*id, Some(metadata.as_str()))),
+        );
         let rust_facts = RustFacts::new(
             &imports,
             declared.iter().map(|(id, fid, name, metadata)| {
