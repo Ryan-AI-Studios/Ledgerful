@@ -305,6 +305,40 @@ class Main extends Base {
 }
 
 #[test]
+fn a_small_interface_of_the_library_has_only_its_own_methods() {
+    let main = r#"package a;
+import java.util.concurrent.Callable;
+import odd.Closeable;
+class Main {
+  void work() {}
+  void close() {}
+  class One implements Runnable, Comparable<One> {
+    void go() { work(); }
+  }
+  class Two implements Callable<String> {
+    void go() { work(); call(); }
+  }
+  class Three implements Closeable {
+    void go() { work(); }
+  }
+  class Four implements AutoCloseable {
+    void go() { close(); work(); }
+  }
+}"#;
+    assert_eq!(
+        targets(&[("a/Main.java", main)], "a/Main.java"),
+        [
+            "a.Main.work",
+            "a.Main.work",
+            NONE, // call() of Callable
+            NONE, // not the Closeable of the library
+            NONE, // close() of AutoCloseable
+            "a.Main.work",
+        ]
+    );
+}
+
+#[test]
 fn a_call_on_an_interface_goes_to_the_interface() {
     let main = r#"package a;
 class Main {

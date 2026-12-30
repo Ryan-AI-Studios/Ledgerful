@@ -1277,7 +1277,9 @@ read.
 A superclass or interface outside the project ends the search for a method that was not
 found before it, as the method can come from there. So do the methods of
 `java.lang.Object` and of an enum, the accessors of a record that are not written, and a
-type with a Lombok annotation that writes members.
+type with a Lombok annotation that writes members. A few interfaces of the Java library
+whose methods are known, such as `Runnable`, `Comparable` and `Serializable`, end the
+search only for their own methods.
 
 A call on an interface goes to the method of the interface. A change of an
 implementation therefore does not name those callers.
@@ -1292,8 +1294,8 @@ generated methods, and Kotlin, Groovy and other sources.
 
 An unlinked call is stored with a name that the file alone gives: `x.name`, `new.{type}`,
 `{name}.external` when the file has no method of that name, `{name}.overload` when it has
-several. For that name, `new example.Box()` is compared with the type path after the file
-package.
+several. For that name, `new example.Box()` is compared with the type path
+after the file package.
 
 ## Declarations in C and C++ (0868)
 

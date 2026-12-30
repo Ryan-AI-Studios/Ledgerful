@@ -66,6 +66,27 @@ const JAVA_LANG: [&str; 42] = [
     "Void",
 ];
 
+/// Interfaces of the Java library, by full name, with every method that they
+/// have. A class that implements one can still not have another method from it.
+const LIBRARY_INTERFACES: [(&str, &[&str]); 10] = [
+    ("java.io.Closeable", &["close"]),
+    ("java.io.Serializable", &[]),
+    ("java.lang.AutoCloseable", &["close"]),
+    ("java.lang.Cloneable", &[]),
+    ("java.lang.Comparable", &["compareTo"]),
+    (
+        "java.lang.Iterable",
+        &["forEach", "iterator", "spliterator"],
+    ),
+    ("java.lang.Runnable", &["run"]),
+    (
+        "java.util.Iterator",
+        &["forEachRemaining", "hasNext", "next", "remove"],
+    ),
+    ("java.util.concurrent.Callable", &["call"]),
+    ("java.util.function.Supplier", &["get"]),
+];
+
 /// Methods that every class has from `java.lang.Object`.
 const OBJECT_METHODS: [&str; 9] = [
     "clone",
@@ -122,6 +143,8 @@ enum Named<'a> {
     Type(Type<'a>),
     /// Surely a type from outside the project.
     Outside,
+    /// One of [`LIBRARY_INTERFACES`], with its methods.
+    Library(&'static [&'static str]),
     Ambiguous,
     /// Nothing of the project.
     Unknown,
@@ -231,10 +254,32 @@ impl<'a> Lookup<'_, 'a> {
         let written = std::iter::once(&t.facts.extends).chain(&t.facts.implements);
         let found = written
             .filter(|name| !name.is_empty())
-            .map(|name| self.named(&place, name, busy))
+            .map(|name| match self.named(&place, name, busy) {
+                found @ (Named::Type(_) | Named::Ambiguous) => found,
+                other => self.library(&place, name).map_or(other, Named::Library),
+            })
             .collect();
         busy.remove(&t.row.symbol_id);
         found
+    }
+
+    /// The methods of the interface `written` of the Java library, when the
+    /// file imports it by its name or it is one of `java.lang`.
+    fn library(&self, place: &Place, written: &str) -> Option<&'static [&'static str]> {
+        let single = format!("{IMPORT_BINDING}{written}");
+        let imported = self.bound(place.file, &single).next();
+        LIBRARY_INTERFACES
+            .iter()
+            .find(|(full, _)| match imported {
+                Some(path) => path == *full,
+                None => {
+                    *full == written
+                        || full
+                            .strip_prefix("java.lang.")
+                            .is_some_and(|n| n == written)
+                }
+            })
+            .map(|(_, methods)| *methods)
     }
 
     /// The type `name` that `t` declares or inherits.
@@ -402,9 +447,13 @@ impl<'a> Lookup<'_, 'a> {
         }
         let mut found: Vec<Type<'a>> = Vec::new();
         while let Some(next) = interfaces.pop() {
-            let Named::Type(i) = next else {
-                outside = true;
-                continue;
+            let i = match next {
+                Named::Type(i) => i,
+                Named::Library(methods) if !methods.contains(&name) => continue,
+                _ => {
+                    outside = true;
+                    continue;
+                }
             };
             if !seen.insert(i.row.symbol_id) {
                 continue;
@@ -469,6 +518,7 @@ impl<'a> Lookup<'_, 'a> {
             for s in self.supertypes(c, &mut busy).into_iter().rev() {
                 match s {
                     Named::Type(s) => open.push(s),
+                    Named::Library(_) => {}
                     _ => outside = true,
                 }
             }
@@ -526,7 +576,7 @@ impl<'a> Lookup<'_, 'a> {
                     _ => {}
                 },
                 Named::Ambiguous => return ambiguous(stored),
-                Named::Outside | Named::Unknown => {}
+                Named::Outside | Named::Library(_) | Named::Unknown => {}
             }
         }
         found.sort_unstable_by_key(|row| row.symbol_id);
@@ -622,7 +672,7 @@ impl<'a> Lookup<'_, 'a> {
                     None => unresolved(stored),
                 },
                 Named::Ambiguous => ambiguous(stored),
-                Named::Outside | Named::Unknown => unresolved(stored),
+                Named::Outside | Named::Library(_) | Named::Unknown => unresolved(stored),
             },
             JavaTarget::Unknown => unresolved(stored),
         }
