@@ -758,7 +758,7 @@ alias of `ledger status`; no `--global` / `--all`). Combined `--help`
 Observe-mode would-block diagnostics go to **stderr** via `cli_summary`
 `warn!`. Stdout remains parseable JSON alone. When open transactions are the only
 reason, and `--strict-observe-signal` is not set, the warning ends with
-`This warning blocks nothing.` and what closes them (0867).
+`This warning blocks nothing.` and a sentence on what closes them (0867).
 
 `ledger status --compact --exit-code` in text form also prints on stderr what
 blocks, in observe and enforce mode: at most three pending transactions (oldest

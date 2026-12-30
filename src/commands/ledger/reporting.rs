@@ -214,8 +214,8 @@ fn apply_exit_code(
 
 /// The end of the observe warning when open transactions are its only reason.
 /// The commit hook links one open transaction to the next commit, whatever that
-/// commit holds, and of several only the one of the same entity. With `intent.required = "never"` it
-/// does nothing.
+/// commit holds, and of several only the one of the same entity. With
+/// `intent.required = "never"` it does nothing.
 fn open_transactions_hint(pending_count: usize, hooks_record: bool) -> &'static str {
     match (pending_count, hooks_record) {
         (1, true) => {
@@ -224,7 +224,10 @@ fn open_transactions_hint(pending_count: usize, hooks_record: bool) -> &'static 
         (1, false) => {
             "This warning blocks nothing. Close the open transaction with `ledgerful ledger commit <tx-id> --summary '...' --reason '...'`."
         }
-        _ => {
+        (_, false) => {
+            "This warning blocks nothing. Close each open transaction with `ledgerful ledger commit <tx-id> --summary '...' --reason '...'`."
+        }
+        (_, true) => {
             "This warning blocks nothing. With the Ledgerful commit hooks, your next commit records the open transaction of the same file or folder, if there is one. The others stay open until you run `ledgerful ledger commit <tx-id> --summary '...' --reason '...'`."
         }
     }

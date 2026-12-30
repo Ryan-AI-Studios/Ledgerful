@@ -149,6 +149,15 @@ fn the_observe_warning_says_what_closes_open_transactions() {
         two.contains("your next commit records the open transaction of the same file"),
         "{two}"
     );
+
+    // With this setting the commit hook records nothing.
+    project.write(".ledgerful/config.toml", "[intent]\nrequired = \"never\"\n");
+    let never = told(&project.run(&status));
+    assert!(
+        never.contains("Close each open transaction with"),
+        "{never}"
+    );
+    assert!(!never.contains("your next commit"), "{never}");
 }
 
 /// Runs the commit-msg and post-commit hooks around a commit of `files`, as Git
@@ -344,6 +353,40 @@ fn callers_are_called_unknown_exactly_where_calls_between_files_are_not_followed
             assert!(!notes.contains("No reverse callers found"), "{notes}");
         }
     }
+}
+
+/// The other half of the sentence about Java.
+#[test]
+fn a_java_call_that_names_the_class_in_full_is_followed() {
+    let project = Project::new(&[
+        (
+            "com/x/Util.java",
+            "package com.x;\npublic class Util {\n  public static int twice(int a){ return a*2; }\n}\n",
+        ),
+        (
+            "com/y/Main.java",
+            "package com.y;\npublic class Main {\n  void full(){ com.x.Util.twice(1); }\n}\n",
+        ),
+        (
+            "com/y/Other.java",
+            "package com.y;\nimport com.x.Util;\npublic class Other {\n  void imported(){ Util.twice(1); }\n}\n",
+        ),
+    ]);
+    project.ok(&["index", "--analyze-graph"]);
+    let database =
+        rusqlite::Connection::open(project.root.join(".ledgerful/state/ledger.db")).unwrap();
+    let callers: Vec<String> = database
+        .prepare(
+            "SELECT f.file_path FROM structural_edges e
+             JOIN project_files f ON f.id = e.caller_file_id
+             WHERE e.resolution_status = 'RESOLVED' AND e.caller_file_id != e.callee_file_id",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(callers, ["com/y/Main.java"]);
 }
 
 #[test]
