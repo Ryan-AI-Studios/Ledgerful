@@ -36,8 +36,8 @@ A function that a header declares and a source file defines has two rows. A call
 
 - A `static` function, or one in an unnamed namespace, is no longer the target of a call from another file, unless it is in a header or the calling file includes its file.
 - A change of a declaration alone names the callers of its definition.
-- `list.push_back()` on an object of unknown type is `AMBIGUOUS` when the C++ standard library has a method of that name, or when several methods have it. `std::move()` is never linked. Some of these calls had a wrong target.
-- `Status::Bad()` goes to the `Bad` of `Status` when there is one.
+- `list.push_back()` on an object of unknown type is no longer linked when the C++ standard library has a method of that name, or when several methods have it: it is `AMBIGUOUS`. `std::move()` is never linked. Some of these calls had a wrong target.
+- `Status::Bad()` goes to the `Bad` of `Status` when there is one. `::close()` goes only to a function outside every namespace.
 - A function with a parameter such as `std::string` was stored as a method named `std.string`. It now has its own name and the kind `Function`.
 
 A changed function can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher. The next `ledgerful index` reads the C and C++ files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.

@@ -2,7 +2,7 @@ use super::common::{
     cpp_declarator_name, enclosing_type_name, is_nested_in_function_scope, is_public_name,
     node_text,
 };
-use crate::index::resolve::{META_C_DECLARATION, META_C_INTERNAL};
+use crate::index::resolve::{META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE, UNKNOWN_SCOPE};
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
@@ -135,6 +135,44 @@ fn has_internal_linkage(node: Node, above: &[Node], content: &str) -> bool {
     node.children(&mut cursor).any(|child| {
         child.kind() == "storage_class_specifier" && node_text(child, content) == "static"
     })
+}
+
+/// The named namespaces and types around a function, as `ns.Outer`, without the
+/// nearest type: the qualified name has that one.
+fn outer_scope(above: &[Node], content: &str) -> Option<String> {
+    let mut names = Vec::new();
+    let mut nearest_type = None;
+    for outer in above {
+        let is_type = matches!(
+            outer.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier"
+        );
+        if !is_type && outer.kind() != "namespace_definition" {
+            continue;
+        }
+        let Some(name) = outer.child_by_field_name("name") else {
+            continue;
+        };
+        let name: String = node_text(name, content)
+            .replace("::", ".")
+            .split_whitespace()
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        if is_type {
+            nearest_type = Some(names.len());
+        }
+        names.push(name);
+    }
+    if let Some(nearest) = nearest_type {
+        names.remove(nearest);
+    }
+    if names.is_empty() {
+        let has_unread_places = above.first().is_some_and(Node::has_error);
+        return has_unread_places.then(|| UNKNOWN_SCOPE.to_string());
+    }
+    Some(names.join("."))
 }
 
 /// `above` holds the nodes above `node`, the root first.
@@ -285,6 +323,9 @@ fn push_function_like(
     if has_internal_linkage(node, above, content) {
         metadata.insert(META_C_INTERNAL.to_string(), "true".to_string());
     }
+    if let Some(scope) = outer_scope(above, content) {
+        metadata.insert(META_C_SCOPE.to_string(), scope);
+    }
 
     symbols.push(Symbol {
         name: name.clone(),
@@ -405,6 +446,33 @@ void use_add() {
 }
 }  // namespace demo
 "#;
+
+    #[test]
+    fn a_function_knows_what_is_around_it() {
+        let source = "int plain();\nnamespace a::b {\nint inner();\nnamespace c {\n\
+            struct Outer {\n  struct In { int run(); };\n  int go();\n};\n}\n}\n\
+            namespace {\nint hidden();\n}\nint a::b::late() { return 1; }\n";
+        let symbols = extract_symbols(source).unwrap().unwrap();
+        for (name, expected) in [
+            ("plain", None),
+            ("inner", Some("a.b")),
+            ("run", Some("a.b.c.Outer")),
+            ("go", Some("a.b.c")),
+            ("hidden", None),
+            ("late", None),
+        ] {
+            let found = symbols.iter().find(|s| s.name == name).unwrap();
+            let scope = found.metadata.get(META_C_SCOPE).map(String::as_str);
+            assert_eq!(scope, expected, "{name}");
+        }
+        // The two branches of the `#if` open two braces, and one closes.
+        let unread = "namespace a {\nint one() {\n#if X\n  if (b) {\n#else\n  if (c) {\n\
+            #endif\n  }\n  return 1;\n}\n}\nint two() { return 2; }\n";
+        let symbols = extract_symbols(unread).unwrap().unwrap();
+        let two = symbols.iter().find(|s| s.name == "two").unwrap();
+        let scope = two.metadata.get(META_C_SCOPE).map(String::as_str);
+        assert_eq!(scope, Some(UNKNOWN_SCOPE), "{symbols:?}");
+    }
 
     #[test]
     fn marks_declarations_and_internal_linkage() {
