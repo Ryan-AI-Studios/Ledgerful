@@ -126,9 +126,9 @@ pub(crate) use scoped::{
 #[cfg(test)]
 pub(crate) use shared_infra::touches_shared_infra;
 
-/// `Some` when `reason` is the no-planner refusal, with its own "Next:" text.
-pub(crate) fn no_planner_next(reason: &str) -> Option<&'static str> {
-    ecosystem::no_planner_next(reason)
+/// The "Next:" text of a refusal that no index command can change, if `reason` is one.
+pub(crate) fn own_checks_next(reason: &str) -> Option<&'static str> {
+    ecosystem::own_checks_next(reason)
 }
 
 pub(super) fn format_fallback_reason(trigger: &str, consequence: &str) -> String {

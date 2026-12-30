@@ -295,6 +295,10 @@ Next: ledgerful index --incremental
       ledgerful verify --scope fast --allow-full-fallback
 ```
 
+A project without a fast planner, and a refusal of the Deno, Python, Go or Node
+planner, gets another `Next:` list, because no index command can change that
+answer: `ledgerful verify --scope full` and the config lines for your own checks.
+
 Live (non-dry-run) refuse still prints the ℹ reason first (no `scope:`
 banner). The ℹ line remains greppable either way.
 

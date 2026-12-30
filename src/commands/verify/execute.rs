@@ -1535,7 +1535,7 @@ fn print_fallback_announcement(reason: &str, refused: bool) {
 }
 
 fn refusal_next_steps(reason: &str) -> &'static str {
-    crate::verify::plan::no_planner_next(reason).unwrap_or(
+    crate::verify::plan::own_checks_next(reason).unwrap_or(
         "Next: ledgerful index --incremental\n      ledgerful verify --scope fast --auto-index\n      ledgerful verify --scope full\n      ledgerful verify --scope fast --allow-full-fallback",
     )
 }
@@ -3019,8 +3019,7 @@ mod refusal_next_steps_tests {
     use super::refusal_next_steps;
     use crate::verify::plan::refuse_plan_for_trigger;
 
-    /// 0855: only the no-planner refusal has its own list. Rust and index
-    /// refusals keep the old one.
+    /// 0855: only refusals that no index command can change have their own list.
     #[test]
     fn rust_and_index_refusals_keep_the_index_commands() {
         for trigger in [

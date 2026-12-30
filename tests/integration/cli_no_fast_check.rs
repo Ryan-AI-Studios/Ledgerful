@@ -153,3 +153,28 @@ fn commented_example_in_the_init_config_works_when_uncommented() {
 
     assert_passes_with(&root, "git diff --check");
 }
+
+/// The Node planner reads no index either.
+#[test]
+fn node_refusal_names_no_index_command() {
+    let tmp = tempdir().expect("tempdir");
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    fs::write(
+        root.join("package.json"),
+        "{\"name\":\"x\",\"version\":\"1.0.0\",\"scripts\":{\"test\":\"node --test\"}}\n",
+    )
+    .expect("write package.json");
+    fs::write(root.join("cart.js"), "exports.a = 1;\n").expect("write cart.js");
+    git_add_and_commit(&root, "base");
+    let (stdout, stderr, code) = run(&root, &["init"]);
+    assert_eq!(code, 0, "init failed: {stdout}\n{stderr}");
+    fs::write(root.join("cart.js"), "exports.a = 2;\n").expect("change cart.js");
+
+    let (stdout, stderr, code) = run(&root, &["verify", "--scope", "fast"]);
+
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("no test file found"), "reason: {stdout}");
+    assert!(stdout.contains("mode = \"explicit\""), "next: {stdout}");
+    assert!(!stdout.contains("ledgerful index"), "{stdout}");
+}

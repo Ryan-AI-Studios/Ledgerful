@@ -15,10 +15,9 @@ pub(super) const NO_PLANNER_TRIGGER: &str = concat!(
     own_checks_remedy!()
 );
 
-/// What to do after the no-planner refusal. Index commands are left out: the
-/// answer does not depend on the index. The indented lines are TOML that works
+/// What to do after a refusal that no index command can change. The indented lines are TOML that works
 /// when added as described, with a real command in place of the placeholder.
-const NO_PLANNER_NEXT: &str = r#"Next: ledgerful verify --scope full
+const OWN_CHECKS_NEXT: &str = r#"Next: ledgerful verify --scope full
       Or run your own checks. In .ledgerful/config.toml, change the mode line
       under [verify] and add the step at the end of the file:
         [verify]
@@ -28,11 +27,13 @@ const NO_PLANNER_NEXT: &str = r#"Next: ledgerful verify --scope full
         description = "Run my tests"
         command = "<your test command>""#;
 
-/// The "Next:" text for a fallback reason that carries the no-planner trigger.
-pub(super) fn no_planner_next(reason: &str) -> Option<&'static str> {
+/// The "Next:" text for a fallback reason that names own checks as the remedy:
+/// a project without a planner, and every refusal of the Deno, Python, Go and
+/// Node planners. None of them reads the index.
+pub(super) fn own_checks_next(reason: &str) -> Option<&'static str> {
     reason
-        .contains(NO_PLANNER_TRIGGER)
-        .then_some(NO_PLANNER_NEXT)
+        .contains(own_checks_remedy!())
+        .then_some(OWN_CHECKS_NEXT)
 }
 
 /// Which ecosystem plans a fast run on the mapped-source path.
