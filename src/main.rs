@@ -350,6 +350,10 @@ fn main() {
 
     if let Err(e) = result {
         eprintln!("{}", e);
+        // What to do about it, where the error says so (0849).
+        if let Some(help) = e.help() {
+            eprintln!("help: {help}");
+        }
         // 0072: signature verify may request distinct exit codes (e.g. UNSIGNED=3).
         let code = ledgerful::output::requested_exit::take_requested_exit_code().unwrap_or(1);
         std::process::exit(code);

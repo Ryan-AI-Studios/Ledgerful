@@ -20,6 +20,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A command that fails now also prints what to do about it, as a line `help: ..` on standard error, where the error has such advice. Before, the advice was never shown. When a newer Ledgerful has upgraded the database, the commit hook now says to update this one, and that pending transactions and drift were not checked (0849).
 - `verify --scope fast` with the script `node --test` now also runs the tests in the matching folder under `test/`: `lib/a.js` finds `test/a.test.js`, `test/a.spec.js` and `test/a.js`. Before, a project laid out so was refused. The text of the refusal when no test is found names the folder too (0846).
 - Dashboard: the embedded dashboard is current again, with updated packages (lucide-react 1.96.0). (0844)
 

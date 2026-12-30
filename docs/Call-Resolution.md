@@ -490,8 +490,8 @@ gives no method.
 
 **Forms of a type.** A plain class name. In Python also as a string, `Kit | None`,
 `None | Kit` and `Optional[Kit]`
-(also `typing.Optional[Kit]`), with the name in quotes or not. In TypeScript also `Kit | null` and `Kit | undefined`. Every
-other form gives nothing, such as `list[Kit]`, `Repo<User>`, `Partial<Kit>`, `Kit | Other`,
+(also `typing.Optional[Kit]`), with the name in quotes or not. In TypeScript also `Kit | null`
+and `Kit | undefined`. Every other form gives nothing, such as `list[Kit]`, `Repo<User>`, `Partial<Kit>`, `Kit | Other`,
 `typeof Kit` or a qualified name. A type parameter of the name hides the class, and so does a
 TypeScript `type` or `interface` of the name that is declared inside a block.
 
@@ -720,8 +720,9 @@ Not linked:
 - a call in a `@staticmethod`, or after the name of the object was bound again;
 - `self.name()` in a metaclass, which is a class with a base `type` or one whose name ends
   in `Meta` or `Metaclass`, and in a class with `__getattribute__`;
-- `self.other.name()`, `type(self).name()`, `self().name()` and `getattr(self, "name")()`
-  (`Kit.name(self)` is a [call on a class](#a-method-called-on-a-class-in-python-0850));
+- `type(self).name()`, `self().name()` and `getattr(self, "name")()`. `Kit.name(self)` is a
+  [call on a class](#a-method-called-on-a-class-in-python-0850);
+- `self.other.name()`, unless the class of the field `other` is known (0847, above);
 - a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
   `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
   test class therefore has no target;
