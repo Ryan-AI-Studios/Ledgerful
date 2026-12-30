@@ -45,15 +45,17 @@ fn inventory_and_handlers_have_the_same_unique_names() {
 }
 
 #[test]
-fn error_response_layout_hint_suffix() {
+fn error_response_layout_failure_of_another_kind_has_no_hint() {
     let value = error_response("Failed to get layout: x");
     assert_eq!(value["content"][0]["type"], "text");
     assert_eq!(value["isError"], true);
-    let text = value["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        text.contains("Hint: No .ledgerful directory found. Please run: ledgerful init"),
-        "layout error must append init hint: {text}"
-    );
+    assert_eq!(value["content"][0]["text"], "Failed to get layout: x");
+}
+
+#[test]
+fn error_response_adds_no_hint_to_advice_that_is_there() {
+    let text = "Ledgerful is not set up in this project\nhelp: Run `ledgerful init`";
+    assert_eq!(error_response(text)["content"][0]["text"], text);
 }
 
 #[test]
@@ -71,14 +73,20 @@ fn error_response_not_set_up_hint_suffix() {
 
 #[test]
 fn error_response_git_repo_hint_suffix() {
-    let value = error_response("Failed to discover git repository");
-    assert_eq!(value["content"][0]["type"], "text");
-    assert_eq!(value["isError"], true);
-    let text = value["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        text.contains("Hint: No .ledgerful directory found. Please run: ledgerful init"),
-        "git-discover error must append init hint: {text}"
-    );
+    for message in [
+        "Failed to discover git repository",
+        "Failed to get layout: Could not find a git repository in 'x' or in any of its parents",
+    ] {
+        let value = error_response(message);
+        assert_eq!(value["content"][0]["type"], "text");
+        assert_eq!(value["isError"], true);
+        let text = value["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("or run: git init"), "{text}");
+        assert!(
+            !text.contains("ledgerful init"),
+            "init does not help here: {text}"
+        );
+    }
 }
 
 /// F-0114-03 / codex: full dispatch path (routing + handler + MCP serialize).

@@ -295,7 +295,8 @@ impl StorageManager {
     fn open_read_only_with_options(layout: &Layout, include_cozo: bool) -> Result<Self> {
         let db_path = layout.state_subdir().join("ledger.db");
 
-        if !db_path.exists() {
+        // A folder that we may not look into is no proof that nothing is there.
+        if matches!(db_path.as_std_path().try_exists(), Ok(false)) {
             return Err(crate::state::StateError::NotSetUp {
                 path: db_path.to_string(),
             }
@@ -480,6 +481,25 @@ mod tests {
             assert!(help.contains("`ledgerful init`"), "{help}");
         }
         assert!(!layout.state_dir.exists(), "nothing may be created");
+    }
+
+    /// Whether the database exists cannot be answered here. (Windows says that
+    /// such a path does not exist.)
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_looked_into_is_not_called_not_set_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let layout = Layout::new(root);
+        std::fs::write(&layout.state_dir, "a file").unwrap();
+
+        for opened in [
+            StorageManager::init_with_layout(&layout),
+            StorageManager::open_read_only(&layout),
+        ] {
+            let error = opened.err().expect("no store");
+            assert!(!is_not_set_up(&error), "{error}");
+        }
     }
 
     #[test]

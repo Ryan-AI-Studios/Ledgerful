@@ -4,13 +4,17 @@ use crate::commands::mcp::sanitize::{sanitize_mcp_content, sanitize_mcp_structur
 
 pub(super) fn error_response(msg: impl std::fmt::Display) -> Value {
     let mut final_msg = sanitize_mcp_content(&msg.to_string());
-    if final_msg.contains("Failed to get layout")
-        || final_msg.contains("Failed to discover git repository")
-    {
-        final_msg.push_str("\nHint: No .ledgerful directory found. Please run: ledgerful init");
-    } else if final_msg.contains("Ledgerful is not set up in this project") {
-        // The handlers pass text, so the help of the error does not arrive.
-        final_msg.push_str("\nHint: Please run: ledgerful init");
+    // The handlers pass text, so the help of the error does not arrive. The
+    // output of a command that ran as a child has it already.
+    if !final_msg.contains("help: ") {
+        if final_msg.contains("Ledgerful is not set up in this project") {
+            final_msg.push_str("\nHint: Please run: ledgerful init");
+        } else if final_msg.contains("Could not find a git repository")
+            || final_msg.contains("Failed to discover git repository")
+        {
+            final_msg
+                .push_str("\nHint: Start in a folder inside a Git repository, or run: git init");
+        }
     }
     serde_json::json!({
         "content": [{ "type": "text", "text": final_msg }],
