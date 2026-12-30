@@ -23,6 +23,7 @@ use super::non_code::{
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::RepositoryProfile;
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -83,7 +84,7 @@ const ROOT_DOC_STEMS: &[&str] = &[
 ];
 const ROOT_DOC_EXTS: &[&str] = &["md", "mdx", "txt", "rst", "adoc"];
 const SPECIAL_CHARS: &[char] = &['[', ']', '*', '?', '{', '}', '%', '^'];
-const CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)";
+const CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other file of the project has the module name)";
 const REMEDY: &str = concat!(
     "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or ",
     own_checks_remedy!()
@@ -141,21 +142,53 @@ pub(super) fn has_python_tests_within(root: &Path, max_entries: usize) -> bool {
         let Ok(relative) = entry.path().strip_prefix(root) else {
             return true;
         };
-        let in_skipped_dir = relative.parent().is_some_and(|parent| {
-            parent.components().any(|component| match component {
-                std::path::Component::Normal(part) => {
-                    let part = part.to_string_lossy();
-                    part.starts_with('.') || matches!(&*part, "build" | "dist")
-                }
-                _ => false,
-            })
-        });
-        if in_skipped_dir || in_virtual_environment(root, entry.path()) {
+        if is_skipped_file(root, relative) {
             continue;
         }
         return true;
     }
     false
+}
+
+/// True when `relative` is in a hidden, `build` or `dist` folder or in a
+/// virtual environment.
+fn is_skipped_file(root: &Path, relative: &Path) -> bool {
+    let in_skipped_dir = relative.parent().is_some_and(|parent| {
+        parent.components().any(|component| match component {
+            std::path::Component::Normal(part) => {
+                let part = part.to_string_lossy();
+                part.starts_with('.') || matches!(&*part, "build" | "dist")
+            }
+            _ => false,
+        })
+    });
+    in_skipped_dir || in_virtual_environment(root, &root.join(relative))
+}
+
+/// `.py` paths by lowercase file name.
+pub(super) type ModuleFiles = BTreeMap<String, BTreeSet<String>>;
+
+/// None when the walk reaches the cap or cannot read an entry: no module name
+/// then counts as unique.
+pub(super) fn module_files_within(root: &Path, max_entries: usize) -> Option<ModuleFiles> {
+    let mut files = ModuleFiles::new();
+    for (seen, entry) in pinned_walk(root).build().enumerate() {
+        if seen >= max_entries {
+            return None;
+        }
+        let entry = entry.ok()?;
+        if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_lowercase();
+        if !lower.ends_with(".py") {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(root).ok()?;
+        let path = relative.to_string_lossy().replace('\\', "/");
+        files.entry(lower).or_default().insert(path);
+    }
+    Some(files)
 }
 
 /// A directory below `root` holding a regular file `pyvenv.cfg` is a virtual
@@ -469,9 +502,96 @@ fn convention_tests(script: &str, repo_root: &Path, changed: &BTreeSet<String>) 
     found.into_iter().collect()
 }
 
+/// Tests of `script` under a root `tests/` or `test/` with leading folders of
+/// its path left out; the longest remaining path that has one wins.
+fn shortened_tests(script: &str, repo_root: &Path) -> Vec<String> {
+    let Some((dir, stem, _)) = split_py_path(script) else {
+        return Vec::new();
+    };
+    let mut rest = match dir {
+        "src" => "",
+        _ => dir.strip_prefix("src/").unwrap_or(dir),
+    };
+    let names = [format!("test_{stem}.py"), format!("{stem}_test.py")];
+    while !rest.is_empty() {
+        rest = rest.split_once('/').map_or("", |(_, tail)| tail);
+        let mut found: Vec<String> = Vec::new();
+        for top in TEST_DIRS {
+            let folder = under(top, rest);
+            for name in &names {
+                let candidate = under(&folder, name);
+                if is_regular_file_within(repo_root, &candidate) {
+                    found.push(candidate);
+                }
+            }
+        }
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    Vec::new()
+}
+
+/// Another file of the project with the file name of `script`. The path that
+/// `script` was moved from does not count.
+fn other_module(
+    script: &str,
+    files: &ModuleFiles,
+    collected: &Collected,
+    repo_root: &Path,
+) -> Option<String> {
+    let name = file_name(script).to_lowercase();
+    let changed = collected
+        .changed
+        .iter()
+        .filter(|path| file_name(path).to_lowercase() == name);
+    let moved_from = |path: &str| {
+        collected
+            .rename_destinations
+            .get(path)
+            .is_some_and(|to| to.iter().any(|dest| dest.as_deref() == Some(script)))
+            && missing_on_disk(repo_root, path)
+    };
+    files
+        .get(&name)
+        .into_iter()
+        .flatten()
+        .chain(changed)
+        .find(|path| {
+            path.as_str() != script
+                && !moved_from(path)
+                && !is_skipped_file(repo_root, Path::new(path))
+        })
+        .cloned()
+}
+
 fn select_tests(collected: &Collected, repo_root: &Path) -> Result<Vec<String>, String> {
     let mut tests: BTreeSet<String> = BTreeSet::new();
     let mut uncovered: BTreeSet<String> = BTreeSet::new();
+    // Walked once, and only when a shortened path holds a candidate.
+    let walked: OnceCell<Option<ModuleFiles>> = OnceCell::new();
+    let mut namesakes: BTreeMap<String, String> = BTreeMap::new();
+    let mut module_tests = |script: &str| {
+        let found = convention_tests(script, repo_root, &collected.changed);
+        if !found.is_empty() {
+            return found;
+        }
+        let shortened = shortened_tests(script, repo_root);
+        if shortened.is_empty() {
+            return shortened;
+        }
+        let Some(files) = walked.get_or_init(|| module_files_within(repo_root, MAX_WALK_ENTRIES))
+        else {
+            return Vec::new();
+        };
+        match other_module(script, files, collected, repo_root) {
+            Some(other) => {
+                namesakes.insert(script.to_string(), other);
+                Vec::new()
+            }
+            None => shortened,
+        }
+    };
     for (path, state) in &collected.scripts {
         if is_test_file(path) {
             if state.present {
@@ -479,7 +599,7 @@ fn select_tests(collected: &Collected, repo_root: &Path) -> Result<Vec<String>, 
             }
             tests.extend(convention_tests(path, repo_root, &collected.changed));
         } else {
-            let candidates = convention_tests(path, repo_root, &collected.changed);
+            let candidates = module_tests(path);
             if candidates.is_empty() {
                 uncovered.insert(path.clone());
             } else {
@@ -488,10 +608,12 @@ fn select_tests(collected: &Collected, repo_root: &Path) -> Result<Vec<String>, 
         }
     }
     for old in &collected.rename_sources {
-        let candidates = convention_tests(old, repo_root, &collected.changed);
         if is_test_file(old) {
-            tests.extend(candidates);
-        } else if candidates.is_empty() {
+            tests.extend(convention_tests(old, repo_root, &collected.changed));
+            continue;
+        }
+        let candidates = module_tests(old);
+        if candidates.is_empty() {
             let kept = collected
                 .rename_destinations
                 .get(old)
@@ -517,6 +639,21 @@ fn select_tests(collected: &Collected, repo_root: &Path) -> Result<Vec<String>, 
     if uncovered.is_empty() && !tests.is_empty() {
         return Ok(tests.into_iter().collect());
     }
+    let mut shared_names: BTreeMap<String, String> = BTreeMap::new();
+    for path in &uncovered {
+        if let Some(other) = namesakes.get(path) {
+            let other = escape_control_chars(other);
+            shared_names
+                .entry(file_name(path).to_lowercase())
+                .or_insert_with(|| format!("{path} and {other} share the name"));
+        }
+    }
+    let shared_note = if shared_names.is_empty() {
+        String::new()
+    } else {
+        let phrases: Vec<String> = shared_names.into_values().collect();
+        format!("; {}", list_text(&phrases))
+    };
     let listed: Vec<String> = if uncovered.is_empty() {
         let mut listed: BTreeSet<String> = collected.scripts.keys().cloned().collect();
         listed.extend(
@@ -539,7 +676,7 @@ fn select_tests(collected: &Collected, repo_root: &Path) -> Result<Vec<String>, 
         list_text(&listed)
     };
     Err(format!(
-        "no Python test found by name convention ({CONVENTION}) for: {list}; {REMEDY}"
+        "no Python test found by name convention ({CONVENTION}) for: {list}{shared_note}; {REMEDY}"
     ))
 }
 

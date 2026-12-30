@@ -537,7 +537,12 @@ default). A custom list keeps every entry it had; the floor only appends
 entries that are missing and never rewrites a file. `ledgerful init` output is
 unchanged by this invariant. `ledgerful config view` prints the resolved,
 effective configuration rather than the file text; `ledgerful config set` still
-edits the file only.
+edits the file only. It takes `key=value` as one argument or the key and the
+value as two (`ledgerful config set gate.mode enforce`).
+
+`verify.allowed_commands` adds to the built-in programs. When a step is refused,
+the message gives the `config set` command that allows the program and keeps
+your own entries.
 
 `LEDGERFUL_STATE_DIR` is not folded into that floor. A state directory placed
 inside the work tree under a non-conventional name must be moved outside the

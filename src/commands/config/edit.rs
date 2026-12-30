@@ -17,9 +17,20 @@ use miette::Result;
 /// valid TOML literal), it is stored as a string so users can write
 /// `services.alias=mylabel` without quoting. Any other parse failure is
 /// surfaced as a diagnostic.
-pub fn execute_config_set(key_value: &str) -> Result<()> {
+///
+/// With `value`, `key_value` is the key alone.
+pub fn execute_config_set(key_value: &str, value: Option<&str>) -> Result<()> {
     let layout = crate::commands::helpers::get_layout()?;
-    execute_config_set_in(&layout, key_value)
+    let Some(value) = value else {
+        return execute_config_set_in(&layout, key_value);
+    };
+    // `config set gate.mode= enforce` must not write a key named `gate.mode=`.
+    if key_value.contains('=') {
+        return Err(miette::miette!(
+            "the key `{key_value}` holds `=`: give `key=value` as one argument, or the key and the value as two"
+        ));
+    }
+    set_key(&layout, key_value, value, false)
 }
 
 /// Testable form of [`execute_config_set`] that operates against an explicit
@@ -43,11 +54,17 @@ pub fn execute_config_set_in_quiet(layout: &Layout, key_value: &str) -> Result<(
 fn config_set_in(layout: &Layout, key_value: &str, quiet: bool) -> Result<()> {
     // Split on the FIRST `=`. Everything to the left is the dotted key path,
     // everything to the right is the TOML value literal.
-    let eq_pos = key_value
-        .find('=')
-        .ok_or_else(|| miette::miette!("missing `=` in `key=value` argument: `{key_value}`"))?;
-    let key_path_str = key_value[..eq_pos].trim();
-    let rhs = key_value[eq_pos + 1..].trim();
+    let (key, value) = key_value.split_once('=').ok_or_else(|| {
+        miette::miette!(
+            "missing `=` in `key=value` argument: `{key_value}`. Use `config set {key_value}=VALUE` or `config set {key_value} VALUE`"
+        )
+    })?;
+    set_key(layout, key, value, quiet)
+}
+
+fn set_key(layout: &Layout, key: &str, value: &str, quiet: bool) -> Result<()> {
+    let key_path_str = key.trim();
+    let rhs = value.trim();
 
     if key_path_str.is_empty() {
         return Err(miette::miette!("empty key path in `key=value` argument"));
@@ -66,7 +83,7 @@ fn config_set_in(layout: &Layout, key_value: &str, quiet: bool) -> Result<()> {
 
     if rhs.is_empty() {
         return Err(miette::miette!(
-            "empty value in `key=value` argument: `{key_value}`"
+            "empty value in `key=value` argument: `{key_path_str}=`"
         ));
     }
 

@@ -20,6 +20,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- On a Python project `verify --scope fast` now finds `tests/test_cart.py` for `shop/cart.py` (also `test/`, `cart_test.py` and partly mirrored folders such as `tests/db/` for `shop/db/cart.py`) when no other file is called `cart.py`. Before, it refused. With two such files it still refuses and names them.
+- `config set` also takes the key and the value as two arguments: `config set gate.mode enforce`.
+- A refused `verify --scope fast` in text form (also `--dry-run`) no longer prints its reason twice: it stays on standard output, and standard error says that no check ran. `--json`, the pre-push hook and MCP answers are unchanged.
+- The message for a program that process policy does not allow no longer tells you to add a second `[verify]` table, which made `config.toml` invalid. It gives a `config set` command that keeps your own `allowed_commands`, or, for a denied program, says to remove it from `denied_commands`.
 - A `--paths` entry of `change-context`, `impact` or `scan --impact` that is not on disk, not in the index and not in HEAD is now named in `scopeNote` and in the text output: `not in this project: nope.js (analyzed as a planned new file; check the spelling)`.
 - `ledger start` with an entity that looks like a path (it holds `/` or `\`, or ends in a file extension) and names no file or folder of the project now says so in one line on standard error. The transaction is recorded as before, and standard output is unchanged.
 - `endpoints` and `affectedFlows` now list the same route, such as `GET /health`, once for each file that registers it, so services of one repository no longer hide each other, and `endpoints --changed` lists only the ones the change touches. A script compiled from a TypeScript file still counts once.

@@ -44,8 +44,8 @@ pub(super) fn dispatch_config(command: ConfigCommands, global_verbose: bool) -> 
             json,
             show_internal,
         } => crate::commands::config::execute_config_diff(json, show_internal || global_verbose),
-        ConfigCommands::Set { key_value } => {
-            crate::commands::config::execute_config_set(&key_value)
+        ConfigCommands::Set { key_value, value } => {
+            crate::commands::config::execute_config_set(&key_value, value.as_deref())
         }
         ConfigCommands::Unset { key } => crate::commands::config::execute_config_unset(&key),
     }

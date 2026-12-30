@@ -94,6 +94,7 @@ mod cli_plain_call_imports;
 mod cli_pre_push_committed;
 mod cli_prospective_paths;
 mod cli_prototype_methods;
+mod cli_python_flat_tests;
 mod cli_release;
 mod cli_removed_callers;
 mod cli_reset;

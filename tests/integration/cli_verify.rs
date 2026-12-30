@@ -446,7 +446,8 @@ fn test_verify_dry_run_mapping_refuse_is_err__slow() {
         base_ref: None,
         auto_index: false,
         allow_full_fallback: false,
-        json: false,
+        // A text run returns a short error after printing the reason.
+        json: true,
         verbose: false,
     });
     assert!(
@@ -496,7 +497,8 @@ fn test_verify_fast_missing_packet_dirty_tree_refuses__slow() {
         base_ref: None,
         auto_index: false,
         allow_full_fallback: false,
-        json: false,
+        // A text run returns a short error after printing the reason.
+        json: true,
         verbose: false,
     });
     assert!(
