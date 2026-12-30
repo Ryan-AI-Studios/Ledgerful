@@ -307,7 +307,7 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
             // No orchestrator.run / federation / persist.
             let mut packet = map_snapshot_to_packet(snapshot, layout.root.as_std_path())?;
             let config = crate::config::load::load_config_or_default_warn(&layout);
-            attach_route_blast(conn, layout.root.as_std_path(), &config, &mut packet);
+            attach_route_blast(conn, layout.root.as_std_path(), &config, &mut packet)?;
             let opts = AffectedFlowsOpts {
                 head_hash: packet.head_hash.clone(),
             };
