@@ -480,7 +480,7 @@ fn ro_permission_next_actions_exclude_class_c_triad() {
 fn missing_db_next_actions_distinct_from_ro_class() {
     let (doctor, ledger) = empty_doctor_ledger();
     let p = not_ready_packet(
-        "storage unavailable: Storage not initialized".into(),
+        "storage unavailable: Ledgerful is not set up in this project".into(),
         None,
         doctor,
         ledger,
@@ -488,8 +488,8 @@ fn missing_db_next_actions_distinct_from_ro_class() {
     );
     let joined = p.next_actions.join("\n").to_ascii_lowercase();
     assert!(
-        joined.contains("init") || joined.contains("index") || joined.contains("scan"),
-        "MissingDb may name writable-env init/scan/index: {:?}",
+        joined.contains("ledgerful init") && !joined.contains("ledgerful scan"),
+        "MissingDb names init, which makes the database, not scan: {:?}",
         p.next_actions
     );
     let ro = next_actions_joined(NotReadyErrorClass::PermissionDenied);
@@ -508,9 +508,11 @@ fn classify_storage_error_permission_and_missing() {
         classify_storage_error(&perm, true),
         NotReadyErrorClass::PermissionDenied
     );
-    let missing = miette::miette!(
-        "Storage not initialized at /tmp/x/state/ledger.db. Run a write command first."
-    );
+    // By type: the path here would match a permission rule by text.
+    let missing: miette::Report = crate::state::StateError::NotSetUp {
+        path: "/tmp/permission denied/state/ledger.db".to_string(),
+    }
+    .into();
     assert_eq!(
         classify_storage_error(&missing, false),
         NotReadyErrorClass::MissingDb

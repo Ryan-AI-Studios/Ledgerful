@@ -1980,7 +1980,7 @@ fn plain_list_missing_database_creates_nothing__slow() {
     let output = run_hotspots(root, &[]);
     assert!(!output.status.success(), "missing database must error");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Storage not initialized"), "{stderr}");
+    assert!(stderr.contains("Ledgerful is not set up"), "{stderr}");
     assert!(
         !root
             .join(".ledgerful")

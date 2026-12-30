@@ -329,7 +329,7 @@ pub fn resolve_state_dir_override(raw: &str) -> Result<Utf8PathBuf> {
 /// [`get_layout`] when opening ledger/config/index.
 pub fn get_repo_root() -> Result<Utf8PathBuf> {
     let current_dir = env::current_dir().into_diagnostic()?;
-    let discovered = gix::discover(&current_dir).into_diagnostic()?;
+    let discovered = discover_repo(&current_dir)?;
     let root = discovered
         .workdir()
         .ok_or_else(|| miette::miette!("Failed to find work directory for repository"))?;
@@ -348,8 +348,24 @@ pub fn get_layout() -> Result<Layout> {
 
 pub(crate) fn get_layout_with_state_origin() -> Result<(Layout, StateDirOrigin)> {
     let current_dir = env::current_dir().into_diagnostic()?;
-    let repo = gix::discover(&current_dir).into_diagnostic()?;
+    let repo = discover_repo(&current_dir)?;
     layout_from_discovered_repo(&repo)
+}
+
+/// `gix::discover` for a command that needs a repository.
+fn discover_repo(dir: &Path) -> Result<gix::Repository> {
+    gix::discover(dir).map_err(|error| {
+        let text = error.to_string();
+        // Only for "none here": `git init` does not help an unreadable one.
+        if text.starts_with("Could not find a git repository") {
+            miette::miette!(
+                help = "Change to a folder inside a Git repository, or run `git init` first.",
+                "{text}"
+            )
+        } else {
+            miette::Report::from_err(error)
+        }
+    })
 }
 
 /// Resolve layout for repo-scoped commands that also tolerate a non-git cwd.

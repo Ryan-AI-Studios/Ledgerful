@@ -229,7 +229,7 @@ fn graph_path__no_storage__storage_not_initialized() {
     let (stdout, stderr, code) = run(tmp.path(), &["graph", "path", "--from", "a", "--to", "b"]);
     let err = text(&stderr);
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("Storage not initialized"), "{err}");
+    assert!(err.contains("Ledgerful is not set up"), "{err}");
     assert!(!text(&stdout).contains("source: Cozo"));
 }
 
