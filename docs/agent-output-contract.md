@@ -762,6 +762,7 @@ Observe-mode would-block diagnostics go to **stderr** via `cli_summary`
 blocks, in observe and enforce mode: at most three pending transactions (oldest
 first) with the entity and the `ledger commit` command with the full id, and at
 most three drifted files with `ledger reconcile --all`, with a count of the rest.
+The transaction of a stopped promotion has its `Recover with:` line instead.
 These lines are for people and are not a stable format.
 
 ### Invocation

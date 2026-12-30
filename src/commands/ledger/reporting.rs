@@ -516,8 +516,8 @@ fn status_compact(
     }
     if exit_code {
         // The recovery hint above settles the transaction of a stopped promotion.
-        let pending: &[Transaction] = if signals.promote_orphan { &[] } else { pending };
-        for blocker in blocker_lines(pending, unaudited) {
+        let orphan = signals.promote_orphan_tx_id.as_deref();
+        for blocker in blocker_lines(pending, unaudited, orphan) {
             eprintln!("{blocker}");
         }
     }
@@ -535,8 +535,17 @@ fn status_compact(
 /// How many pending transactions and drifted files the gate names.
 const BLOCKERS_SHOWN: usize = 3;
 
-/// What blocks the gate and how to settle it, oldest pending transaction first.
-fn blocker_lines(pending: &[Transaction], unaudited: &[Transaction]) -> Vec<String> {
+/// What blocks the gate and how to settle it, oldest pending transaction first,
+/// without the transaction `orphan`.
+fn blocker_lines(
+    pending: &[Transaction],
+    unaudited: &[Transaction],
+    orphan: Option<&str>,
+) -> Vec<String> {
+    let pending: Vec<&Transaction> = pending
+        .iter()
+        .filter(|tx| orphan != Some(tx.tx_id.as_str()))
+        .collect();
     let mut lines = Vec::new();
     // `get_all_pending` lists the newest first.
     for tx in pending.iter().rev().take(BLOCKERS_SHOWN) {
@@ -1278,7 +1287,7 @@ mod status_json_tests {
     fn blocker_lines_list_oldest_first_and_escape_the_entity() {
         // Newest first, as `get_all_pending` lists them.
         let pending = [open_tx("new", "src/n.rs"), open_tx("old", "a\nb")];
-        let lines = blocker_lines(&pending, &[]);
+        let lines = blocker_lines(&pending, &[], None);
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0], "[Ledgerful] Pending: a\\nb");
         assert_eq!(
@@ -1286,6 +1295,11 @@ mod status_json_tests {
             "[Ledgerful]   ledgerful ledger commit old --summary \"...\" --reason \"...\""
         );
         assert_eq!(lines[2], "[Ledgerful] Pending: src/n.rs");
+
+        // The recovery hint settles the orphan; the other one still blocks.
+        let lines = blocker_lines(&pending, &[], Some("old"));
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "[Ledgerful] Pending: src/n.rs");
     }
 
     #[test]
