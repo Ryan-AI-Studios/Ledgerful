@@ -25,6 +25,7 @@ mod cli_audit;
 mod cli_baseline;
 mod cli_before_init;
 mod cli_binary;
+mod cli_c_calls;
 mod cli_call_graph_state;
 mod cli_call_reach;
 mod cli_change_context;

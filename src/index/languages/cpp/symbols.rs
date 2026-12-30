@@ -2,6 +2,7 @@ use super::common::{
     cpp_declarator_name, enclosing_type_name, is_nested_in_function_scope, is_public_name,
     node_text,
 };
+use crate::index::resolve::{META_C_DECLARATION, META_C_INTERNAL};
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
@@ -27,9 +28,113 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     .unwrap_or("")
                     .cmp(b.qualified_name.as_deref().unwrap_or("")),
             )
+            // The rows of one function in a file become one, and the last one
+            // wins: the definition.
+            .then(is_declaration(b).cmp(&is_declaration(a)))
     });
+    share_marks(&mut symbols);
 
     Ok(Some(symbols))
+}
+
+fn is_declaration(symbol: &Symbol) -> bool {
+    symbol.metadata.contains_key(META_C_DECLARATION)
+}
+
+/// What the rows of one function of a file say together (0868): it is only
+/// declared when none of them has a body, and it is internal when one of them is,
+/// as after a `static` prototype.
+fn share_marks(symbols: &mut [Symbol]) {
+    let same = |a: &Symbol, b: &Symbol| {
+        a.name == b.name && a.kind == b.kind && a.qualified_name == b.qualified_name
+    };
+    // Sorted, so the rows of one function stand together.
+    for group in symbols.chunk_by_mut(same) {
+        if !matches!(group[0].kind, SymbolKind::Function | SymbolKind::Method) {
+            continue;
+        }
+        let declared = group.iter().all(is_declaration);
+        let internal = group
+            .iter()
+            .any(|symbol| symbol.metadata.contains_key(META_C_INTERNAL));
+        for symbol in group {
+            if !declared {
+                symbol.metadata.remove(META_C_DECLARATION);
+            }
+            if internal {
+                symbol
+                    .metadata
+                    .insert(META_C_INTERNAL.to_string(), "true".to_string());
+            }
+        }
+    }
+}
+
+/// Whether the node gives a function no body: a prototype, `= 0` or `= delete`.
+/// `= default` is a definition. A variable that holds a function, as
+/// `int (*call)(int);` or a lambda, is no declaration of a function.
+fn declares_only(node: Node, declarator: Node) -> bool {
+    if node.kind() == "function_definition" {
+        let mut cursor = node.walk();
+        return node.child_by_field_name("body").is_none()
+            && !node
+                .children(&mut cursor)
+                .any(|child| child.kind() == "default_method_clause");
+    }
+    declarator.kind() != "init_declarator" && !is_function_pointer(declarator)
+}
+
+fn inner_declarator(node: Node) -> Option<Node> {
+    if let Some(inner) = node.child_by_field_name("declarator") {
+        return Some(inner);
+    }
+    if !matches!(
+        node.kind(),
+        "parenthesized_declarator" | "reference_declarator" | "attributed_declarator"
+    ) {
+        return None;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).last()
+}
+
+/// Whether the parentheses nearest to the name hold a pointer: `(*call)(int)`,
+/// and not `(add)(int)`, nor the function `int (*get(void))(int);`.
+fn is_function_pointer(declarator: Node) -> bool {
+    let mut nearest = None;
+    let mut next = Some(declarator);
+    while let Some(node) = next {
+        if node.kind() == "function_declarator" {
+            nearest = Some(node);
+        }
+        next = inner_declarator(node);
+    }
+    nearest
+        .and_then(|function| function.child_by_field_name("declarator"))
+        .filter(|inner| inner.kind() == "parenthesized_declarator")
+        .and_then(inner_declarator)
+        .is_some_and(|held| held.kind() == "pointer_declarator")
+}
+
+/// `static` outside a class, or in an unnamed namespace.
+fn has_internal_linkage(node: Node, above: &[Node], content: &str) -> bool {
+    if above.iter().any(|outer| {
+        outer.kind() == "namespace_definition" && outer.child_by_field_name("name").is_none()
+    }) {
+        return true;
+    }
+    if above.iter().any(|outer| {
+        matches!(
+            outer.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier"
+        )
+    }) {
+        return false;
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| {
+        child.kind() == "storage_class_specifier" && node_text(child, content) == "static"
+    })
 }
 
 /// `above` holds the nodes above `node`, the root first.
@@ -173,6 +278,14 @@ fn push_function_like(
             }
         });
 
+    let mut metadata = std::collections::BTreeMap::new();
+    if declares_only(node, decl) {
+        metadata.insert(META_C_DECLARATION.to_string(), "true".to_string());
+    }
+    if has_internal_linkage(node, above, content) {
+        metadata.insert(META_C_INTERNAL.to_string(), "true".to_string());
+    }
+
     symbols.push(Symbol {
         name: name.clone(),
         kind,
@@ -185,7 +298,7 @@ fn push_function_like(
         byte_start: Some(node.start_byte() as i32),
         byte_end: Some(node.end_byte() as i32),
         entrypoint_kind: None,
-        metadata: std::collections::BTreeMap::new(),
+        metadata,
     });
 }
 
@@ -216,37 +329,35 @@ fn is_function_like_declarator(node: Node) -> bool {
     false
 }
 
-fn is_qualified_declarator(node: Node) -> bool {
-    let mut stack = vec![node];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "qualified_identifier" {
-            return true;
+/// The `A::name` that a declarator gives as the name of its function. One in a
+/// parameter, as `std::string`, is no part of the name.
+fn qualified_name_node(declarator: Node) -> Option<Node> {
+    let mut next = Some(declarator);
+    while let Some(node) = next {
+        if node.kind() == "qualified_identifier" {
+            return Some(node);
         }
-        let mut cursor = n.walk();
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
+        next = inner_declarator(node);
     }
-    false
+    None
+}
+
+fn is_qualified_declarator(node: Node) -> bool {
+    qualified_name_node(node).is_some()
 }
 
 fn qualified_display(decl: Node, content: &str, leaf: &str) -> String {
     // Prefer Class.method style from qualified_identifier text.
-    let mut stack = vec![decl];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "qualified_identifier" {
-            let text = node_text(n, content).replace("::", ".");
-            let collapsed = text.split_whitespace().collect::<Vec<_>>().join("");
-            if !collapsed.is_empty() {
-                return collapsed;
-            }
-        }
-        let mut cursor = n.walk();
-        for child in n.children(&mut cursor) {
-            stack.push(child);
-        }
+    let collapsed: String = qualified_name_node(decl)
+        .map(|name| node_text(name, content).replace("::", "."))
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    if collapsed.is_empty() {
+        leaf.to_string()
+    } else {
+        collapsed
     }
-    leaf.to_string()
 }
 
 #[cfg(test)]
@@ -293,6 +404,106 @@ void use_add() {
 }
 }  // namespace demo
 "#;
+
+    #[test]
+    fn marks_declarations_and_internal_linkage() {
+        let source = r#"
+int proto(int a);
+extern int outside(void);
+static int forward(void);
+int forward(void) { return 0; }
+static int lonely(void);
+static int helper(void) { return 1; }
+int plain(void) { return 2; }
+int (*pointer)(int);
+int (wrapped)(int a);
+int (*getter(void))(int);
+namespace {
+int hidden() { return 3; }
+}
+class K {
+public:
+    void method();
+    void inline_method() {}
+    static int shared();
+    virtual void pure() = 0;
+    K() = default;
+    void gone() = delete;
+};
+"#;
+        let symbols = extract_symbols(source).unwrap().unwrap();
+        let marks = |name: &str| {
+            let found: Vec<_> = symbols
+                .iter()
+                .filter(|s| {
+                    s.name == name && matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                })
+                .map(|s| {
+                    (
+                        s.metadata.contains_key(META_C_DECLARATION),
+                        s.metadata.contains_key(META_C_INTERNAL),
+                    )
+                })
+                .collect();
+            assert!(!found.is_empty(), "no {name}; {symbols:?}");
+            assert!(found.iter().all(|m| *m == found[0]), "{name}: {found:?}");
+            found[0]
+        };
+        // (declaration, internal)
+        for (name, expected) in [
+            ("proto", (true, false)),
+            ("outside", (true, false)),
+            ("forward", (false, true)),
+            ("lonely", (true, true)),
+            ("helper", (false, true)),
+            ("plain", (false, false)),
+            ("pointer", (false, false)),
+            ("wrapped", (true, false)),
+            ("getter", (true, false)),
+            ("hidden", (false, true)),
+            ("method", (true, false)),
+            ("inline_method", (false, false)),
+            ("shared", (true, false)),
+            ("pure", (true, false)),
+            ("K", (false, false)),
+            ("gone", (true, false)),
+        ] {
+            assert_eq!(marks(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_type_of_a_parameter_is_no_part_of_the_name() {
+        let source = "void log(const std::string& text) {}\n\
+            std::string* join(std::string a) { return nullptr; }\n\
+            std::string& Widget::name(std::string a) { return a_; }\n\
+            Widget::operator bool() const { return true; }\n";
+        let symbols = extract_symbols(source).unwrap().unwrap();
+        let found: Vec<_> = symbols
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.kind.as_str(),
+                    s.qualified_name.as_deref(),
+                )
+            })
+            .collect();
+        assert!(found.contains(&("log", "Function", None)), "{found:?}");
+        assert!(found.contains(&("join", "Function", None)), "{found:?}");
+        assert!(
+            found.contains(&("name", "Method", Some("Widget.name"))),
+            "{found:?}"
+        );
+        assert!(
+            symbols.iter().any(|s| s.name.starts_with("operator bool")
+                && s.kind == SymbolKind::Method
+                && s.qualified_name
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with("Widget."))),
+            "{found:?}"
+        );
+    }
 
     #[test]
     fn extracts_free_function_non_anonymous() {

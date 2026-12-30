@@ -5,7 +5,9 @@ use crate::index::derived_steps::GO_MODULES_KEY;
 use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
-use crate::index::resolve::{RUST_FACTS, RUST_FACTS_KEY};
+use crate::index::resolve::{
+    C_FACTS, C_FACTS_KEY, Family, RUST_FACTS, RUST_FACTS_KEY, file_family,
+};
 use crate::index::rows as row_helpers;
 use crate::index::types::{ProjectFile, ProjectSymbol, symbol_to_project_symbol};
 use crate::index::worker_pool::{
@@ -316,6 +318,9 @@ pub(crate) fn incremental_index_with(
     // and forms that the grammar cannot read. 0845: and which names of a class
     // are no method. 0846: and what `X.name = Y` gives a function or a class.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
+    // 0868: and C and C++ files, for the marks of declarations and internal
+    // linkage and for the source files that they include.
+    let reread_c = lacks_facts(&indexer.storage, C_FACTS_KEY, C_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -332,6 +337,7 @@ pub(crate) fn incremental_index_with(
                     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
                     if existing.content_hash.as_deref() != Some(&hash)
                         || (reread_rust && relative.ends_with(".rs"))
+                        || (reread_c && file_family(&relative) == Some(Family::C))
                         || (reread_scripts
                             && [
                                 ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py",
@@ -1140,6 +1146,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
         ("schema_version", "1"),
         (RUST_FACTS_KEY, RUST_FACTS),
         (SCRIPT_FACTS_KEY, SCRIPT_FACTS),
+        (C_FACTS_KEY, C_FACTS),
     ] {
         tx.execute(
             "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",

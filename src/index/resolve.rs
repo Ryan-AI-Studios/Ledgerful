@@ -18,6 +18,10 @@ use crate::index::std_methods::{is_script_builtin_method, is_std_method};
 use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
 
+mod c_family;
+pub(crate) use c_family::{
+    C_FACTS, C_FACTS_KEY, INCLUDES_BINDING, META_C_DECLARATION, META_C_INTERNAL, c_definitions,
+};
 mod go;
 mod imports;
 mod inline;
@@ -800,6 +804,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         if !multi_segment {
             input.retain_plain_targets(&normalized, &mut qn_matches);
         }
+        input.retain_c_targets(&mut qn_matches);
         // `lib.load()` is not the function that `lib.js` is (0814).
         if input.family(input.caller_file_id) == Some(Family::Script) {
             qn_matches.retain(|c| !input.is_only_the_module(c));
@@ -841,6 +846,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     }
     let mut matches = input.callable(bare_raw);
     input.retain_plain_targets(bare, &mut matches);
+    input.retain_c_targets(&mut matches);
 
     pick_by_name(input, original, matches)
 }

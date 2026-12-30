@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Calls in C and C++ go to the definition (0868)
+
+A function that a header declares and a source file defines has two rows. A call now goes to the definition. Before, it was `AMBIGUOUS`, or it went to a prototype in the calling file.
+
+- A `static` function, or one in an unnamed namespace, is no longer the target of a call from another file, unless it is in a header or the calling file includes its file.
+- A change of a declaration alone names the callers of its definition.
+- A function with a parameter such as `std::string` was stored as a method named `std.string`. It now has its own name and the kind `Function`.
+
+A changed function can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher. The next `ledgerful index` reads the C and C++ files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
+
 ### Go calls follow the import to their package (0863)
 
 `cart.New()` is now a call of the function `New` of the package that `cart` is, by `go.mod` and the `package` line. Before, a call into another package was almost never linked.

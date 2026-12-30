@@ -1,6 +1,7 @@
 use crate::index::bindings::{FileBinding, rust_use_is_local, sort_bindings};
 use crate::index::languages::typescript::{select_ts_language, select_ts_query};
 use crate::index::query_cache;
+use crate::index::resolve::INCLUDES_BINDING;
 use miette::{IntoDiagnostic, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -269,6 +270,9 @@ pub fn extract_file_bindings(path: &Path, content: &str) -> Result<Option<Vec<Fi
             extract_typescript_bindings(path, content)?
         }
         "py" => extract_python_bindings(content)?,
+        "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "h++" => {
+            return extract_cpp_bindings(content);
+        }
         _ => return Ok(None),
     };
 
@@ -285,6 +289,33 @@ pub fn extract_file_bindings(path: &Path, content: &str) -> Result<Option<Vec<Fi
 
 fn node_text(node: Node<'_>, content: &str) -> String {
     node.utf8_text(content.as_bytes()).unwrap_or("").to_string()
+}
+
+/// The source files that a C or C++ file includes (0868): it sees their
+/// internal functions. `None` for every other file, which is not parsed.
+fn extract_cpp_bindings(content: &str) -> Result<Option<Vec<FileBinding>>> {
+    const SOURCES: [&str; 4] = [".c", ".cc", ".cpp", ".cxx"];
+    let names_one = SOURCES
+        .iter()
+        .any(|end| content.contains(&format!("{end}\"")) || content.contains(&format!("{end}>")));
+    if !names_one {
+        return Ok(None);
+    }
+    let included: Vec<String> = extract_cpp_import_export(content)?
+        .imported_from
+        .into_iter()
+        .filter(|path| SOURCES.iter().any(|end| path.ends_with(end)))
+        .collect();
+    if included.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(vec![FileBinding {
+        bound_name: INCLUDES_BINDING.to_string(),
+        source_path: included.join("\n"),
+        binding_kind: "c_include".to_string(),
+        is_enumerable: false,
+        is_local: false,
+    }]))
 }
 
 fn path_last_segment(path: &str) -> &str {

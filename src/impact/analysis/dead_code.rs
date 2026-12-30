@@ -153,6 +153,9 @@ pub struct ConfidenceScorer<'a> {
     /// Ids that are unknown although no call names them: see
     /// `load_called_below_unknown`. `None` until the first lookup.
     pub(super) called_below_unknown: std::cell::RefCell<Option<HashSet<i64>>>,
+    /// Ids of C and C++ declarations whose definition is used. `None` until
+    /// the first lookup.
+    pub(super) used_c_declarations: std::cell::RefCell<Option<HashSet<i64>>>,
     /// Ids reached from an entry point, for a run without `precompute()`.
     pub(super) loaded_reachable: std::cell::RefCell<Option<HashSet<i64>>>,
 }
@@ -183,6 +186,7 @@ impl<'a> ConfidenceScorer<'a> {
             precomputed_git_activity: None,
             unbound_call_names: std::cell::RefCell::new(None),
             called_below_unknown: std::cell::RefCell::new(None),
+            used_c_declarations: std::cell::RefCell::new(None),
             loaded_reachable: std::cell::RefCell::new(None),
         }
     }

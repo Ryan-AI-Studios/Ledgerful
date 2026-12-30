@@ -1,0 +1,216 @@
+use super::super::{
+    FileBindings, ImportIndex, Imports, Reach, ResolveInput, RustFacts, build_resolve_maps,
+    file_facts, resolve_callee, resolve_candidate_from_row,
+};
+use crate::index::bindings::bindings_to_map;
+use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
+use crate::index::languages::cpp::extract_symbols;
+use crate::index::references::extract_file_bindings;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+/// What the plain call `name()` of `caller` gives in a project of
+/// `(path, text)`: the path of the target, or `AMBIGUOUS` or `UNRESOLVED`.
+fn call(project: &[(&str, &str)], caller: &str, name: &str) -> String {
+    let mut candidates = Vec::new();
+    let mut rows: Vec<(i64, i64, String, String)> = Vec::new();
+    let mut targets: HashMap<i64, String> = HashMap::new();
+    let mut bindings = FileBindings::new();
+    let mut next = 0;
+    for (file_id, (path, text)) in project.iter().enumerate() {
+        let file_id = file_id as i64;
+        // As the index keeps them: the last row of a name and kind wins.
+        let mut stored = BTreeMap::new();
+        for symbol in extract_symbols(text).unwrap().unwrap() {
+            let qualified = symbol
+                .qualified_name
+                .clone()
+                .unwrap_or_else(|| symbol.name.clone());
+            stored.insert((qualified, symbol.kind.as_str().to_string()), symbol);
+        }
+        for ((qualified, kind), symbol) in stored {
+            next += 1;
+            targets.insert(next, (*path).to_string());
+            let metadata = serde_json::to_string(&symbol.metadata).unwrap();
+            rows.push((next, file_id, symbol.name.clone(), metadata));
+            candidates.push(resolve_candidate_from_row(
+                next,
+                file_id,
+                symbol.name,
+                qualified,
+                kind,
+            ));
+        }
+        if let Some(found) = extract_file_bindings(Path::new(path), text).unwrap() {
+            bindings.insert(file_id, bindings_to_map(&found));
+        }
+    }
+    let ids: Vec<(i64, &str)> = project
+        .iter()
+        .enumerate()
+        .map(|(id, file)| (id as i64, file.0))
+        .collect();
+    let index = ImportIndex::new(Path::new("no-such-repository"), ids.iter().copied());
+    let facts = RustFacts::new(
+        &index,
+        rows.iter()
+            .map(|(id, file, name, m)| (*id, *file, name.as_str(), Some(m.as_str()))),
+    );
+    let files = file_facts(ids.iter().copied());
+    let (by_bare, by_qualified) = build_resolve_maps(candidates);
+    let caller_file_id = project.iter().position(|f| f.0 == caller).unwrap() as i64;
+    let edge = CallEdge {
+        caller_name: "caller".to_string(),
+        caller_file: PathBuf::from(caller),
+        callee_name: name.to_string(),
+        callee_file: None,
+        call_kind: CallKind::Direct,
+        resolution_status: ResolutionStatus::Unresolved,
+        confidence: 1.0,
+        evidence: String::new(),
+        self_type: None,
+        args: None,
+        at: None,
+    };
+    let around = Default::default();
+    let empty = HashMap::new();
+    let modules = HashMap::new();
+    let result = resolve_callee(ResolveInput {
+        callee_name: name,
+        caller_file_id,
+        candidates_by_bare_name: &by_bare,
+        candidates_by_qualified: &by_qualified,
+        caller_module_path: None,
+        caller_bindings: bindings.get(&caller_file_id).unwrap_or(&empty),
+        module_path_by_file: &modules,
+        rust_method_call: None,
+        files: &files,
+        imports: Some(Imports {
+            index: &index,
+            bindings: &bindings,
+        }),
+        reach: Some(Reach::of(&facts, &edge, &around)),
+    });
+    match result.callee_symbol_id {
+        Some(id) => targets[&id].clone(),
+        None => result.status.as_str().to_string(),
+    }
+}
+
+const DEFINITION: (&str, &str) = ("add.c", "int add(int a) { return a; }\n");
+const DECLARATION: (&str, &str) = ("add.h", "int add(int a);\n");
+const CALLER: (&str, &str) = ("run.c", "int run(void) { return add(1); }\n");
+
+#[test]
+fn a_definition_is_meant_and_not_its_declaration() {
+    let project = [DECLARATION, DEFINITION, CALLER];
+    assert_eq!(call(&project, "run.c", "add"), "add.c");
+    // Also when the calling file declares it itself.
+    let own = ("own.c", "int add(int);\nint run(void) { return add(1); }\n");
+    assert_eq!(call(&[DEFINITION, own], "own.c", "add"), "add.c");
+}
+
+#[test]
+fn declarations_alone_are_taken_as_before() {
+    assert_eq!(call(&[DECLARATION, CALLER], "run.c", "add"), "add.h");
+    let other = ("other.h", "int add(int a);\n");
+    assert_eq!(
+        call(&[DECLARATION, other, CALLER], "run.c", "add"),
+        "AMBIGUOUS"
+    );
+}
+
+#[test]
+fn a_declaration_gives_way_only_to_its_own_definition() {
+    // `close` of a library that is not in the project, and a method.
+    let library = ("lib.h", "int close(int handle);\n");
+    let class = ("conn.hpp", "class Conn {\npublic:\n  void close() {}\n};\n");
+    let caller = ("run.cpp", "int run() { return close(1); }\n");
+    assert_eq!(
+        call(&[library, class, caller], "run.cpp", "close"),
+        "AMBIGUOUS"
+    );
+    let base = (
+        "base.hpp",
+        "class Base {\npublic:\n  virtual void close() = 0;\n};\n",
+    );
+    assert_eq!(
+        call(&[base, class, caller], "run.cpp", "close"),
+        "AMBIGUOUS"
+    );
+    // Control: declared in a namespace, and defined as `ns::close`.
+    let header = ("ns.hpp", "namespace ns {\nint close(int handle);\n}\n");
+    let source = ("ns.cpp", "int ns::close(int handle) { return handle; }\n");
+    assert_eq!(
+        call(&[header, source, caller], "run.cpp", "close"),
+        "ns.cpp"
+    );
+}
+
+#[test]
+fn two_definitions_stay_ambiguous() {
+    let second = ("add_win.c", "int add(int a) { return a; }\n");
+    assert_eq!(
+        call(&[DECLARATION, DEFINITION, second, CALLER], "run.c", "add"),
+        "AMBIGUOUS"
+    );
+}
+
+#[test]
+fn an_internal_function_of_another_file_is_no_target() {
+    let one = ("one.c", "static int help(void) { return 1; }\n");
+    let two = (
+        "two.c",
+        "static int help(void);\nint b(void) { return help(); }\nstatic int help(void) { return 2; }\n",
+    );
+    let third = ("three.c", "int c(void) { return help(); }\n");
+    assert_eq!(call(&[one, third], "three.c", "help"), "UNRESOLVED");
+    assert_eq!(call(&[one, two, third], "two.c", "help"), "two.c");
+    let hidden = ("anon.cpp", "namespace {\nint help() { return 1; }\n}\n");
+    assert_eq!(call(&[hidden, third], "three.c", "help"), "UNRESOLVED");
+    // Control: external linkage.
+    let open = ("open.c", "int help(void) { return 1; }\n");
+    assert_eq!(call(&[open, third], "three.c", "help"), "open.c");
+    assert_eq!(call(&[one, open, third], "three.c", "help"), "open.c");
+}
+
+#[test]
+fn a_header_and_an_included_source_share_their_internal_functions() {
+    let header = ("help.h", "static inline int help(void) { return 1; }\n");
+    let caller = ("run.c", "int c(void) { return help(); }\n");
+    assert_eq!(call(&[header, caller], "run.c", "help"), "help.h");
+    let source = ("src/impl.c", "static int inner(void) { return 3; }\n");
+    for include in ["../src/impl.c", "impl.c"] {
+        let text = format!("#include \"{include}\"\nint outer(void) {{ return inner(); }}\n");
+        let unity = ("test/unity.c", text.as_str());
+        assert_eq!(
+            call(&[source, unity], "test/unity.c", "inner"),
+            "src/impl.c"
+        );
+    }
+    let apart = ("test/apart.c", "int outer(void) { return inner(); }\n");
+    assert_eq!(
+        call(&[source, apart], "test/apart.c", "inner"),
+        "UNRESOLVED"
+    );
+}
+
+#[test]
+fn a_method_defined_outside_its_class_is_the_target() {
+    let header = (
+        "w.hpp",
+        "class Widget {\npublic:\n  int value();\n  static int sm();\n};\n",
+    );
+    let source = (
+        "w.cpp",
+        "int Widget::value() { return 1; }\nint Widget::sm() { return 2; }\n",
+    );
+    let caller = (
+        "use.cpp",
+        "int use(Widget& w) { return w.value() + Widget::sm(); }\n",
+    );
+    for name in ["value", "sm"] {
+        assert_eq!(call(&[header, source, caller], "use.cpp", name), "w.cpp");
+        assert_eq!(call(&[header, caller], "use.cpp", name), "w.hpp");
+    }
+}

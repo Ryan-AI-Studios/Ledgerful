@@ -4,7 +4,8 @@
 //! Only proven facts count. A symbol without a fact, or a file whose place in
 //! the module tree is not proven, leaves the candidate in.
 
-use super::{ImportIndex, Made, ModuleRef, ResolveCandidate};
+use super::c_family::CFacts;
+use super::{ImportIndex, META_C_DECLARATION, META_C_INTERNAL, Made, ModuleRef, ResolveCandidate};
 use crate::index::call_graph::{CallEdge, CallKind};
 use crate::index::symbols::META_IN_TESTS;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +51,9 @@ pub struct RustFacts {
     above: HashMap<i64, HashSet<i64>>,
     roots: HashSet<i64>,
     modules: HashMap<i64, String>,
+    /// The marks of C and C++ (0868), which every loader of these facts reads
+    /// along.
+    pub(super) c: CFacts,
 }
 
 /// What stands around a place in a file.
@@ -184,6 +188,8 @@ impl RustFacts {
                     META_CALL_PARAMS,
                     META_CALL_MODULE,
                     META_MOD_FILE,
+                    META_C_DECLARATION,
+                    META_C_INTERNAL,
                 ]
                 .iter()
                 .any(|key| m.contains(key))
@@ -193,6 +199,7 @@ impl RustFacts {
             let Ok(metadata) = serde_json::from_str::<HashMap<String, String>>(metadata) else {
                 continue;
             };
+            facts.c.note(symbol_id, &metadata);
             if let Some(ways) = metadata.get(META_MOD_FILE) {
                 mods.push((file_id, name, ways.clone()));
             }

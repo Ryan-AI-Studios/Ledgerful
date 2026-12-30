@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in C and C++ a call now goes to the definition of a function, not to its declaration in a header. Before, such a call was `AMBIGUOUS`, so a changed function could miss its callers. A `static` function of another source file is no longer a target, and a change of a declaration alone names the callers. More callers can raise `riskLevel`. Run `ledgerful index --analyze-graph` to read the C and C++ files again and rebuild the call graph. Details in `docs/breaking.md` (0868).
+
 **Breaking:** in Go `cart.New()` is now a call of the function `New` of that package, found through `go.mod`, so a changed function names its callers and affected routes in other packages. Before, such calls were almost never linked. Links that Go does not have are gone, such as `len()` to a method `len`. Run `ledgerful index --analyze-graph` to rebuild the call graph. Details in `docs/breaking.md` (0863).
 
 **Breaking:** in Python `Kit.create()` on a class of the project is now a call of the method `create` of `Kit`, also for an imported class and as `kit.Kit.create()` with a module. Before, such a call often had no target or was `AMBIGUOUS`, so a changed method could miss its callers. More callers can raise `riskLevel`. Only a sure class and method count, and a call that was already linked keeps its target. Run `ledgerful index --analyze-graph` to rebuild the call graph. Details in `docs/breaking.md` (0850).

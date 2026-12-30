@@ -1,0 +1,207 @@
+//! What a C or C++ call can reach (0868): a function with internal linkage of
+//! another file is not its target, and of a declaration and a definition the
+//! definition is meant.
+//!
+//! A row without a mark is a definition with external linkage, as every row of
+//! an older index.
+
+use super::{Family, ResolveCandidate, ResolveInput, file_family};
+use miette::{IntoDiagnostic, Result};
+use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+
+/// The function is only declared here: there is no body.
+pub(crate) const META_C_DECLARATION: &str = "cDeclaration";
+/// `static` outside a class, or in an unnamed namespace.
+pub(crate) const META_C_INTERNAL: &str = "cInternal";
+
+/// `index_metadata` key and value that say the C and C++ rows carry these marks.
+pub(crate) const C_FACTS_KEY: &str = "c_facts";
+pub(crate) const C_FACTS: &str = "1";
+
+/// The binding with the source files that a file includes, one to a line.
+pub(crate) const INCLUDES_BINDING: &str = "#includes";
+
+/// The marks of the indexed C and C++ symbols.
+#[derive(Debug, Default)]
+pub(super) struct CFacts {
+    declarations: HashSet<i64>,
+    internal: HashSet<i64>,
+}
+
+impl CFacts {
+    pub(super) fn note(&mut self, symbol_id: i64, metadata: &HashMap<String, String>) {
+        if metadata.contains_key(META_C_DECLARATION) {
+            self.declarations.insert(symbol_id);
+        }
+        if metadata.contains_key(META_C_INTERNAL) {
+            self.internal.insert(symbol_id);
+        }
+    }
+}
+
+fn is_header(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["h", "hh", "hpp", "hxx", "h++"]
+                .iter()
+                .any(|header| extension.eq_ignore_ascii_case(header))
+        })
+}
+
+/// The qualified name, or the bare one of a function outside any type.
+fn own_name(c: &ResolveCandidate) -> &str {
+    if c.qualified_name.is_empty() {
+        &c.symbol_name
+    } else {
+        &c.qualified_name
+    }
+}
+
+/// Whether a definition of the name `defined` can be that of a declaration of
+/// the name `declared`: they agree, or the definition only adds what is around
+/// it. For `Widget.value` that is `ns.Widget.value`. For `add` it is `ns.add`,
+/// where `ns` is a namespace, and not the method `Widget.add`.
+fn defines(declared: &str, defined: &str, is_namespace: impl Fn(&str) -> bool) -> bool {
+    if declared == defined {
+        return true;
+    }
+    let Some(around) = defined
+        .strip_suffix(declared)
+        .and_then(|around| around.strip_suffix('.'))
+    else {
+        return false;
+    };
+    declared.contains('.') || is_namespace(around.rsplit('.').next().unwrap_or(around))
+}
+
+impl ResolveInput<'_> {
+    /// For a caller of the C family: leaves out what has internal linkage in
+    /// another file, and then the declarations whose definition remains.
+    pub(super) fn retain_c_targets(&self, matches: &mut Vec<&ResolveCandidate>) {
+        if self.family(self.caller_file_id) != Some(Family::C) {
+            return;
+        }
+        let Some(reach) = self.reach else {
+            return;
+        };
+        let facts = &reach.facts.c;
+        matches.retain(|c| {
+            !facts.internal.contains(&c.symbol_id)
+                || c.file_id == self.caller_file_id
+                || self.shares_internal(c.file_id)
+        });
+        let definitions: Vec<&str> = matches
+            .iter()
+            .filter(|c| !facts.declarations.contains(&c.symbol_id))
+            .map(|c| own_name(c))
+            .collect();
+        let is_namespace = |name: &str| {
+            let named = self.candidates_by_bare_name.get(name);
+            named
+                .into_iter()
+                .flatten()
+                .any(|c| c.symbol_kind == "Module" && self.family(c.file_id) == Some(Family::C))
+        };
+        // A declaration of something else, as of a library outside the project,
+        // stays: nothing says which of the two is called.
+        matches.retain(|c| {
+            !facts.declarations.contains(&c.symbol_id)
+                || !definitions
+                    .iter()
+                    .any(|defined| defines(own_name(c), defined, is_namespace))
+        });
+    }
+
+    /// Whether the calling file sees the internal functions of `file_id`: it is
+    /// a header, or the calling file includes it.
+    fn shares_internal(&self, file_id: i64) -> bool {
+        let Some(imports) = self.imports else {
+            return false;
+        };
+        let Some(path) = imports.index.path_of(file_id) else {
+            return false;
+        };
+        if is_header(path) {
+            return true;
+        }
+        let Some(included) = self.caller_bindings.get(INCLUDES_BINDING) else {
+            return false;
+        };
+        included.source_path.lines().any(|include| {
+            match imports.index.path_target(self.caller_file_id, include) {
+                Some(target) => target == file_id,
+                // Found through an include folder of the build.
+                None => path
+                    .strip_suffix(include)
+                    .is_some_and(|folder| folder.is_empty() || folder.ends_with('/')),
+            }
+        })
+    }
+}
+
+/// A declaration and a definition of the same function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CDefinition {
+    pub declaration: i64,
+    pub definition: i64,
+    /// Something calls or uses the definition, or it is an entry point.
+    pub used: bool,
+}
+
+/// Every pair of a declaration and a definition of its name, for the readers of
+/// a stored index. See [`defines`] for the names.
+pub(crate) fn c_definitions(conn: &Connection) -> Result<Vec<CDefinition>> {
+    let namespaces: HashSet<String> = conn
+        .prepare("SELECT DISTINCT symbol_name FROM project_symbols WHERE symbol_kind = 'Module'")
+        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
+        .into_diagnostic()?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT d.id, x.id, IFNULL(NULLIF(d.qualified_name, ''), d.symbol_name),
+                    IFNULL(NULLIF(x.qualified_name, ''), x.symbol_name),
+                    d.file_id, x.file_id, df.file_path, xf.file_path,
+                    instr(IFNULL(x.metadata, ''), '\"{META_C_INTERNAL}\"') > 0,
+                    IFNULL(x.entrypoint_kind, '') IN ('ENTRYPOINT', 'HANDLER', 'PUBLIC_API')
+                      OR EXISTS (SELECT 1 FROM structural_edges e WHERE e.callee_symbol_id = x.id)
+                      OR EXISTS (SELECT 1 FROM file_uses u WHERE u.callee_symbol_id = x.id)
+             FROM project_symbols d
+             JOIN project_files df ON df.id = d.file_id
+             JOIN project_symbols x ON x.symbol_name = d.symbol_name
+             JOIN project_files xf ON xf.id = x.file_id
+             WHERE instr(IFNULL(d.metadata, ''), '\"{META_C_DECLARATION}\"') > 0
+               AND instr(IFNULL(x.metadata, ''), '\"{META_C_DECLARATION}\"') = 0
+               AND x.symbol_kind IN ('Function', 'Method')"
+        ))
+        .into_diagnostic()?;
+    let mut rows = stmt.query([]).into_diagnostic()?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next().into_diagnostic()? {
+        let declared: String = row.get(2).into_diagnostic()?;
+        let defined: String = row.get(3).into_diagnostic()?;
+        let same_file =
+            row.get::<_, i64>(4).into_diagnostic()? == row.get::<_, i64>(5).into_diagnostic()?;
+        let declared_in: String = row.get(6).into_diagnostic()?;
+        let defined_in: String = row.get(7).into_diagnostic()?;
+        let internal: bool = row.get(8).into_diagnostic()?;
+        if !defines(&declared, &defined, |name| namespaces.contains(name))
+            || file_family(&declared_in) != Some(Family::C)
+            || file_family(&defined_in) != Some(Family::C)
+            || (internal && !same_file && !is_header(&defined_in))
+        {
+            continue;
+        }
+        found.push(CDefinition {
+            declaration: row.get(0).into_diagnostic()?,
+            definition: row.get(1).into_diagnostic()?,
+            used: row.get(9).into_diagnostic()?,
+        });
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+#[path = "c_family_tests.rs"]
+mod tests;

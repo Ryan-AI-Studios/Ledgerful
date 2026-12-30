@@ -1240,6 +1240,31 @@ written as `api.Checkout` in a route when several functions have that name (it i
 by name, as before); after a function is removed or renamed, a file that calls it only
 outside every function (its calls inside functions are found).
 
+## Declarations in C and C++ (0868)
+
+A header declares a function and a source file defines it. Both have a row, and a call
+goes to the definition.
+
+- **Declaration.** A function or method without a body: a prototype, an `extern` or a
+  forward `static` one, a method declared in its class, `= 0` and `= delete`.
+  `= default` and a body inside a class are definitions. A declaration and a definition
+  of one function in the same file are one row, a definition.
+- **Internal linkage.** `static` outside a class, or in an unnamed namespace. Such a
+  function of another file is no target, unless that file is a header or the calling file
+  includes it as a source file (`#include "impl.c"`).
+- **The choice.** A declaration is left out when its own definition is among the
+  candidates of the name: one with the same qualified name, or with an outer namespace
+  or type added. A declaration without its definition, as of a library outside the
+  project, stays. Then one candidate is the target, one in the calling file
+  wins, and several are `AMBIGUOUS`. Declarations alone are matched as before.
+- **A changed declaration.** `scan --impact` and `change-context` show the callers of
+  its definition when there is one.
+- **Dead code.** A declaration of a definition that is called is not listed.
+
+A plain call and `Widget::value()` are matched by the last name.
+Not followed: overloads by parameter types, macros, function pointers, templates,
+includes of includes, and which of two platform files is meant.
+
 ## Honesty ceiling (quantitative)
 
 Measured on a clean full index of this repo (mostly Rust), the realistic ceiling
