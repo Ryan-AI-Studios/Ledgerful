@@ -74,6 +74,7 @@ mod cli_index_full_history;
 mod cli_index_options;
 mod cli_index_repair;
 mod cli_init;
+mod cli_inline_handlers;
 mod cli_inline_modules;
 mod cli_intent_demo;
 mod cli_json_list_envelope;

@@ -254,22 +254,19 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
     let storage = StorageManager::open_read_only(&layout)?;
     let conn = storage.get_connection();
 
-    // --changed: uncapped match keys from shared affected-flows library
-    // (handler symbol / impl file / registration file). Report payloads still
-    // apply FLOWS_CAP; the filter must not inherit that truncate.
-    // JSON keys stay non-breaking; only which rows appear widens vs the old
-    // registration-file-only filter.
+    // --changed: uncapped match keys from shared affected-flows library, with
+    // the same blast radius and matches as change-context. Report payloads
+    // still apply FLOWS_CAP; the filter must not inherit that truncate.
+    // JSON keys stay non-breaking.
     //
-    // endpoints --changed is a route-map filter on the working-tree diff (local
-    // symbols via map_snapshot_to_packet), NOT full blast-radius impact.
-    // P4–P5 blast edges are dropped intentionally (`blast_radius: None`).
-    // No execute_impact_silent / federation / cache rewrite (0146).
+    // This is a route-map filter on the working-tree diff, not a full impact
+    // run: no execute_impact_silent / federation / cache rewrite (0146).
     let matched_route_keys: Option<std::collections::HashSet<(String, String)>> = if args.changed {
         use crate::git::RepoSnapshot;
         use crate::git::repo::{get_head_info, open_repo};
         use crate::git::status::collect_changed_files_for_filter;
         use crate::impact::enrichment::affected_flows::{
-            AffectedFlowsOpts, match_affected_route_keys,
+            AffectedFlowsOpts, attach_route_blast, match_affected_route_keys,
         };
         use crate::impact::orchestrator::map_snapshot_to_packet;
 
@@ -287,16 +284,17 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
                 is_clean: false,
                 changes: wt_changes,
             };
-            // Symbol extract only — no orchestrator.run / federation / persist.
-            let packet = map_snapshot_to_packet(snapshot, layout.root.as_std_path())?;
+            // No orchestrator.run / federation / persist.
+            let mut packet = map_snapshot_to_packet(snapshot, layout.root.as_std_path())?;
+            let config = crate::config::load::load_config_or_default_warn(&layout);
+            attach_route_blast(conn, layout.root.as_std_path(), &config, &mut packet);
             let opts = AffectedFlowsOpts {
                 head_hash: packet.head_hash.clone(),
             };
             // Non-available statuses (empty_map / missing_table / no_change_seeds)
             // → empty set (honest empty --changed). Matcher Err (true failures)
             // propagates so we never claim "no endpoints changed" after a fault.
-            let set =
-                match_affected_route_keys(conn, &packet.changes, None /* blast */, &opts)?;
+            let set = match_affected_route_keys(conn, &packet, &opts)?;
             Some(set)
         }
     } else {

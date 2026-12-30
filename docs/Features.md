@@ -89,7 +89,9 @@ Understand the "blast radius" of any change before it is committed.
         `kind: observabilityDiff` with relative `sourceFile`.
     *   **Affected HTTP flows (0118)**: Change-set `affectedFlows` over indexed route
         registrations (handler symbol / impl file / registration file / optional blast
-        edges). Surfaces: impact, change-context, `scan --pr`, and
+        edges). A TypeScript or JavaScript handler written in place is listed as
+        `inline_handler` when its text calls an edited function or a caller of one
+        (0857). Surfaces: impact, change-context, `scan --pr`, and
         `endpoints --changed` (shared match library; report samples cap at 20,
         filter keys uncapped). Frameworks: Axum/Actix/Rocket, Gin/`net/http`,
         Express/Fastify, FastAPI/Flask — **route map, not** CRG call-chain traces.

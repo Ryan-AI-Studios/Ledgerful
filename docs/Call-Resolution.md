@@ -1388,6 +1388,15 @@ impl file, registration file, and optionally blast **`edges`** — never bare
 `must_touch_*` name sets). `endpoints --changed` uses the **same match library**
 with an **uncapped** key set (report payloads still cap sample `flows` at 20).
 
+A TypeScript or JavaScript handler written in place has no symbol. It is matched
+(`inline_handler`, 0857) when its text calls a name that the registration file
+gives to an edited function, or to a function that reaches one within the blast
+depth: a use outside functions (`file_uses`) or a call edge that starts in that
+file. Strings, comments, longer names and methods of other objects do not match.
+The index keeps one name for each file and function, so a file that calls the
+same function as `greet()` and `hi()` is matched by one of the two. Constructors
+(`new N()`) and tags (`<N />`) do not count.
+
 | In scope | Out of scope |
 |----------|--------------|
 | Indexed route method + path + handler + framework | CRG-style multi-hop **execution-path** / call-chain flows |
