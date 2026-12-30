@@ -178,3 +178,34 @@ fn node_refusal_names_no_index_command() {
     assert!(stdout.contains("mode = \"explicit\""), "next: {stdout}");
     assert!(!stdout.contains("ledgerful index"), "{stdout}");
 }
+
+/// This refusal comes before the planners, from the files on disk.
+#[test]
+fn a_changed_file_that_python_code_reads_names_no_index_command() {
+    let tmp = tempdir().expect("tempdir");
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"x\"\nversion = \"0\"\n",
+    )
+    .expect("write pyproject.toml");
+    fs::create_dir(root.join("templates")).expect("create templates");
+    fs::write(root.join("templates/message.txt"), "hi\n").expect("write message.txt");
+    fs::write(
+        root.join("app.py"),
+        "text = open(\"templates/message.txt\").read()\n",
+    )
+    .expect("write app.py");
+    git_add_and_commit(&root, "base");
+    let (stdout, stderr, code) = run(&root, &["init"]);
+    assert_eq!(code, 0, "init failed: {stdout}\n{stderr}");
+    fs::write(root.join("templates/message.txt"), "hello\n").expect("change message.txt");
+
+    let (stdout, stderr, code) = run(&root, &["verify", "--scope", "fast"]);
+
+    assert_eq!(code, 1, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("non-Rust embedded read"), "{stdout}");
+    assert!(stdout.contains("mode = \"explicit\""), "next: {stdout}");
+    assert!(!stdout.contains("ledgerful index"), "{stdout}");
+}

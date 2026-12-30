@@ -29,11 +29,16 @@ const OWN_CHECKS_NEXT: &str = r#"Next: ledgerful verify --scope full
 
 /// The "Next:" text for a fallback reason that names own checks as the remedy:
 /// a project without a planner, and every refusal of the Deno, Python, Go and
-/// Node planners. None of them reads the index.
+/// Node planners. The refusal for a file that Python, Go or script code reads
+/// comes before them and gets it too. None of them reads the index.
 pub(super) fn own_checks_next(reason: &str) -> Option<&'static str> {
-    reason
-        .contains(own_checks_remedy!())
-        .then_some(OWN_CHECKS_NEXT)
+    [
+        own_checks_remedy!(),
+        super::non_rust_embed::NON_RUST_EMBEDDED,
+    ]
+    .iter()
+    .any(|marker| reason.contains(marker))
+    .then_some(OWN_CHECKS_NEXT)
 }
 
 /// Which ecosystem plans a fast run on the mapped-source path.

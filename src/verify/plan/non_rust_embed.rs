@@ -12,6 +12,10 @@ use std::path::Path;
 
 const SCAN_EXTS: &[&str] = &["cjs", "go", "js", "jsx", "mjs", "py", "ts", "tsx"];
 
+/// In every reason that [`decide_non_rust`] refuses with. The lookup reads the
+/// files on disk, never the index.
+pub(super) const NON_RUST_EMBEDDED: &str = "non-Rust embedded";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NonRustPresence {
     Present,
@@ -90,7 +94,7 @@ pub(crate) fn decide_non_rust(
                             return apply_bound(
                                 &kept,
                                 &format!(
-                                    "non-Rust embedded scan bound exceeded: {rel}: oversized (file ceiling {MAX_OVERSIZED_INSPECT_BYTES}; max {MAX_OVERSIZED_FILES} oversized files / {MAX_STREAMED_BYTES} streamed bytes)"
+                                    "{NON_RUST_EMBEDDED} scan bound exceeded: {rel}: oversized (file ceiling {MAX_OVERSIZED_INSPECT_BYTES}; max {MAX_OVERSIZED_FILES} oversized files / {MAX_STREAMED_BYTES} streamed bytes)"
                                 ),
                                 &is_cheap,
                             );
@@ -159,7 +163,7 @@ fn read_error_decision(errors: &BTreeSet<String>) -> EmbeddedDecision {
         .map(String::as_str)
         .unwrap_or("unknown: unreadable");
     decision.refuse = Some(format!(
-        "non-Rust embedded scan could not read or lex {} file(s) (first: {first})",
+        "{NON_RUST_EMBEDDED} scan could not read or lex {} file(s) (first: {first})",
         errors.len()
     ));
     decision
@@ -215,7 +219,7 @@ fn walk_sources(root: &Path) -> Walk {
     for (seen, entry) in super::embedded::pinned_walk(root).build().enumerate() {
         if seen >= MAX_WALK_ENTRIES {
             return Walk::Bound(format!(
-                "non-Rust embedded scan bound exceeded: {MAX_WALK_ENTRIES} walk entries"
+                "{NON_RUST_EMBEDDED} scan bound exceeded: {MAX_WALK_ENTRIES} walk entries"
             ));
         }
         let entry = match entry {
@@ -235,7 +239,7 @@ fn walk_sources(root: &Path) -> Walk {
         files.push(rel);
         if files.len() > MAX_FILES_SCANNED {
             return Walk::Bound(format!(
-                "non-Rust embedded scan bound exceeded: {} source files (max {MAX_FILES_SCANNED})",
+                "{NON_RUST_EMBEDDED} scan bound exceeded: {} source files (max {MAX_FILES_SCANNED})",
                 files.len()
             ));
         }
@@ -245,7 +249,7 @@ fn walk_sources(root: &Path) -> Walk {
             total_bytes = total_bytes.saturating_add(meta.len());
             if total_bytes > MAX_TOTAL_BYTES {
                 return Walk::Bound(format!(
-                    "non-Rust embedded scan bound exceeded: {total_bytes} lexed bytes (max {MAX_TOTAL_BYTES})"
+                    "{NON_RUST_EMBEDDED} scan bound exceeded: {total_bytes} lexed bytes (max {MAX_TOTAL_BYTES})"
                 ));
             }
         }
@@ -349,7 +353,7 @@ fn assemble(candidates: &[String], files: &[FileFacts]) -> EmbeddedDecision {
     for file in files {
         for hit in &file.direct {
             reasons.insert(format!(
-                "{}: non-Rust embedded read ({}: {})",
+                "{}: {NON_RUST_EMBEDDED} read ({}: {})",
                 hit.candidate, file.rel, hit.form
             ));
         }
@@ -365,7 +369,7 @@ fn assemble(candidates: &[String], files: &[FileFacts]) -> EmbeddedDecision {
                         for candidate in candidates {
                             if literal_matches(&call_file.rel, literal, candidate) {
                                 reasons.insert(format!(
-                                    "{candidate}: non-Rust embedded read ({}: {})",
+                                    "{candidate}: {NON_RUST_EMBEDDED} read ({}: {})",
                                     call_file.rel, def.form
                                 ));
                             }
