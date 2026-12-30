@@ -67,6 +67,11 @@ impl<'c> ScriptClasses<'c> {
         Some(Self(Classes::read(root, content, &written)))
     }
 
+    /// See [`Classes::above`].
+    pub(crate) fn above(&self, at: usize) -> Vec<usize> {
+        self.0.above(at)
+    }
+
     /// See [`Classes::mark_of`].
     pub(crate) fn mark_of(&self, at: usize, name: &str) -> Option<String> {
         self.0.mark_of(at, name)

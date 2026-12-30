@@ -488,8 +488,9 @@ pub(crate) fn around_call<'w>(
 
 /// The target of a call. A method that is called on an object goes to that of
 /// the object's class when nothing else links it, and Python's `Kit().run()`,
-/// whose callee is `run` alone, goes there first (0845). In doubt the call stays
-/// as the other rules leave it.
+/// whose callee is `run` alone, goes there first (0845), as does any other callee
+/// of one name, such as that of `this.repo?.run()` (0847). In doubt the call
+/// stays as the other rules leave it.
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let bare = !call.callee_name.contains('.');
     if bare && let Some(found) = resolve_made(&input) {
