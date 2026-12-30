@@ -6,8 +6,8 @@
 
 use super::c_family::CFacts;
 use super::{
-    ImportIndex, META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE, Made, ModuleRef,
-    ResolveCandidate,
+    ImportIndex, META_C_DECLARATION, META_C_INTERNAL, META_C_OUTSIDE, META_C_SCOPE, Made,
+    ModuleRef, ResolveCandidate,
 };
 use crate::index::call_graph::{CallEdge, CallKind};
 use crate::index::symbols::META_IN_TESTS;
@@ -198,6 +198,7 @@ impl RustFacts {
                     META_C_DECLARATION,
                     META_C_INTERNAL,
                     META_C_SCOPE,
+                    META_C_OUTSIDE,
                 ]
                 .iter()
                 .any(|key| m.contains(key))
