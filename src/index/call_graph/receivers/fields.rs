@@ -208,26 +208,28 @@ fn identifier(word: &str) -> bool {
         && word != "None"
 }
 
-/// The class that a written type of Python names: `Kit`, also as a string, in
-/// `Kit | None`, `None | Kit` and `Optional[Kit]`. Nothing for any other form.
+/// A written type of Python without the quotes around it.
+fn unquoted(written: &str) -> &str {
+    let written = written.trim();
+    ['"', '\'']
+        .into_iter()
+        .find_map(|quote| written.strip_prefix(quote)?.strip_suffix(quote))
+        .map_or(written, str::trim)
+}
+
+/// The class that a written type of Python names: `Kit`, `Kit | None`,
+/// `None | Kit` and `Optional[Kit]`, as a whole or the name in it also as a
+/// string. Nothing for any other form.
 fn python_type(written: &str) -> Option<&str> {
-    let mut written = written.trim();
-    for quote in ['"', '\''] {
-        if let Some(inner) = written
-            .strip_prefix(quote)
-            .and_then(|rest| rest.strip_suffix(quote))
-        {
-            written = inner.trim();
-            break;
-        }
-    }
-    if let Some(inner) = written
+    let written = unquoted(written);
+    let optional = written.strip_prefix("typing.").unwrap_or(written);
+    if let Some(inner) = optional
         .strip_prefix("Optional[")
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        return Some(inner.trim()).filter(|name| identifier(name));
+        return Some(unquoted(inner)).filter(|name| identifier(name));
     }
-    let mut parts = written.split('|').map(str::trim);
+    let mut parts = written.split('|').map(unquoted);
     let name = match (parts.next(), parts.next(), parts.next()) {
         (Some(one), None, _) => one,
         (Some("None"), Some(other), None) | (Some(other), Some("None"), None) => other,
@@ -621,9 +623,6 @@ pub(super) fn script_parameters(walk: &mut Walk<'_>, node: Node, inside: usize) 
     let Some(parameters) = node.child_by_field_name("parameters") else {
         return;
     };
-    let body = node
-        .child_by_field_name("body")
-        .map_or_else(|| node.start_byte(), |body| body.start_byte());
     for parameter in parts(parameters) {
         let (Some(name), Some(written)) = (
             parameter.child_by_field_name("pattern"),
@@ -639,7 +638,8 @@ pub(super) fn script_parameters(walk: &mut Walk<'_>, node: Node, inside: usize) 
                 class,
                 at: node.start_byte(),
                 made_at,
-                after: body,
+                // The default of a later parameter sees it.
+                after: parameter.end_byte(),
                 source: Source::Parameter,
                 or_type: None,
             };
@@ -1357,6 +1357,10 @@ mod tests {
             "def f(kit: \"Kit\"):\n    def g():\n        ~kit.run()\n",
             "kit: Kit = make()\n~kit.run()\n",
             "def f():\n    kit: Optional[Kit] = x.get()\n    ~kit.run()\n",
+            "def f(kit: Optional[\"Kit\"] = None):\n    ~kit.run()\n",
+            "def f(kit: typing.Optional['Kit']):\n    ~kit.run()\n",
+            "def f(kit: \"Optional[Kit]\"):\n    ~kit.run()\n",
+            "def f(kit: \"Kit\" | None):\n    ~kit.run()\n",
             "if TYPE_CHECKING:\n    from other import Kit\ndef f(kit: Kit):\n    ~kit.run()\n",
             "def f[T: Kit](kit: Kit, x: T):\n    ~kit.run()\n",
         ]);
@@ -1367,6 +1371,8 @@ mod tests {
             "def f(kit: Kit):\n    def g(kit):\n        ~kit.run()\n",
             "def f(*kit: Kit):\n    ~kit.run()\n",
             "def f(kit: type[Kit]):\n    ~kit.run()\n",
+            "def f(kit: Optional[\"list[Kit]\"]):\n    ~kit.run()\n",
+            "def f(kit: \"Kit\" | \"Other\"):\n    ~kit.run()\n",
             "def f[Kit](kit: Kit):\n    ~kit.run()\n",
             "class Box[Kit]:\n    def f(self, kit: Kit):\n        ~kit.run()\n",
             "def f[T, Kit: Other](kit: Kit):\n    ~kit.run()\n",
@@ -1479,6 +1485,9 @@ mod tests {
         let typed = ts(&[
             "function f(kit: Kit) { ~kit.run(); }",
             "function f(kit?: Kit) { ~kit?.run(); }",
+            "function f(kit: Kit, x = ~kit.run()) {}",
+            "const f = (kit: Kit, x = ~kit.run()) => x;",
+            "class A { constructor(private kit: Kit, x = ~kit.run()) {} }",
             "function f(kit: Kit | null = null) { ~kit!.run(); }",
             "const f = (kit: Kit) => { kit = other; return () => ~kit.run(); };",
             "const kit: Kit = make();\n~kit.run();",
@@ -1487,6 +1496,7 @@ mod tests {
         let not = ts(&[
             "let kit: Kit = make();\nkit = other;\n~kit.run();",
             "function f(kit: Kit) { const kit = x; ~kit.run(); }",
+            "function f(x = ~kit.run(), kit: Kit) {}",
             "function f(kit: Kit) { { let kit; ~kit.run(); } }",
             "function f(kit: Kit) { return (kit) => ~kit.run(); }",
             "function f<Kit>(kit: Kit) { ~kit.run(); }",

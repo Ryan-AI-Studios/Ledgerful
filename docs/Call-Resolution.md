@@ -476,8 +476,8 @@ nothing. A subclass that binds the field to another class does not matter.
 
 **A typed parameter** also counts in nested functions that do not bind the name. In Python the
 function binds the name nowhere else. In TypeScript a later assignment is allowed, as the
-compiler checks it. A default value in front of the body does not see the parameter. Calls
-through `?.` and `!` count.
+compiler checks it. The default value of a later parameter sees the parameter in TypeScript, and
+not in Python. Calls through `?.` and `!` count.
 
 **A typed variable.** `const kit: Kit = make()` and `kit: Kit = make()` use the written type.
 A construction (`new Kit()`, `Kit()`) says the class itself. In Python a call of a name that
@@ -485,7 +485,8 @@ starts with a lowercase letter is tried as a construction first, and the type is
 gives no method.
 
 **Forms of a type.** A plain class name. In Python also as a string, `Kit | None`,
-`None | Kit` and `Optional[Kit]`. In TypeScript also `Kit | null` and `Kit | undefined`. Every
+`None | Kit` and `Optional[Kit]`
+(also `typing.Optional[Kit]`), with the name in quotes or not. In TypeScript also `Kit | null` and `Kit | undefined`. Every
 other form gives nothing, such as `list[Kit]`, `Repo<User>`, `Partial<Kit>`, `Kit | Other`,
 `typeof Kit` or a qualified name. A type parameter of the name hides the class, and so does a
 TypeScript `type` or `interface` of the name that is declared inside a block.

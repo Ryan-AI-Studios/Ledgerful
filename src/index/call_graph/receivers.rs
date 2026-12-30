@@ -662,7 +662,7 @@ impl<'c> Scopes<'c> {
                     && bound.lifted_other.is_none();
                 // In the same run of the code, the object is made first.
                 let before = in_function || made.at < at;
-                // A default value of a parameter does not see it.
+                // The default of an earlier parameter does not see it, in Python no default.
                 return (only && before && at >= made.after).then_some(*made);
             }
             in_function |= scope.runs_later(at);
