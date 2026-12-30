@@ -157,5 +157,39 @@ fn a_database_of_a_newer_release_is_named_and_left_alone() {
     assert!(!ok);
     assert!(stderr.contains("newer Ledgerful"), "{stderr}");
     assert!(stderr.contains(&newer.to_string()), "{stderr}");
+    let help = "help: Update this Ledgerful, or run the newer one. The database is unchanged.";
+    assert!(stderr.contains(help), "{stderr}");
+    assert!(!stderr.contains("were not checked"), "{stderr}");
+
+    // As the commit hook calls it.
+    let gate = [
+        "ledger",
+        "status",
+        "--compact",
+        "--exit-code",
+        "--verify-signatures",
+    ];
+    let (ok, stderr) = run(tmp.path(), &gate);
+    assert!(!ok);
+    assert!(stderr.contains(help), "{stderr}");
+    assert!(
+        stderr.contains("pending transactions and drift were not checked"),
+        "{stderr}"
+    );
     assert_eq!(version(&db), newer);
+}
+
+#[test]
+fn a_failed_command_says_what_to_do() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ok, stderr) = run(tmp.path(), &["scan"]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("Failed to discover git repository"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("help: Ensure the directory is within a git repository."),
+        "{stderr}"
+    );
 }
