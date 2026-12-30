@@ -526,7 +526,7 @@ impl ImportIndex {
 
     /// The one file that a script means by `module`: a relative path, or an
     /// alias that starts with `@/`, `~/` or `#/` (0803).
-    pub(super) fn script_module(&self, file_id: i64, module: &str) -> Option<i64> {
+    pub(crate) fn script_module(&self, file_id: i64, module: &str) -> Option<i64> {
         if module.starts_with('.') {
             return self.script_files(file_id, module).first().copied();
         }

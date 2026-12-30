@@ -34,6 +34,9 @@ pub(crate) struct RemovedCallers {
     /// The files that lost them.
     pub(super) files: BTreeSet<String>,
     pub(super) edges: Vec<RawEdge>,
+    /// (registration file, name) for each removed function that a file with a
+    /// handler written in place still imports: see [`removed_imports`].
+    pub(crate) imports: BTreeSet<(String, String)>,
 }
 
 /// A removed function.
@@ -335,12 +338,95 @@ pub(crate) fn find(
             (Target::id(index), callee)
         })
         .collect();
+    let imports = removed_imports(conn, project_root, packet, &paths, &targets)?;
     Ok(RemovedCallers {
         ids,
         callees,
         files,
         edges,
+        imports,
     })
+}
+
+/// The names by which the files with a handler written in place import a removed
+/// script function: the alias, or `u.name` for a whole module `u`. A call
+/// outside any function has no edge, and a newer index has no `file_uses` row
+/// for a function that is gone. A name that the file of the function still has
+/// is not listed. A default import does not say which name it takes.
+fn removed_imports(
+    conn: &Connection,
+    project_root: &Path,
+    packet: &ImpactPacket,
+    paths: &HashMap<i64, String>,
+    targets: &[Target],
+) -> Result<BTreeSet<(String, String)>> {
+    let mut found = BTreeSet::new();
+    let gone: Vec<&Target> = targets
+        .iter()
+        .filter(|target| !target.method && target.family == Some(Family::Script))
+        .collect();
+    if gone.is_empty() {
+        return Ok(found);
+    }
+    // A store without routes has no such file.
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT DISTINCT handler_file_id FROM api_routes
+         WHERE handler_symbol_id IS NULL AND handler_symbol_name = 'anonymous'",
+    ) else {
+        return Ok(found);
+    };
+    let files = stmt
+        .query_map([], |row| row.get::<_, i64>(0))
+        .into_diagnostic()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .into_diagnostic()?;
+    if files.is_empty() {
+        return Ok(found);
+    }
+    let imports = ImportIndex::new(
+        project_root,
+        paths.iter().map(|(id, path)| (*id, path.as_str())),
+    );
+    let bindings = load_all_file_bindings(conn)?;
+    let mut current = CurrentSources::new(project_root, packet);
+    for file_id in files {
+        let Some(file) = paths.get(&file_id) else {
+            continue;
+        };
+        for (bound, binding) in bindings.get(&file_id).into_iter().flatten() {
+            let source = binding.source_path.as_str();
+            let (module, member) = match source.split_once('#') {
+                Some((module, member)) => (module, Some(member)),
+                None => (source, None),
+            };
+            // `import * as u` or `const u = require(..)`.
+            let whole = member.is_none()
+                && (binding.binding_kind == "import_namespace" || binding.binding_kind == ASSIGNED);
+            if member.is_none() && !whole {
+                continue;
+            }
+            let Some(from) = imports.script_module(file_id, module) else {
+                continue;
+            };
+            for target in &gone {
+                if !target.files.contains(&from) || member.is_some_and(|m| m != target.name) {
+                    continue;
+                }
+                let private = [&target.path, &target.new_path]
+                    .iter()
+                    .any(|of| sees_private(Family::Script, file, of));
+                if current.still_has(&target.new_path, Family::Script, &target.name, private) {
+                    continue;
+                }
+                let written = match member {
+                    Some(_) => bound.clone(),
+                    None => format!("{bound}.{}", target.name),
+                };
+                found.insert((file.clone(), written));
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {

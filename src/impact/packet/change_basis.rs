@@ -53,6 +53,9 @@ pub struct ChangeBasis {
     pub callers_searched: bool,
     /// Files that use one of `callees` outside any function.
     pub file_users: BTreeSet<(PathBuf, i64)>,
+    /// (file, name) by which a file with a route handler written in place
+    /// imports a function that is gone.
+    pub removed_imports: BTreeSet<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
