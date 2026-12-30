@@ -920,7 +920,8 @@ pub(crate) fn attach_route_blast(
                 fanout_per_hop: config.impact.blast_fanout_per_hop,
                 total_edges: config.impact.blast_total_edges,
             },
-            &BlastAugment::live(config.verify.effective_process_policy()),
+            // Its notes are not used here, so no program is asked for them.
+            &BlastAugment::silent(),
         )
     });
     match blast {

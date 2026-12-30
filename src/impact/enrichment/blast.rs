@@ -60,7 +60,8 @@ impl Default for BlastCaps {
 
 /// How empty-edge blast notes observe optional SCIP indexers.
 ///
-/// `silent` and `fixed` stay inside unit tests. Production passes `live`.
+/// `fixed` stays inside unit tests. Production passes `live`, or `silent` where
+/// the notes are not shown.
 #[derive(Debug, Clone)]
 pub struct BlastAugment {
     mode: BlastAugmentMode,
@@ -81,7 +82,7 @@ struct FixedProbe {
 }
 
 impl BlastAugment {
-    /// Add no capability sentences. Existing blast fixtures pass this.
+    /// Add no capability sentences.
     pub fn silent() -> Self {
         Self {
             mode: BlastAugmentMode::Silent,

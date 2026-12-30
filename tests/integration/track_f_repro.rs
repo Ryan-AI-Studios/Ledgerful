@@ -126,7 +126,7 @@ fn main() { let app = Router::new().route(\"/\", get(handler)); }
 /// B2.1 / 0146 P2-2: dirty working-tree path for `endpoints --changed`.
 ///
 /// Production wires non-empty git status → RepoSnapshot → map_snapshot_to_packet
-/// (symbol extract only) → match_affected_route_keys(..., blast None). Existing
+/// → attach_route_blast → match_affected_route_keys. Existing
 /// tests only covered the clean CleanDiff short-circuit and hand-built HashSet
 /// filtering. This hermetic e2e dirties a real indexed Axum registration file
 /// and asserts the route still appears via the production CLI.
