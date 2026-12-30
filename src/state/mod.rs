@@ -59,6 +59,10 @@ pub enum StateError {
         source: std::io::Error,
     },
 
+    #[error("Ledgerful is not set up in this project: there is no database at {path}.")]
+    #[diagnostic(code(state::not_set_up), help("Run `ledgerful init` in this project."))]
+    NotSetUp { path: String },
+
     #[error("Storage error: {0}")]
     Storage(String),
 

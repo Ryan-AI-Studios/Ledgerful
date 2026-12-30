@@ -34,6 +34,7 @@ pub(crate) fn execute_mcp_server_from(proposal_cwd: &std::path::Path) -> miette:
             tracing_subscriber::EnvFilter::from_default_env()
                 .add_directive(tracing::Level::INFO.into()),
         )
+        .with_ansi(crate::output::log_format::LogFormat::detect(true).ansi)
         .try_init();
 
     server::run_server_from(proposal_cwd)

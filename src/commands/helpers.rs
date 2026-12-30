@@ -8,6 +8,15 @@ pub use crate::state::layout::{
     resolve_state_dir, resolve_state_dir_override,
 };
 
+/// Put `context` before an error and keep its help, which is lost when the
+/// error is only formatted into a new message.
+pub(crate) fn with_context_and_help(context: &str, error: &miette::Report) -> miette::Report {
+    match error.help() {
+        Some(help) => miette::miette!(help = help.to_string(), "{context}: {error}"),
+        None => miette::miette!("{context}: {error}"),
+    }
+}
+
 pub fn load_ledger_config(layout: &Layout) -> Result<Config> {
     load_config(layout)
 }

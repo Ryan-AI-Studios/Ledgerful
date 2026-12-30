@@ -312,8 +312,9 @@ pub fn execute_review(
     timeout: Option<u64>,
     include_mentions: bool,
 ) -> Result<()> {
-    let layout = crate::commands::helpers::get_layout()
-        .map_err(|e| miette::miette!("review: layout unavailable: {e}"))?;
+    let layout = crate::commands::helpers::get_layout().map_err(|e| {
+        crate::commands::helpers::with_context_and_help("review: layout unavailable", &e)
+    })?;
     let mut config = crate::config::load::load_config_or_default_warn(&layout);
     crate::impact::budget::apply_resolved_history_budget(&mut config, None);
     let work_dir = layout.root.as_std_path().to_path_buf();

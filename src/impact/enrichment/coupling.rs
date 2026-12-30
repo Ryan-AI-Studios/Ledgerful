@@ -1,3 +1,4 @@
+use crate::git::GitError;
 use crate::git::repo::open_repo;
 use crate::impact::enrichment::affected_flows::{
     AffectedFlowsOpts, AffectedFlowsReport, compute_packet_affected_flows,
@@ -299,6 +300,10 @@ impl CouplingProvider {
                 packet.temporal_couplings_audit = audit_couplings;
                 packet.discarded_tree_paths = discarded;
             }
+            // A young project, not a failure.
+            Err(GitError::InsufficientHistory { found, required }) => {
+                context.add_warning(short_history_note(found, required));
+            }
             Err(e) => {
                 warn!("Temporal analysis failed: {e}");
                 context.add_warning(format!("Temporal analysis failed: {e}"));
@@ -306,6 +311,22 @@ impl CouplingProvider {
         }
 
         Ok(())
+    }
+}
+
+const SHORT_HISTORY_NOTE: &str = "Temporal analysis not run:";
+
+/// Said when the history is below the minimum of the temporal analysis.
+pub(crate) fn short_history_note(found: usize, required: usize) -> String {
+    let commits = if found == 1 { "commit" } else { "commits" };
+    format!("{SHORT_HISTORY_NOTE} found {found} {commits}, need at least {required}.")
+}
+
+/// Human output says on standard error that the analysis is missing. JSON
+/// output has the note among its warnings.
+pub(crate) fn print_short_history_note(warnings: &[String]) {
+    if let Some(note) = warnings.iter().find(|w| w.starts_with(SHORT_HISTORY_NOTE)) {
+        eprintln!("{note}");
     }
 }
 

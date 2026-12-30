@@ -1,6 +1,7 @@
 //! Soft-open storage for change-context (CLI + MCP).
 
 use super::packet::NotReadyErrorClass;
+use crate::state::StateError;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 
@@ -22,6 +23,11 @@ pub(crate) fn storage_unavailable_reason(
 /// mention `PRAGMA user_version` (schema probe). Prefer PermissionDenied over
 /// SchemaStale when both could match — never advise migration for pure RO open fail.
 pub(crate) fn classify_storage_error(err: &miette::Report, db_exists: bool) -> NotReadyErrorClass {
+    // By type first: the path in the text could match a rule below.
+    if let Some(StateError::NotSetUp { .. }) = err.downcast_ref::<StateError>() {
+        return NotReadyErrorClass::MissingDb;
+    }
+
     let s = format!("{err}").to_ascii_lowercase();
 
     // Permission / pure-RO open failures first (before schema keyword scan).

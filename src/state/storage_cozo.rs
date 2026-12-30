@@ -23,6 +23,10 @@ pub const GRAPH_REFRESH_COMMAND: &str = "ledgerful index --incremental --analyze
 // `cozo_meta`, not the schema version: an older release must still open the store.
 const BUILD_UNFINISHED: &str =
     "?[value] := *cozo_meta{key: \"graph_build\", value}, value != \"complete\"";
+const BUILD_RECORDED: &str = "?[value] := *cozo_meta{key: \"graph_build\", value}";
+// A graph of a release that did not record its builds has symbol nodes.
+const ANY_SYMBOL: &str = "?[id] := *node{id}, id >= \"urn:ledgerful:symbol:\", \
+     id < \"urn:ledgerful:symbol;\" :limit 1";
 // A symbol or test node without `qualified_name` has the id of an older release.
 const OLD_SYMBOL_IDS: &str = "?[id] := *node{id, metadata}, id >= \"urn:ledgerful:symbol:\", \
      id < \"urn:ledgerful:symbol;\", is_null(maybe_get(metadata, \"qualified_name\"))\n\
@@ -553,6 +557,20 @@ impl CozoStorage {
         );
         self.run_script(&script)?;
         Ok(())
+    }
+
+    /// What to say when no build of the code graph is recorded or visible.
+    /// `None` also when the store cannot tell.
+    pub fn graph_not_built_notice(&self) -> Option<String> {
+        let none_found = |script: &str| {
+            self.run_script_with_params(script, Default::default(), ScriptMutability::Immutable)
+                .is_ok_and(|res| res.rows.is_empty())
+        };
+        (none_found(BUILD_RECORDED) && none_found(ANY_SYMBOL)).then(|| {
+            "The call graph has not been built for this project. \
+             Run `ledgerful index --analyze-graph`."
+                .to_string()
+        })
     }
 
     /// Why the symbols of the stored graph cannot be trusted, and the command

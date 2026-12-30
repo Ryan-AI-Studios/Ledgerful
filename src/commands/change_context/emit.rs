@@ -9,6 +9,7 @@ pub(crate) fn emit_packet(packet: &ChangeContextPacket, json: bool) -> Result<()
             .map_err(|e| miette::miette!("Failed to serialize change-context: {e}"))?;
         println!("{out}");
     } else {
+        crate::impact::enrichment::coupling::print_short_history_note(&packet.analysis_warnings);
         print_human(packet);
     }
     Ok(())

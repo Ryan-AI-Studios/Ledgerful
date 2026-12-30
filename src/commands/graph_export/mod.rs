@@ -51,7 +51,11 @@ pub fn execute_graph_export(
         write_stdout(&rendered.body)?;
     }
     write_stderr(&report)?;
-    if let Some(notice) = cozo.graph_refresh_notice() {
+    // The two exclude each other: one needs a recorded build or symbols.
+    if let Some(notice) = cozo
+        .graph_refresh_notice()
+        .or_else(|| cozo.graph_not_built_notice())
+    {
         write_stderr(&format!("{notice}\n"))?;
     }
     Ok(())

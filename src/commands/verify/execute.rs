@@ -17,7 +17,7 @@ use crate::verify::engine::{VerificationContext, VerifyEngine};
 use crate::verify::plan::{
     VerificationPlan, VerificationStep, VerifyScope, build_plan_from_config,
 };
-use crate::verify::predictor::OutcomePredictor;
+use crate::verify::predictor::{OutcomePredictor, log_unprinted};
 use crate::verify::results::{VerificationReport, VerificationResult};
 use crate::verify::run_coverage::RunCoverage;
 use crate::verify::selection_evidence::{
@@ -287,7 +287,7 @@ fn execute_verify_inner(
                 if !no_predict {
                     let warning =
                         format!("Prediction disabled: failed to initialize SQLite storage: {err}");
-                    warn!("{warning}");
+                    log_unprinted(json, &warning);
                     ctx.add_warning(warning);
                 }
                 None
@@ -301,7 +301,7 @@ fn execute_verify_inner(
                 if !no_predict {
                     let warning =
                         format!("Prediction disabled: failed to load latest packet: {err}");
-                    warn!("{warning}");
+                    log_unprinted(json, &warning);
                     ctx.add_warning(warning);
                 }
                 None
@@ -388,6 +388,7 @@ fn execute_verify_inner(
         if json {
             return emit_verify_health_json(&layout, &config, &packet);
         }
+        VerificationReporter::print_prediction_warnings(&ctx.warnings);
         return execute_verify_health(&layout, &config, &packet);
     }
 
@@ -805,6 +806,11 @@ fn execute_verify_inner(
         base: base_json.as_ref(),
     };
     let plan_refused = plan.as_ref().is_some_and(|p| p.refused);
+    // A dry run and a refusal save no report, which is where warnings are
+    // otherwise printed.
+    if !json && (dry_run || plan_refused) {
+        VerificationReporter::print_prediction_warnings(&ctx.warnings);
+    }
     if plan_refused {
         // 0721: a refusal is not a failed check. Nothing is saved.
         if pushed {
