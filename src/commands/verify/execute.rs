@@ -17,7 +17,7 @@ use crate::verify::engine::{VerificationContext, VerifyEngine};
 use crate::verify::plan::{
     VerificationPlan, VerificationStep, VerifyScope, build_plan_from_config,
 };
-use crate::verify::predictor::OutcomePredictor;
+use crate::verify::predictor::{OutcomePredictor, log_unprinted};
 use crate::verify::results::{VerificationReport, VerificationResult};
 use crate::verify::run_coverage::RunCoverage;
 use crate::verify::selection_evidence::{
@@ -287,7 +287,7 @@ fn execute_verify_inner(
                 if !no_predict {
                     let warning =
                         format!("Prediction disabled: failed to initialize SQLite storage: {err}");
-                    warn!("{warning}");
+                    log_unprinted(json, &warning);
                     ctx.add_warning(warning);
                 }
                 None
@@ -301,7 +301,7 @@ fn execute_verify_inner(
                 if !no_predict {
                     let warning =
                         format!("Prediction disabled: failed to load latest packet: {err}");
-                    warn!("{warning}");
+                    log_unprinted(json, &warning);
                     ctx.add_warning(warning);
                 }
                 None
@@ -388,6 +388,7 @@ fn execute_verify_inner(
         if json {
             return emit_verify_health_json(&layout, &config, &packet);
         }
+        VerificationReporter::print_prediction_warnings(&ctx.warnings);
         return execute_verify_health(&layout, &config, &packet);
     }
 
@@ -805,6 +806,11 @@ fn execute_verify_inner(
         base: base_json.as_ref(),
     };
     let plan_refused = plan.as_ref().is_some_and(|p| p.refused);
+    // A dry run and a refusal save no report, which is where warnings are
+    // otherwise printed.
+    if !json && (dry_run || plan_refused) {
+        VerificationReporter::print_prediction_warnings(&ctx.warnings);
+    }
     if plan_refused {
         // 0721: a refusal is not a failed check. Nothing is saved.
         if pushed {
@@ -1529,10 +1535,15 @@ fn print_fallback_announcement(reason: &str, refused: bool) {
     if refused {
         println!(
             "{}",
-            "Next: ledgerful index --incremental\n      ledgerful verify --scope fast --auto-index\n      ledgerful verify --scope full\n      ledgerful verify --scope fast --allow-full-fallback"
-                .if_supports_color(Stream::Stdout, |s| s.yellow())
+            refusal_next_steps(reason).if_supports_color(Stream::Stdout, |s| s.yellow())
         );
     }
+}
+
+fn refusal_next_steps(reason: &str) -> &'static str {
+    crate::verify::plan::own_checks_next(reason).unwrap_or(
+        "Next: ledgerful index --incremental\n      ledgerful verify --scope fast --auto-index\n      ledgerful verify --scope full\n      ledgerful verify --scope fast --allow-full-fallback",
+    )
 }
 
 /// Overlay live ignore-filtered git paths onto a classifier packet (`--scope fast`
@@ -1784,7 +1795,7 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
                             layout.root.as_std_path(),
                         );
                         plan.fallback_reason = Some(
-                            "fast scope unavailable — no impact packet for dirty tree; run `ledgerful scan --impact`; running full (~5-8 min)"
+                            "fast scope unavailable — no impact packet for dirty tree; run `ledgerful scan --impact`; running full"
                                 .to_string(),
                         );
                         plan.refused = false;
@@ -3006,5 +3017,30 @@ mod owned_repository_gate_tests {
             (WorkingTreeMaterial::Dirty, Some(RustCrates::Absent), true)
         );
         assert_eq!(calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod refusal_next_steps_tests {
+    use super::refusal_next_steps;
+    use crate::verify::plan::refuse_plan_for_trigger;
+
+    /// 0855: only refusals that no index command can change have their own list.
+    #[test]
+    fn rust_and_index_refusals_keep_the_index_commands() {
+        for trigger in [
+            "test_mapping is empty; run `ledgerful index --incremental` or use `--auto-index`",
+            "Rust detection inconclusive: unreadable directory",
+            "no impact packet for dirty tree; run `ledgerful scan --impact`",
+        ] {
+            let reason = refuse_plan_for_trigger(trigger)
+                .fallback_reason
+                .unwrap_or_default();
+            assert_eq!(
+                refusal_next_steps(&reason),
+                "Next: ledgerful index --incremental\n      ledgerful verify --scope fast --auto-index\n      ledgerful verify --scope full\n      ledgerful verify --scope fast --allow-full-fallback",
+                "{reason}"
+            );
+        }
     }
 }

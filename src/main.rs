@@ -1,11 +1,12 @@
 use clap::{Parser, error::ContextKind};
 use ledgerful::cli::{self, Cli, resolve_quiet};
+use ledgerful::output::log_format::LogFormat;
 use miette::Result;
 use std::ffi::OsStr;
 use std::path::Path;
 use tracing::Level;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
-use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+use tracing_subscriber::{EnvFilter, Layer, Registry, fmt, prelude::*};
 
 /// Build the log filter based on the verbose flag and machine mode.
 ///
@@ -158,8 +159,18 @@ fn run(cli_args: Cli) -> Result<()> {
     let summary_max =
         summary_layer_max_level(machine, resolve_quiet(cli_args.quiet), effective_verbose);
 
-    let normal_layer = fmt::layer()
+    let format = LogFormat::detect(effective_verbose || cli_args.command.is_long_running());
+    let stderr_layer = fmt::layer()
         .with_writer(std::io::stderr)
+        .with_ansi(format.ansi)
+        .with_target(format.detailed);
+    // `without_time` changes the type of the layer.
+    let stderr_layer: Box<dyn Layer<Registry> + Send + Sync> = if format.detailed {
+        stderr_layer.boxed()
+    } else {
+        stderr_layer.without_time().boxed()
+    };
+    let normal_layer = stderr_layer
         .with_filter(tracing_subscriber::filter::filter_fn(move |meta| {
             meta.target() != "cli_summary"
         }))

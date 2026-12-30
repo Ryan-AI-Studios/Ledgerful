@@ -608,7 +608,7 @@ pub(crate) fn classify_fast_plan_prefix(
             build_plan_with_scope(packet, rules, predicted, config, profile, scope, repo_root);
         plan.fallback_reason = Some(format_fallback_reason(
             "shared infrastructure touched",
-            "running full (~5-8 min)",
+            "running full",
         ));
         plan.refused = false;
         return FastPlanPrefix::Terminal(plan);
@@ -1333,7 +1333,7 @@ pub(crate) fn mapping_cannot_scope_outcome(
     if allow_full_fallback {
         let mut plan =
             build_plan_with_scope(packet, rules, predicted, config, profile, scope, repo_root);
-        plan.fallback_reason = Some(format_fallback_reason(trigger, "running full (~5-8 min)"));
+        plan.fallback_reason = Some(format_fallback_reason(trigger, "running full"));
         plan.refused = false;
         plan
     } else {

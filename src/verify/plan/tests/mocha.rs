@@ -1402,6 +1402,37 @@ fn mocha_fast_refuses_a_mirror_folder_it_cannot_list() {
     }
 }
 
+#[test]
+fn mocha_fast_does_not_look_in_tests_or_dunder_tests() {
+    for test in ["tests/a.test.js", "src/__tests__/a.test.js"] {
+        let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &["src/a.js", test]);
+        assert_mocha_err(
+            mocha_at_root(&root, vec![node_change("src/a.js")]),
+            &mocha_rm6("src/a.js"),
+            test,
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mocha_fast_ignores_a_tests_folder_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let files = ["src/a.js", "test/a.test.js", "tests/a.test.js"];
+    let (_tmp, root) = mocha_fixture(MOCHA_PKG, "12.0.3", &files);
+    let other = root.join("tests");
+    let set = |mode| fs::set_permissions(&other, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o000);
+    let result = mocha_at_root(&root, vec![node_change("src/a.js")]);
+    set(0o755);
+    assert_mocha_step(
+        result,
+        &["test/a.test.js"],
+        &mocha_found_description(1, 1),
+        "unreadable tests folder",
+    );
+}
+
 /// After a rename that only changes letter case, Git reports the old spelling.
 #[cfg(windows)]
 #[test]

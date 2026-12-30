@@ -84,7 +84,10 @@ const ROOT_DOC_STEMS: &[&str] = &[
 const ROOT_DOC_EXTS: &[&str] = &["md", "mdx", "txt", "rst", "adoc"];
 const SPECIAL_CHARS: &[char] = &['[', ']', '*', '?', '{', '}', '%', '^'];
 const CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)";
-const REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config";
+const REMEDY: &str = concat!(
+    "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or ",
+    own_checks_remedy!()
+);
 
 fn has_marker(repo_root: &Path) -> bool {
     MARKERS

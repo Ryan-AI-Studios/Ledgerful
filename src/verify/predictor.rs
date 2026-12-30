@@ -1,5 +1,5 @@
 use crate::impact::enrichment::blast::{Seed, resolve_seeds};
-use crate::impact::enrichment::coupling::apply_temporal_presentation;
+use crate::impact::enrichment::coupling::{apply_temporal_presentation, short_history_note};
 use crate::impact::packet::{ImpactPacket, primary_changes};
 use crate::impact::temporal::TouchedPaths;
 use crate::index::unnamed_tests;
@@ -18,6 +18,16 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
+
+/// Human output prints the warnings of the context, so a log line would say
+/// them twice. Machine output does not print them.
+pub(crate) fn log_unprinted(machine: bool, warning: &str) {
+    if machine {
+        warn!("{warning}");
+    } else {
+        debug!("{warning}");
+    }
+}
 
 /// Optional verify-prediction embed budget (0285). Must not be 6s — TCP-open
 /// HTTP-dead would hang `embed_long_text` on a down backend.
@@ -47,6 +57,7 @@ impl OutcomePredictor {
                 &ctx.current_dir,
                 &ctx.layout,
                 &mut ctx.warnings,
+                ctx.suppress_human_output,
             )
         };
 
@@ -70,7 +81,7 @@ impl OutcomePredictor {
                     let warning = format!(
                         "Historical prediction degraded: failed to load packet history: {err}"
                     );
-                    warn!("{warning}");
+                    log_unprinted(ctx.suppress_human_output, &warning);
                     ctx.add_warning(warning);
                     Vec::new()
                 }
@@ -89,7 +100,12 @@ impl OutcomePredictor {
         };
 
         let (call_data, test_mapping_data) = match &ctx.storage {
-            Some(storage) => Self::fetch_index_data(&packet, storage, &mut ctx.warnings),
+            Some(storage) => Self::fetch_index_data(
+                &packet,
+                storage,
+                &mut ctx.warnings,
+                ctx.suppress_human_output,
+            ),
             None => Default::default(),
         };
 
@@ -108,7 +124,7 @@ impl OutcomePredictor {
         }
 
         for warning in &prediction.warnings {
-            warn!("{}", warning);
+            log_unprinted(ctx.suppress_human_output, warning);
             ctx.add_warning(warning.clone());
         }
 
@@ -123,7 +139,7 @@ impl OutcomePredictor {
                 crate::embed::client::optional_embed_offline_reason(&ctx.config.local_model)
         {
             let warning = format!("Semantic and CI prediction skipped: {reason}");
-            warn!("{warning}");
+            log_unprinted(ctx.suppress_human_output, &warning);
             ctx.add_warning(warning);
         }
         if semantic_weight > 0.0
@@ -146,7 +162,7 @@ impl OutcomePredictor {
                     let msg = format!(
                         "Semantic prediction: warming up ({history_count}/{SEMANTIC_COLD_START_THRESHOLD} history records)"
                     );
-                    warn!("{msg}");
+                    log_unprinted(ctx.suppress_human_output, &msg);
                     semantic_warnings.push(msg);
                 }
 
@@ -173,7 +189,7 @@ impl OutcomePredictor {
                                 "Semantic prediction degraded: failed to query outcomes: {}",
                                 e
                             );
-                            warn!("{warning}");
+                            log_unprinted(ctx.suppress_human_output, &warning);
                             semantic_warnings.push(warning);
                         }
                     }
@@ -229,12 +245,15 @@ impl OutcomePredictor {
     }
 
     /// Reads the history again when no pair of the packet applies to its change.
-    /// True when the pairs are known, also when none applies.
+    /// True when the general "temporal data is missing" warning has nothing to
+    /// add: the pairs are known (also when none applies), or the history is too
+    /// short and a note says so.
     fn recompute_temporal_if_missing(
         packet: &mut ImpactPacket,
         current_dir: &Path,
         layout: &Layout,
         warnings: &mut Vec<String>,
+        machine: bool,
     ) -> bool {
         let touched = TouchedPaths::of(&packet.changes);
         if packet.changes.is_empty()
@@ -251,7 +270,7 @@ impl OutcomePredictor {
             Err(err) => {
                 let warning =
                     format!("Temporal prediction degraded: failed to open repository: {err}");
-                warn!("{warning}");
+                log_unprinted(machine, &warning);
                 warnings.push(warning);
                 return false;
             }
@@ -261,7 +280,7 @@ impl OutcomePredictor {
             Ok(config) => config,
             Err(err) => {
                 let warning = format!("Temporal prediction degraded: failed to load config: {err}");
-                warn!("{warning}");
+                log_unprinted(machine, &warning);
                 warnings.push(warning);
                 return false;
             }
@@ -284,9 +303,15 @@ impl OutcomePredictor {
                 packet.temporal_couplings = pairs;
                 true
             }
+            // A young project, not a failure. The note replaces the general
+            // "temporal data is missing" warning, which would say it again.
+            Err(crate::git::GitError::InsufficientHistory { found, required }) => {
+                warnings.push(short_history_note(found, required));
+                true
+            }
             Err(err) => {
                 let warning = format!("Temporal prediction degraded: {err}");
-                warn!("{warning}");
+                log_unprinted(machine, &warning);
                 warnings.push(warning);
                 false
             }
@@ -299,6 +324,7 @@ impl OutcomePredictor {
         packet: &ImpactPacket,
         storage: &StorageManager,
         warnings: &mut Vec<String>,
+        machine: bool,
     ) -> (StructuralCallData, TestMappingData) {
         let names: BTreeSet<&str> = packet
             .changes
@@ -324,7 +350,7 @@ impl OutcomePredictor {
 
         let mut degraded = |what: &str, err: String| {
             let warning = format!("{what} prediction degraded: {err}");
-            warn!("{warning}");
+            log_unprinted(machine, &warning);
             warnings.push(warning);
         };
 
@@ -360,7 +386,7 @@ impl OutcomePredictor {
             let warning =
                 "Index-based prediction is incomplete: no changed symbol is bound to the index"
                     .to_string();
-            warn!("{warning}");
+            log_unprinted(machine, &warning);
             warnings.push(warning);
         }
         (call_data, test_mapping_data)
@@ -677,7 +703,8 @@ mod tests {
         packet: &ImpactPacket,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
         let mut warnings = Vec::new();
-        let (calls, tests) = OutcomePredictor::fetch_index_data(packet, storage, &mut warnings);
+        let (calls, tests) =
+            OutcomePredictor::fetch_index_data(packet, storage, &mut warnings, false);
         let callers = calls
             .callers
             .iter()

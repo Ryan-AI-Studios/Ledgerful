@@ -2472,14 +2472,14 @@ fn settings_file_text(root: &Path, dir: &Path, name: &str) -> String {
 fn settings_mention_text(root: &Path, dir: &Path, name: &str) -> String {
     let file = settings_file_text(root, dir, name);
     format!(
-        "the Vitest settings file {file} mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with your own [[verify.steps]] instead"
+        "the Vitest settings file {file} mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with verify.mode = \"explicit\" and your own [[verify.steps]] instead"
     )
 }
 
 fn settings_unreadable_text(root: &Path, dir: &Path, name: &str) -> String {
     let file = settings_file_text(root, dir, name);
     format!(
-        "the Vitest settings file {file} could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with your own [[verify.steps]] instead"
+        "the Vitest settings file {file} could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with verify.mode = \"explicit\" and your own [[verify.steps]] instead"
     )
 }
 
@@ -4595,7 +4595,7 @@ mod tests {
             assert_eq!(
                 err,
                 format!(
-                    "{prefix}the Vitest settings file vitest.config.ts mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with your own [[verify.steps]] instead"
+                    "{prefix}the Vitest settings file vitest.config.ts mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with verify.mode = \"explicit\" and your own [[verify.steps]] instead"
                 )
             );
         }

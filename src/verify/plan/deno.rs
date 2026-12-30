@@ -30,7 +30,10 @@ const GLOB_CHARS: &[char] = &['*', '?', '[', ']', '{', '}'];
 pub(super) const MAX_ARG_BYTES: usize = 6000;
 const LIST_LIMIT: usize = 5;
 const FMT_TIMEOUT_SECS: u64 = 60;
-const REMEDY: &str = "run `ledgerful verify --scope full` or set [[verify.steps]] in config";
+const REMEDY: &str = concat!(
+    "run `ledgerful verify --scope full` or ",
+    own_checks_remedy!()
+);
 
 /// A normalized path split at its last `/` and the last `.` of its file name.
 struct PathParts<'a> {

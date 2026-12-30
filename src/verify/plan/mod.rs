@@ -126,6 +126,11 @@ pub(crate) use scoped::{
 #[cfg(test)]
 pub(crate) use shared_infra::touches_shared_infra;
 
+/// The "Next:" text of a refusal that no index command can change, if `reason` is one.
+pub(crate) fn own_checks_next(reason: &str) -> Option<&'static str> {
+    ecosystem::own_checks_next(reason)
+}
+
 pub(super) fn format_fallback_reason(trigger: &str, consequence: &str) -> String {
     format!("fast scope unavailable — {trigger}; {consequence}")
 }
@@ -140,10 +145,7 @@ pub fn refuse_plan_for_trigger(trigger: &str) -> VerificationPlan {
     VerificationPlan {
         source: Some(PlanSource::AutoPolicy),
         steps: vec![],
-        fallback_reason: Some(format_fallback_reason(
-            trigger,
-            "refusing full suite (~5-8 min)",
-        )),
+        fallback_reason: Some(format_fallback_reason(trigger, "refusing full suite")),
         refused: true,
     }
 }
