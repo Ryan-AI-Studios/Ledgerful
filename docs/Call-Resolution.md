@@ -149,8 +149,10 @@ closure, a macro or a symbol outside the index.
    - \>1 → `AMBIGUOUS`
    - 0 and multi-segment → **`UNRESOLVED` always** (no bare-segment fallthrough). This keeps
      `json.loads` / `axios.get` external even when a same-file Method is named `loads` / `get`.
-     The exception is a name whose first part is a variable that holds an object of a known
-     class, see [a method called on a variable](#a-method-called-on-a-variable-0845).
+     The exceptions are a name whose first part is a variable that holds an object of a known
+     class, see [a method called on a variable](#a-method-called-on-a-variable-0845), and a
+     name whose class a field or a written type gives, see
+     [a method called on a field or a typed name](#a-method-called-on-a-field-or-a-typed-name-0847).
    Type arguments are ignored (0740): `x.get::<T>()` is read as the method call
    `x.get()`, and `size_of::<T>()`, `a::b::<T>()` or `Type::<T>::new()` as
    `DIRECT` calls of `size_of`, `a.b` and `Type.new`.
@@ -414,8 +416,8 @@ by them:
   ([below](#selfname-clsname-and-supername-in-python-0823));
 - a `Kit` that is a parameter or a local, in Python a `Kit` that is a function, or a Python
   class whose name the module binds again;
-- `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories;
-- a parameter or field with a type (`kit: Kit`, `this.kit.run()`, `self.kit.run()`);
+- `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories, unless the variable
+  [has a written type](#a-method-called-on-a-field-or-a-typed-name-0847);
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
 
@@ -431,6 +433,95 @@ sure; that rule goes by the name `run` alone.
 
 A file is read for this only when the project has a method of the called name. `index` and
 `index --incremental` build the call graph anew; `watch` does not read the callers again.
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A method called on a field or a typed name (0847)
+
+`self.db.fetch()` in Python, `this.repo.save()` in TypeScript and JavaScript, and
+`client.get()` on a parameter `client: Client` in Python and TypeScript are a call of that
+method of the class. The class and the method are then found as for
+[a method called on a variable](#a-method-called-on-a-variable-0845).
+
+**A field of a Python class.** `self` has to be the first parameter of a method around the
+call that is no `staticmethod` or `classmethod`, and nothing binds it again on the way. All
+places of the class body and its methods that bind the field have to say the same one class:
+
+- `self.db = Database(..)`, or `db = Database(..)` in the class body;
+- `self.db: Database = ..`, or `db: Database` in the class body, also in a dataclass. A value
+  that is a call of a plain name which does not start with a lowercase letter says the class
+  instead of the type, as for a variable;
+- `self.db = db` where `db` is a typed parameter that is bound nowhere else;
+- `self.db = None` says nothing.
+
+Any other binding makes the field unsure: another value, a loop, `with .. as`, a tuple, an
+augmented assignment, `del`, `cls.db = ..`, `Kit.db = ..` for the class `Kit` itself, or a
+`def`, `class` or `import` of the name in the class body.
+
+**A field of a script class.** `this` has to be an object of the class: in a method, a
+constructor, a field value or an arrow function in them, not in a `static` member, a
+`function`, a method of an object literal or a nested class. The field can be `this.#repo`.
+
+- A written type decides alone: `repo: Repo` or `repo?: Repo` in the class body, and a
+  constructor parameter `private repo: Repo` (also `public`, `protected` and `readonly`).
+- Without one, every place says the same class: `repo = new Repo()`, `this.repo = new Repo()`,
+  or `this.repo = repo` with a typed parameter. `null` and `undefined` say nothing.
+- A method or accessor of the name, another value, `delete`, `++`, an augmented or
+  destructuring assignment make the field unsure. `this['repo'] = ..` counts as `this.repo = ..`.
+
+**Base classes.** When the class binds no such field, the classes above it in the same file
+are asked, as far as they are known for [`this.name()`](#thisname-and-supername-0816) and
+[`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported base class gives
+nothing. A subclass that binds the field to another class does not matter.
+
+**A typed parameter** also counts in nested functions that do not bind the name. In Python the
+function binds the name nowhere else. In TypeScript a later assignment is allowed, as the
+compiler checks it. The default value of a later parameter sees the parameter in TypeScript, and
+not in Python. Calls through `?.` and `!` count.
+
+**A typed variable.** `const kit: Kit = make()` and `kit: Kit = make()` use the written type.
+A construction (`new Kit()`, `Kit()`) says the class itself. In Python a call of a name that
+starts with a lowercase letter is tried as a construction first, and the type is used when it
+gives no method.
+
+**Forms of a type.** A plain class name. In Python also as a string, `Kit | None`,
+`None | Kit` and `Optional[Kit]`
+(also `typing.Optional[Kit]`), with the name in quotes or not. In TypeScript also `Kit | null`
+and `Kit | undefined`. Every other form gives nothing, such as `list[Kit]`, `Repo<User>`, `Partial<Kit>`, `Kit | Other`,
+`typeof Kit` or a qualified name. A type parameter of the name hides the class, and so does a
+TypeScript `type` or `interface` of the name that is declared inside a block.
+
+**Where the name is looked up.** Where the type is written, or the object made. An import
+under `if TYPE_CHECKING:` counts.
+
+**Type-only imports.** `import type { Kit }`, `import { type Kit }` and `import type Kit` of
+TypeScript count for a written type, outside any block and when nothing else binds the name
+around the type. They never count for a value: `new Kit()`, a call or a value use keeps what
+it had. A written type also follows a name that a file takes in this way and passes on
+(`export { Kit }`), `export type { Kit } from './kit'`, `export { type Kit } from './kit'` and
+`export type { Kit }` of a class that the file declares or imports. `import type * as ns` and
+`export type * from` are not followed.
+
+**Interfaces.** An interface, a `Protocol` or an abstract class is linked to its own method,
+which is what the code names. Nothing is guessed about the classes that implement it. A script
+interface is followed when the calling file declares it outside any block, or a file that
+declares it gives it out: `export interface`, `export default interface`, `export { I }` or
+`export type { I }`, also through the type-only forms above.
+
+**What changes.** A call that is stored with its object, such as `self.db.fetch`, changes only
+when it was `UNRESOLVED`. `this.#repo.save()`, `this.repo?.save()`, `this.repo!.save()` and
+`client!.get()` are stored by the method name alone (`save`, `get`). They go to the sure class
+first, as Python's `Kit().run()` does, also when the name alone linked them to another method
+or left them `AMBIGUOUS`. Without a sure class and method a call keeps what it had: for these
+forms that is the answer by the name, which can be a link to the only method of the name, and
+a call with its object is never linked in that way.
+
+Not linked: `self.a.b.c()`, the result of a function that has a return type, a field of another
+object (`app.db.fetch()`), a method that is handed over, `getattr`, a field that is bound only
+from outside the class, and a method that the file assigns on a field (`self.db.fetch = ..`). Not seen:
+`setattr`, `Object.assign`, and a field that is set through another name of `this` or `self`.
+
+A file is read for this only when the project has a method of the called name.
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
@@ -576,8 +667,8 @@ Not linked:
 - a call in a `@staticmethod`, or after the name of the object was bound again;
 - `self.name()` in a metaclass, which is a class with a base `type` or one whose name ends
   in `Meta` or `Metaclass`, and in a class with `__getattribute__`;
-- `self.other.name()`, `Kit.name(self)`, `type(self).name()`, `self().name()` and
-  `getattr(self, "name")()`;
+- `Kit.name(self)`, `type(self).name()`, `self().name()` and `getattr(self, "name")()`;
+- `self.other.name()`, unless the class of the field `other` is known (0847, above);
 - a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
   `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
   test class therefore has no target;
@@ -1352,8 +1443,9 @@ The following remain out of reach of a name+path heuristic:
 - Macro-generated symbols
 - Dynamic / reflective dispatch
 - Trait / interface dispatch that needs type inference on the receiver
-- The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845):
-  no types of parameters or fields, and no factories
+- The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845)
+  and [the written type of a field or name](#a-method-called-on-a-field-or-a-typed-name-0847):
+  no inferred types, no return types and no factories
 - Multi-package root mapping for names of several parts (Cargo workspace
   members), nested `go.mod`, `tsconfig` paths / legacy `baseUrl` — 0092 Part 2,
   declined without a fixture
