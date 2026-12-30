@@ -1213,6 +1213,97 @@ impl<'c> Scopes<'c> {
     }
 }
 
+impl Scopes<'_> {
+    /// Whether the scope that binds `name` around `at` also binds it to
+    /// something that no import gives, before the call or after it (0850).
+    fn also_other(&self, name: &str, at: usize) -> bool {
+        let mut open = self.innermost(at);
+        while let Some(i) = open {
+            let scope = &self.scopes[i];
+            if let Some(bound) = scope.names.get(name) {
+                return bound.other && !bound.modules.is_empty();
+            }
+            open = scope.parent;
+        }
+        false
+    }
+
+    /// Whether the one binding of `name` is the class that starts at `start`,
+    /// and the code at `at` does not run before that class is bound (0850).
+    fn bound_class(&self, name: &str, start: usize, at: usize) -> bool {
+        let class = self.objects.classes.get(&start);
+        if !class.is_some_and(|class| class.name == name) {
+            return false;
+        }
+        let mut open = self.innermost(at);
+        while let Some(i) = open {
+            let scope = &self.scopes[i];
+            if scope.runs_later(at) {
+                return true;
+            }
+            if scope.kind == Kind::Class && scope.start == start {
+                return false;
+            }
+            open = scope.parent;
+        }
+        start < at
+    }
+}
+
+impl<'c> Receivers<'c> {
+    /// `Kit.name()` of Python, where `Kit` is surely one class, and
+    /// `kit.Kit.name()` with a module that is imported (0850).
+    pub(super) fn on_class(
+        &self,
+        scopes: &Scopes<'c>,
+        callee: &str,
+        at: usize,
+        method: &str,
+    ) -> Option<Made> {
+        let (path, _) = callee.rsplit_once('.')?;
+        // Python changes such a name to hold the class that it is written in.
+        if method.starts_with("__") && !method.ends_with("__") {
+            return None;
+        }
+        let root = path.split('.').next().unwrap_or(path);
+        if scopes.objects.dropped.contains(root)
+            || scopes.objects.types.hides(root, at)
+            || scopes.also_other(root, at)
+        {
+            return None;
+        }
+        let Some((module, class)) = path.rsplit_once('.') else {
+            let found = scopes.class_at(path, at)?;
+            if found
+                .0
+                .is_some_and(|start| !scopes.bound_class(path, start, at))
+            {
+                return None;
+            }
+            let mut made = self.method_on(scopes, path, found, at, method)?;
+            made.on_class = true;
+            return Some(made);
+        };
+        // The file gives the class or the method another value.
+        if scopes.objects.patched.contains(&(module, class))
+            || scopes.objects.patched.contains(&(path, method))
+        {
+            return None;
+        }
+        let from = scopes.find(module, at);
+        (!from.is_empty()).then(|| Made {
+            method: method.to_string(),
+            own: None,
+            above: None,
+            from,
+            within: Some(class.to_string()),
+            on_class: true,
+            typed: false,
+            otherwise: None,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,6 +1343,7 @@ mod tests {
             Some(made) => {
                 let class = made
                     .own
+                    .or(made.within)
                     .or_else(|| made.from.first().and_then(|of| of.member.clone()))
                     .unwrap_or_default();
                 if made.typed {
@@ -1434,6 +1526,55 @@ mod tests {
             "import B from './b'; class A extends B { f() { ~this.repo.run(); } }",
         ]);
         each("a.ts", "-", other);
+    }
+
+    #[test]
+    fn a_call_on_a_class_of_python() {
+        check(
+            "a.py",
+            "Kit",
+            &[
+                "from kit import Kit\n~Kit.create()",
+                "from kit import Kit as K\n~K.create()",
+                "def f():\n    from .kit import Kit\n    ~Kit.create()",
+                "class Kit:\n    pass\n~Kit.create()",
+                "class Kit:\n    def f(self):\n        ~Kit.create()",
+                "def f():\n    ~Kit.create()\nclass Kit:\n    pass",
+                "from pkg import kit\n~kit.Kit.create()",
+                "import pkg.kit as k\n~k.Kit.create()",
+                "import pkg.kit\n~pkg.kit.Kit.create()",
+                // As for `Kit()`.
+                "if TYPE_CHECKING:\n    from kit import Kit\n~Kit.create()",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_surely_the_class() {
+        check(
+            "a.py",
+            "-",
+            &[
+                "from kit import Kit\ndef f(Kit):\n    ~Kit.create()",
+                "from kit import Kit\nKit = other\n~Kit.create()",
+                "from kit import Kit\n~Kit.create()\nKit = other",
+                "from pkg import kit\n~kit.Kit.create()\nkit = other",
+                "class Kit:\n    pass\nKit = other\n~Kit.create()",
+                "class Kit:\n    pass\ndef f():\n    global Kit\n    Kit = 1\ndef g():\n    ~Kit.create()",
+                "from kit import Kit\nKit.create = other\n~Kit.create()",
+                "from kit import Kit\nfor Kit in kinds:\n    ~Kit.create()",
+                "class A:\n    class Kit:\n        pass\nfor Kit in kinds:\n    ~Kit.create()",
+                "class Kit:\n    x = ~Kit.create()",
+                "class Kit:\n    def f(self, x=~Kit.create()):\n        pass",
+                "~Kit.create()\nclass Kit:\n    pass",
+                "from kit import Kit\ndef f[Kit]():\n    ~Kit.create()",
+                "from kit import Kit\n~Kit.__create()",
+                "kit = make()\n~kit.create()",
+                "from pkg import kit\nkit.Kit = other\n~kit.Kit.create()",
+                "from pkg import kit\nkit.Kit.create = other\n~kit.Kit.create()",
+                "import pkg\ndef f(pkg):\n    ~pkg.Kit.create()",
+            ],
+        );
     }
 
     #[test]

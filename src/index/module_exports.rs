@@ -23,7 +23,8 @@
 //! declares its constructor, see [`constructors`] (0822).
 //!
 //! A row [`GIVEN_OBJECT`] with a class name says what a call on an object of
-//! the class may not be (0845): its lines are the names that are no method. A
+//! the class may not be (0845), and so what a call on a Python class itself may
+//! not be (0850): its lines are the names that are no method. A
 //! Python file has one for each class whose methods are sure, and without one
 //! no such call is linked. A script has one only for a class or function with
 //! such a name: a `get` or `set`, a `static` function without one for the

@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A method called on a class in Python names it (0850)
+
+`Kit.create()`, `Kit.make()` and `Kit.setup(self)` on a class of the project are now linked to the method of `Kit`, also for an imported class and as `kit.Kit.create()` after `from pkg import kit`. Before, an imported class gave no target, and a class name that two files share gave `AMBIGUOUS`.
+
+- A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
+- Only a call that was `UNRESOLVED` or `AMBIGUOUS` changes.
+- The new `RESOLVE_RULES` marks a call graph of an older release `incomplete` until it is built again with `ledgerful index --analyze-graph`. No stored file facts change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method called on a class in Python".
+
 ### A folder `spec` alone does not make a test (0846)
 
 Before, every file below any folder `spec` was a test. So product code such as `spec/pricing.js` read `low`, was suggested as a test to run and could not be linked from code outside tests. Now a file below `spec` is a test only by its name or by a folder of test helpers, and for Rust, Go, Python, C and C++ files the folder says nothing. The rule is in `docs/Features.md`, "A `spec` folder".

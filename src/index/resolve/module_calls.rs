@@ -31,8 +31,8 @@ pub struct ModuleRef {
     pub(crate) member: Option<String>,
 }
 
-/// A method that is called on an object, with what the scopes of the file say
-/// of its class (0845).
+/// A method that is called on an object (0845) or on a class (0850), with what
+/// the scopes of the file say of the class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Made {
     pub(crate) method: String,
@@ -47,6 +47,10 @@ pub struct Made {
     /// The class comes from a written type, so an interface is followed too
     /// (0847).
     pub(crate) typed: bool,
+    /// `from` are modules, and this is the class that they give (0850).
+    pub(crate) within: Option<String>,
+    /// The call is on the class itself, not on an object of it (0850).
+    pub(crate) on_class: bool,
     /// What to try when this gives no method: the written type behind the call
     /// of a function (0847).
     pub(crate) otherwise: Option<Box<Made>>,
@@ -435,9 +439,9 @@ impl<'a> Search<'_, 'a> {
     }
 }
 
-/// The method of the class that the object of the call is made of (0845): that
-/// of the class itself, or of one above a class of the calling file. `None`
-/// unless that is one sure method.
+/// The method of the class that the object of the call is made of (0845), or
+/// that the call names (0850): that of the class itself, or of one above a class
+/// of the calling file. `None` unless that is one sure method.
 pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
     let mut made = input.reach?.made?;
     loop {
@@ -476,7 +480,14 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
     if matches!(answer, Answer::Nothing) {
         for of in &made.from {
             search.asked.clear();
-            answer = answer.and(search.method_of(caller, of, &made.method));
+            let given = match made.within.as_deref() {
+                Some(class) => match search.module(caller, of, 0) {
+                    Some(file) => search.method_given(file, class, &made.method, 0),
+                    None => Answer::Nothing,
+                },
+                None => search.method_of(caller, of, &made.method),
+            };
+            answer = answer.and(given);
         }
     }
     match answer {

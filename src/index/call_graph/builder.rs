@@ -490,14 +490,24 @@ pub(crate) fn around_call<'w>(
 /// the object's class when nothing else links it, and Python's `Kit().run()`,
 /// whose callee is `run` alone, goes there first (0845), as does any other callee
 /// of one name, such as that of `this.repo?.run()` (0847). In doubt the call
-/// stays as the other rules leave it.
+/// stays as the other rules leave it. A call on a class that is surely that of
+/// the name also replaces `AMBIGUOUS` (0850).
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let bare = !call.callee_name.contains('.');
     if bare && let Some(found) = resolve_made(&input) {
         return found;
     }
+    let on_class = input
+        .reach
+        .and_then(|reach| reach.made)
+        .is_some_and(|made| made.on_class);
     let found = resolve_by_evidence(call, input);
-    if bare || found.status != ResolutionStatus::Unresolved {
+    let open = match found.status {
+        ResolutionStatus::Unresolved => true,
+        ResolutionStatus::Ambiguous => on_class,
+        _ => false,
+    };
+    if bare || !open {
         return found;
     }
     resolve_made(&input)
