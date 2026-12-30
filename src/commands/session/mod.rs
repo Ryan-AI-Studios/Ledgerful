@@ -16,6 +16,7 @@ pub use packet::{
 };
 
 use crate::commands::change_context::open_storage_for_change_context;
+use crate::commands::helpers::with_context_and_help;
 use crate::config::checklist::apply_checklist_cookie;
 use crate::state::cli_session::{CliSession, env_session_id};
 use chrono::Utc;
@@ -27,13 +28,13 @@ use miette::Result;
 /// Cookie persist is catalog-emit only: `--json` may write; human `session` does not.
 pub fn execute_session(json: bool) -> Result<()> {
     let layout = crate::commands::helpers::get_layout()
-        .map_err(|e| miette::miette!("session: layout unavailable: {e}"))?;
+        .map_err(|e| with_context_and_help("session: layout unavailable", &e))?;
     let mut config = crate::config::load::load_config_or_default_warn(&layout);
     crate::impact::budget::apply_resolved_history_budget(&mut config, None);
     let storage = match open_storage_for_change_context(&layout) {
         Ok(s) => s,
         Err((e, _)) => {
-            return Err(miette::miette!("session: storage unavailable: {e}"));
+            return Err(with_context_and_help("session: storage unavailable", &e));
         }
     };
 

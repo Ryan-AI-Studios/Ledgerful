@@ -3,6 +3,7 @@
 
 use crate::commands::change_context::open_storage_for_change_context;
 use crate::commands::config::edit::execute_config_set_in_quiet;
+use crate::commands::helpers::with_context_and_help;
 use crate::config::checklist::{
     ChecklistStatus, ConfigChecklistItem, apply_checklist_cookie, build_config_checklist,
     mark_checklist_cookie,
@@ -54,12 +55,12 @@ pub struct ConfigureEnvelope {
 /// CLI entry: resolve layout/storage/config, then [`execute_configure_in`].
 pub fn execute_configure(json: bool, apply: &[String]) -> Result<()> {
     let layout = crate::commands::helpers::get_layout()
-        .map_err(|e| miette::miette!("configure: layout unavailable: {e}"))?;
+        .map_err(|e| with_context_and_help("configure: layout unavailable", &e))?;
     let config = crate::config::load::load_config(&layout).unwrap_or_default();
     let storage = match open_storage_for_change_context(&layout) {
         Ok(s) => s,
         Err((e, _)) => {
-            return Err(miette::miette!("configure: storage unavailable: {e}"));
+            return Err(with_context_and_help("configure: storage unavailable", &e));
         }
     };
     let session_id = env_session_id();

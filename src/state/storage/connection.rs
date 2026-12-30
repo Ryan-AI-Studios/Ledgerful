@@ -118,6 +118,17 @@ impl StorageManager {
     }
 
     fn init_at(db_path: &Path, root_path: Utf8PathBuf) -> Result<Self> {
+        // SQLite cannot make the folder of its file, and says only that it
+        // cannot open it. `try_exists` keeps a folder we may not look into apart.
+        if let Some(folder) = db_path.parent()
+            && !folder.as_os_str().is_empty()
+            && matches!(folder.try_exists(), Ok(false))
+        {
+            return Err(crate::state::StateError::NotSetUp {
+                path: db_path.display().to_string(),
+            }
+            .into());
+        }
         debug!("StorageManager::init_at called with {:?}", db_path);
         // Captured BEFORE `Connection::open`, which itself creates the file:
         // this is the only reliable way to tell "brand-new project" (no
@@ -272,10 +283,10 @@ impl StorageManager {
         let db_path = layout.state_subdir().join("ledger.db");
 
         if !db_path.exists() {
-            return Err(miette::miette!(
-                "Storage not initialized at {}. Run a write command first (e.g. `ledgerful scan`).",
-                db_path
-            ));
+            return Err(crate::state::StateError::NotSetUp {
+                path: db_path.to_string(),
+            }
+            .into());
         }
 
         tracing::debug!(
@@ -429,6 +440,48 @@ mod tests {
         storage
             .save_changed_files(snapshot_id, &packet.changes)
             .unwrap();
+    }
+
+    fn is_not_set_up(error: &miette::Report) -> bool {
+        matches!(
+            error.downcast_ref::<crate::state::StateError>(),
+            Some(crate::state::StateError::NotSetUp { .. })
+        )
+    }
+
+    #[test]
+    fn both_openers_say_that_a_project_is_not_set_up_and_make_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let layout = Layout::new(root);
+
+        for opened in [
+            StorageManager::init_with_layout(&layout),
+            StorageManager::open_read_only(&layout),
+            StorageManager::open_read_only_sqlite_only(&layout),
+        ] {
+            let error = opened.err().expect("no store");
+            assert!(is_not_set_up(&error), "{error}");
+            assert!(error.to_string().contains("ledger.db"), "{error}");
+            let help = error.help().expect("help").to_string();
+            assert!(help.contains("`ledgerful init`"), "{help}");
+        }
+        assert!(!layout.state_dir.exists(), "nothing may be created");
+    }
+
+    #[test]
+    fn a_database_that_cannot_be_opened_is_not_called_not_set_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
+        let layout = Layout::new(root);
+        layout.ensure_state_dir().unwrap();
+        // A folder where the file belongs: SQLite cannot open it.
+        std::fs::create_dir(layout.state_subdir().join("ledger.db")).unwrap();
+
+        let error = StorageManager::init_with_layout(&layout)
+            .err()
+            .expect("a folder is not a database");
+        assert!(!is_not_set_up(&error), "{error}");
     }
 
     #[test]

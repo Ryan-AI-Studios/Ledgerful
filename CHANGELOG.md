@@ -23,6 +23,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A command that fails now also prints what to do about it, as a line `help: ..` on standard error, where the error has such advice. Before, the advice was never shown. When a newer Ledgerful has upgraded the database, the commit hook now says to update this one, and that pending transactions and drift were not checked (0849).
 - `verify --scope fast` with the script `node --test` now also runs the tests in the matching folder under `test/`: `lib/a.js` finds `test/a.test.js`, `test/a.spec.js` and `test/a.js`. Before, a project laid out so was refused. The text of the refusal when no test is found names the folder too (0846).
 - Dashboard: the embedded dashboard is current again, with updated packages (lucide-react 1.96.0). (0844)
+- A command that needs the project database, in a project without one, now says that Ledgerful is not set up there, names the path and advises `ledgerful init`. Before, it said `unable to open database file`, or advised `ledgerful scan`, which makes no database. `change-context` reports this as a missing database, not as a folder that is not writable, and its `nextActions` name `ledgerful init`. Outside a Git repository, `Could not find a git repository` now comes with advice too (0853).
 
 ## [0.2.27] - 2026-12-29
 

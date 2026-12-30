@@ -57,6 +57,19 @@ fn error_response_layout_hint_suffix() {
 }
 
 #[test]
+fn error_response_not_set_up_hint_suffix() {
+    let error = crate::state::StateError::NotSetUp {
+        path: "x/.ledgerful/state/ledger.db".to_string(),
+    };
+    let value = error_response(format!("Failed to open storage: {error}"));
+    let text = value["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        text.contains("Hint: Please run: ledgerful init"),
+        "a project that is not set up must append the init hint: {text}"
+    );
+}
+
+#[test]
 fn error_response_git_repo_hint_suffix() {
     let value = error_response("Failed to discover git repository");
     assert_eq!(value["content"][0]["type"], "text");

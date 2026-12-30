@@ -165,8 +165,12 @@ pub fn collect_readiness_with_timeout(
     config: &Config,
     probe_timeout: Duration,
 ) -> Result<ReadinessReport> {
-    let storage = StorageManager::init_with_layout(layout)
-        .map_err(|e| miette!("Failed to open storage for sync readiness: {e}"))?;
+    let storage = StorageManager::init_with_layout(layout).map_err(|e| {
+        crate::commands::helpers::with_context_and_help(
+            "Failed to open storage for sync readiness",
+            &e,
+        )
+    })?;
     let conn = storage.get_connection();
 
     let device_id: Option<String> = conn

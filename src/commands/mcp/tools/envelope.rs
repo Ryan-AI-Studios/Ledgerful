@@ -8,6 +8,9 @@ pub(super) fn error_response(msg: impl std::fmt::Display) -> Value {
         || final_msg.contains("Failed to discover git repository")
     {
         final_msg.push_str("\nHint: No .ledgerful directory found. Please run: ledgerful init");
+    } else if final_msg.contains("Ledgerful is not set up in this project") {
+        // The handlers pass text, so the help of the error does not arrive.
+        final_msg.push_str("\nHint: Please run: ledgerful init");
     }
     serde_json::json!({
         "content": [{ "type": "text", "text": final_msg }],

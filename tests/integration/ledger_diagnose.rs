@@ -63,7 +63,7 @@ fn chain_diagnose_missing_database_errors() {
     let err = diagnose_layout(&Layout::new(&root), &opts(true, None, false)).unwrap_err();
     let msg = format!("{err}");
     assert!(
-        msg.contains("Storage not initialized") || msg.contains("ledger.db"),
+        msg.contains("Ledgerful is not set up") || msg.contains("ledger.db"),
         "{msg}"
     );
 }

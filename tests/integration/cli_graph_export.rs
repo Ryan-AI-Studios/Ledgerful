@@ -253,7 +253,7 @@ fn graph_export__does_not_init_state() {
     let tmp = git_repo();
     let (stdout, stderr, code) = run(tmp.path(), &["graph", "export", "--format", "graphml"]);
     assert_ne!(code, 0);
-    assert!(stderr.contains("Storage not initialized"), "{stderr}");
+    assert!(stderr.contains("Ledgerful is not set up"), "{stderr}");
     assert!(stderr.contains("ledgerful scan"), "{stderr}");
     assert!(
         !tmp.path().join(".ledgerful").exists(),
@@ -445,7 +445,7 @@ fn graph_export__depth_without_entity__no_storage_still_errors() {
     );
     assert_ne!(code, 0);
     assert!(stderr.contains("--depth requires --entity"), "{stderr}");
-    assert!(!stderr.contains("Storage not initialized"), "{stderr}");
+    assert!(!stderr.contains("Ledgerful is not set up"), "{stderr}");
     assert!(
         !tmp.path().join(".ledgerful").exists(),
         "depth-without-entity must not create .ledgerful"
@@ -462,7 +462,7 @@ fn graph_export__depth_without_entity__returns_expected_error() {
     );
     assert_ne!(code, 0);
     assert!(stderr.contains("--depth requires --entity"), "{stderr}");
-    assert!(!stderr.contains("Storage not initialized"), "{stderr}");
+    assert!(!stderr.contains("Ledgerful is not set up"), "{stderr}");
     assert!(!stdout_text(&stdout).contains("<graphml"));
     assert!(!tmp.path().join(".ledgerful").exists());
 }
