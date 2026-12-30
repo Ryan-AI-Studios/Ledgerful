@@ -485,6 +485,16 @@ pub fn compute_impact_from_snapshot_in_memory_with_history(
     packet.finalize();
     crate::impact::redact::redact_secrets(&mut packet);
     crate::impact::scope::apply_prospective_scope_note(&mut packet);
+    if let Some(note) = &mut packet.scope_note
+        && let Some(missing) = crate::commands::prospective_paths::missing_note(
+            project_root,
+            storage.get_connection(),
+            &packet.prospective_paths,
+        )
+    {
+        note.push_str("; ");
+        note.push_str(&missing);
+    }
 
     Ok(packet)
 }

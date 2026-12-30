@@ -110,3 +110,56 @@ fn impact_refuses_a_path_outside() {
 fn scan_impact_refuses_a_path_outside() {
     refuses_outside(SCAN_IMPACT);
 }
+
+/// Track 0859: a path that is not there is named.
+#[test]
+#[allow(non_snake_case)]
+fn a_path_that_is_not_there_is_named__slow() {
+    let (_tmp, root) = repo();
+    fs::write(root.join("src/old.ts"), "export const old = 1;\n").unwrap();
+    git_add_and_commit(&root, "old");
+    fs::remove_file(root.join("src/old.ts")).unwrap();
+
+    let named =
+        "; not in this project: nope.js (analyzed as a planned new file; check the spelling)";
+    for command in [CHANGE_CONTEXT, IMPACT, SCAN_IMPACT] {
+        let (stdout, stderr, code) = run(&root, command, "src/app.ts,src/old.ts,nope.js");
+        assert_eq!(code, 0, "{command:?}: {stderr}");
+        let json: Value = serde_json::from_str(stdout.trim()).unwrap();
+        let note = json["scopeNote"].as_str().unwrap();
+        assert!(note.ends_with(named), "{command:?}: {note}");
+    }
+    let (stdout, stderr, code) = run(&root, &["change-context"], "nope.js");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(named), "{stdout}");
+    let (stdout, stderr, code) = run(&root, &["change-context"], "src/old.ts");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stdout.contains("not in this project"), "{stdout}");
+
+    for (entity, noted) in [
+        ("lib/nope.js", true),
+        ("src/app.ts", false),
+        ("feature-x", false),
+    ] {
+        let args = [
+            "ledger",
+            "start",
+            entity,
+            "--category",
+            "FEATURE",
+            "--message",
+            "x",
+            "--force",
+        ];
+        let (stdout, stderr, code) = run_cli_isolated(&root, &args);
+        assert_eq!(code, 0, "{entity}: {stderr}");
+        assert!(stdout.starts_with("Transaction started: "), "{stdout}");
+        assert!(!stdout.contains("note:"), "{stdout}");
+        assert_eq!(
+            stderr.contains(&format!("note: no file or folder {entity} in this project")),
+            noted,
+            "{entity}: {stderr}"
+        );
+        assert_eq!(stderr.contains("note: no file"), noted, "{stderr}");
+    }
+}

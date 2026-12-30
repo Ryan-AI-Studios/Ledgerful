@@ -68,6 +68,7 @@ pub fn execute_ledger_start(
     if !force {
         refuse_overlapping_start(&tx_mgr, &work_root, &entity)?;
     }
+    let missing_note = missing_entity_note(work_root.as_std_path(), &entity);
 
     let tx_id = tx_mgr
         .start_change(TransactionRequest {
@@ -83,7 +84,34 @@ pub fn execute_ledger_start(
         tx_id.if_supports_color(Stream::Stdout, |s| s.cyan()),
         work_root
     );
+    if let Some(note) = missing_note {
+        eprintln!("{note}");
+    }
     Ok(())
+}
+
+/// A note for an entity that reads as a path and is not in the project. A plain
+/// word such as `feature-x` is a valid entity and gets none.
+fn missing_entity_note(root: &std::path::Path, entity: &str) -> Option<String> {
+    let has_extension = std::path::Path::new(entity)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|ext| {
+            // `v1.2` is a version, not a file name.
+            ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && ext.chars().any(|c| c.is_ascii_alphabetic())
+        });
+    if !has_extension && !entity.contains(['/', '\\']) {
+        return None;
+    }
+    // From the root and not from the current folder, as the record is.
+    let relative = crate::util::path::normalize_relative_path(root, entity).ok()?;
+    if root.join(relative).symlink_metadata().is_ok() {
+        return None;
+    }
+    Some(format!(
+        "note: no file or folder {entity} in this project; the transaction is recorded under that name"
+    ))
 }
 
 /// Refuse `ledger start` when any PENDING entity overlaps the new entity or
@@ -602,6 +630,36 @@ mod tests {
         // Neither provided -> error
         let res = resolve_note_message(None, None);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn a_note_only_for_a_missing_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("lib")).expect("mkdir");
+        std::fs::write(root.join("lib/app.js"), "x").expect("write");
+
+        for entity in ["lib/nope.js", "lib\\nope.js", "nope.js", "nope/"] {
+            let note = missing_entity_note(root, entity).expect(entity);
+            assert!(
+                note.starts_with(&format!(
+                    "note: no file or folder {entity} in this project;"
+                )),
+                "{note}"
+            );
+        }
+        for entity in [
+            ".",
+            "lib",
+            "lib/",
+            "lib/app.js",
+            "lib\\app.js",
+            "feature-x",
+            "v1.2",
+            "Fix it. Then ship",
+        ] {
+            assert_eq!(missing_entity_note(root, entity), None, "{entity}");
+        }
     }
 
     #[test]

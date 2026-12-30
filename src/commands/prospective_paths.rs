@@ -3,6 +3,7 @@
 use crate::util::spelling::spelled_on_disk;
 use miette::Diagnostic;
 use path_clean::PathClean;
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -86,6 +87,58 @@ fn below_root(root: &Path, full: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The sentence that names the `--paths` entries (from [`repo_relative`]) that
+/// are not on disk, not indexed and not in HEAD.
+pub(crate) fn missing_note(root: &Path, index: &Connection, paths: &[String]) -> Option<String> {
+    let repo = crate::git::repo::open_repo(root).ok();
+    let missing: Vec<&str> = paths
+        .iter()
+        .map(String::as_str)
+        .filter(|path| {
+            root.join(path).symlink_metadata().is_err()
+                && !is_indexed(index, path)
+                && repo
+                    .as_ref()
+                    .and_then(|repo| crate::git::blob::head_path_exists(repo, path))
+                    != Some(true)
+        })
+        .collect();
+    missing_sentence(&missing)
+}
+
+/// Whether the index has this file, or a file below this folder.
+fn is_indexed(index: &Connection, path: &str) -> bool {
+    index
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_files
+             WHERE file_path = ?1 OR substr(file_path, 1, length(?1) + 1) = ?1 || '/')",
+            [path],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+}
+
+fn missing_sentence(missing: &[&str]) -> Option<String> {
+    const SHOWN: usize = 5;
+    if missing.is_empty() {
+        return None;
+    }
+    let mut names = missing[..missing.len().min(SHOWN)].join(", ");
+    match missing.len().saturating_sub(SHOWN) {
+        0 => {}
+        1 => names.push_str(" and 1 other"),
+        rest => names.push_str(&format!(" and {rest} others")),
+    }
+    let planned = if missing.len() == 1 {
+        "a planned new file"
+    } else {
+        "planned new files"
+    };
+    Some(format!(
+        "not in this project: {names} (analyzed as {planned}; check the spelling)"
+    ))
+}
+
 fn shown(path: &Path) -> String {
     dunce::simplified(path).to_string_lossy().replace('\\', "/")
 }
@@ -109,6 +162,55 @@ mod tests {
 
     fn text(path: &Path) -> String {
         path.to_str().expect("utf8").to_string()
+    }
+
+    #[test]
+    fn only_paths_unknown_on_disk_and_in_the_index_are_named() {
+        let (_tmp, root) = repo();
+        gix::init(&root).expect("init");
+        let index = Connection::open_in_memory().expect("db");
+        index
+            .execute_batch(
+                "CREATE TABLE project_files (file_path TEXT);
+                 INSERT INTO project_files VALUES ('gone/old_file.ts');",
+            )
+            .expect("table");
+        let paths: Vec<String> = [
+            "src/app.ts",
+            "src",
+            "gone/old_file.ts",
+            "gone",
+            "gone/old%",
+            "nope.js",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            missing_note(&root, &index, &paths).as_deref(),
+            Some(
+                "not in this project: gone/old%, nope.js (analyzed as planned new files; check the spelling)"
+            )
+        );
+        assert_eq!(missing_note(&root, &index, &paths[..4]), None);
+    }
+
+    #[test]
+    fn the_sentence_names_five_paths_and_counts_the_rest() {
+        assert_eq!(missing_sentence(&[]), None);
+        assert_eq!(
+            missing_sentence(&["nope.js"]).as_deref(),
+            Some(
+                "not in this project: nope.js (analyzed as a planned new file; check the spelling)"
+            )
+        );
+        assert_eq!(
+            missing_sentence(&["a", "b", "c", "d", "e", "f"]).as_deref(),
+            Some(
+                "not in this project: a, b, c, d, e and 1 other (analyzed as planned new files; check the spelling)"
+            )
+        );
+        let seven = missing_sentence(&["a", "b", "c", "d", "e", "f", "g"]);
+        assert!(seven.is_some_and(|note| note.contains("e and 2 others (")));
     }
 
     #[test]

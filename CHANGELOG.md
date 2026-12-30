@@ -20,6 +20,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A `--paths` entry of `change-context`, `impact` or `scan --impact` that is not on disk, not in the index and not in HEAD is now named in `scopeNote` and in the text output: `not in this project: nope.js (analyzed as a planned new file; check the spelling)`.
+- `ledger start` with an entity that looks like a path (it holds `/` or `\`, or ends in a file extension) and names no file or folder of the project now says so in one line on standard error. The transaction is recorded as before, and standard output is unchanged.
 - `endpoints` and `affectedFlows` now list the same route, such as `GET /health`, once for each file that registers it, so services of one repository no longer hide each other, and `endpoints --changed` lists only the ones the change touches. A script compiled from a TypeScript file still counts once.
 - A TypeScript or JavaScript route with a handler written in place, such as `app.get("/x", (req, res) => greet())`, is now an affected route when the handler calls what was edited (`matchKind` `inline_handler`), and `endpoints --changed` now also lists the routes that `change-context` finds through callers.
 - A command that fails now also prints what to do about it, as a line `help: ..` on standard error, where the error has such advice. Before, the advice was never shown. When a newer Ledgerful has upgraded the database, the commit hook now says to update this one, and that pending transactions and drift were not checked (0849).
