@@ -497,6 +497,11 @@ fn cli_verify_assurance_live_refusal_does_not_spawn() {
         !stdout_text(&out).contains("Assurance:"),
         "json refusal has no human line"
     );
+    assert!(
+        stderr_text(&out).contains("fast scope unavailable"),
+        "json keeps the reason on stderr: {}",
+        stderr_text(&out)
+    );
 }
 
 #[cfg(feature = "mcp")]
@@ -801,6 +806,7 @@ fn cli_verify_assurance_refused_dry_run_human() {
         .position(|line| line.contains("Dry run mode: plan refused"))
         .expect("footer");
     assert!(assurance < footer, "{lines:?}");
+    assert_reason_only_on_stdout(&stdout, &stderr_text(&out));
     assert_eq!(
         stdout.matches("Next: ledgerful index").count(),
         1,
@@ -830,10 +836,18 @@ fn cli_verify_assurance_live_refusal_human_once() {
         1,
         "{stdout}"
     );
-    assert!(
-        !stderr_text(&out).is_empty(),
-        "miette reason on stderr: {stderr}"
+    assert_reason_only_on_stdout(&stdout, &stderr);
+}
+
+/// 0860: a refused text run gives its reason once.
+fn assert_reason_only_on_stdout(stdout: &str, stderr: &str) {
+    assert_eq!(
+        stdout.matches("fast scope unavailable").count(),
+        1,
+        "{stdout}"
     );
+    assert!(!stderr.contains("fast scope unavailable"), "{stderr}");
+    assert!(stderr.contains("No check ran"), "{stderr}");
 }
 
 #[test]

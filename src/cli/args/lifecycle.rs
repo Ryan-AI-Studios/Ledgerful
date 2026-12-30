@@ -270,8 +270,12 @@ Examples:
     /// formatting. Value is parsed as TOML (bool/int/float/string/array);
     /// an unquoted bareword that is not valid TOML is stored as a string.
     Set {
-        /// Dotted key and TOML value, e.g. `coverage.services.enabled=true`
+        /// Dotted key and TOML value, e.g. `coverage.services.enabled=true`,
+        /// or the key alone when the value follows it
         key_value: String,
+        /// The value, e.g. `config set gate.mode enforce`
+        #[arg(allow_negative_numbers = true)]
+        value: Option<String>,
     },
     /// Remove an array-of-tables entry from .ledgerful/config.toml by
     /// indexed key (e.g. `ask.providers.priority[1]`).

@@ -1080,3 +1080,55 @@ fn config_view_human_scoped_omits_next__slow() {
         "{key_out}"
     );
 }
+
+/// Track 0860: both forms of `config set`, and the fix that a policy refusal
+/// prints, followed literally after `init`.
+#[test]
+#[allow(non_snake_case)]
+fn test_config_set_forms_and_policy_fix__slow() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    fs::write(root.join("dummy.txt"), "content").unwrap();
+    git_add_and_commit(root, "initial");
+    let ok = |args: &[&str]| {
+        let (stdout, stderr, code) = run_cli_isolated(root, args);
+        assert_eq!(code, 0, "{args:?}: stdout={stdout} stderr={stderr}");
+    };
+    ok(&["init"]);
+
+    let config = root.join(".ledgerful").join("config.toml");
+    let before = fs::read_to_string(&config).unwrap();
+    ok(&["config", "set", "gate.mode=enforce"]);
+    let one_argument = fs::read_to_string(&config).unwrap();
+    fs::write(&config, &before).unwrap();
+    ok(&["config", "set", "gate.mode", "enforce"]);
+    assert_eq!(fs::read_to_string(&config).unwrap(), one_argument);
+    fs::write(&config, &before).unwrap();
+
+    let (_, stderr, code) = run_cli_isolated(root, &["config", "set", "gate.mode"]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("gate.mode=VALUE"), "{stderr}");
+
+    // `whoami` is not on the built-in list, and `my-tool` is the user's own.
+    ok(&["config", "set", "verify.allowed_commands", "['my-tool']"]);
+    ok(&["config", "set", "verify.mode", "explicit"]);
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("\n[[verify.steps]]\ndescription = \"whoami\"\ncommand = \"whoami\"\n");
+    fs::write(&config, text).unwrap();
+
+    let verify = ["verify", "--scope", "full"];
+    let (stdout, stderr, code) = run_cli_isolated(root, &verify);
+    assert_ne!(code, 0, "{stdout}");
+    let output = format!("{stdout}\n{stderr}");
+    let argument = output
+        .lines()
+        .find_map(|line| line.split_once("ledgerful config set \""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(argument, _)| argument)
+        .unwrap_or_else(|| panic!("no command in: {output}"));
+    assert_eq!(argument, "verify.allowed_commands=['my-tool', 'whoami']");
+
+    ok(&["config", "set", argument]);
+    ok(&verify);
+}

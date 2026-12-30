@@ -872,7 +872,7 @@ fn execute_verify_inner(
             if let Some(ack) = &capture_ack {
                 print_human(ack.get());
             }
-            return Err(miette::miette!("{reason}"));
+            return Err(miette::miette!("{REFUSED_REASON_ABOVE}"));
         }
 
         // Live refuse: emit report/JSON with ok:false, empty steps; no cargo.
@@ -921,11 +921,13 @@ fn execute_verify_inner(
                 print_human(ack.get());
             }
         }
-        let reason = report
-            .plan
-            .as_ref()
-            .and_then(|p| p.fallback_reason.clone())
-            .unwrap_or_else(|| "fast scope unavailable; refusing full suite".to_string());
+        let reason = report.plan.as_ref().and_then(|p| p.fallback_reason.clone());
+        // A text run has printed the reason on standard output already.
+        if !json && reason.is_some() {
+            return Err(miette::miette!("{REFUSED_REASON_ABOVE}"));
+        }
+        let reason =
+            reason.unwrap_or_else(|| "fast scope unavailable; refusing full suite".to_string());
         return Err(miette::miette!("{reason}"));
     }
 
@@ -1525,6 +1527,8 @@ fn sources_without_tests_line(files: &[String]) -> Option<String> {
         "Changed sources with no known test: {names}{rest}."
     ))
 }
+
+const REFUSED_REASON_ABOVE: &str = "No check ran: fast scope was refused for the reason above.";
 
 fn print_fallback_announcement(reason: &str, refused: bool) {
     println!(

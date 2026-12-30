@@ -64,13 +64,9 @@ impl Default for ProcessPolicy {
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum ProcessPolicyError {
-    /// Three-part diagnostic: blocked command, reason, and a paste-ready
-    /// `config.toml` snippet to permit the command (spec §3.4b).
-    #[error(
-        "Command '{command}' is denied by process policy ({reason}).\n\
-         To allow this command, add to config.toml:\n\
-         {fix_snippet}"
-    )]
+    /// Three-part diagnostic: blocked command, reason, and how to permit the
+    /// command (spec §3.4b).
+    #[error("Command '{command}' is denied by process policy ({reason}).\n{fix_snippet}")]
     #[diagnostic(code(ledgerful::process_policy::denied))]
     Denied {
         command: String,
@@ -84,7 +80,7 @@ impl ProcessPolicyError {
     pub fn denied(command: impl Into<String>, reason: impl Into<String>) -> Self {
         let command = command.into();
         let reason = reason.into();
-        let fix_snippet = format!("[verify]\nallowed_commands = [\"{command}\"]");
+        let fix_snippet = add_by_hand(&command);
         Self::Denied {
             command,
             reason,
@@ -111,9 +107,42 @@ impl ProcessPolicyError {
         Self::Denied {
             command,
             reason: "shell_steps_disabled".to_string(),
-            fix_snippet: "[verify]\nallow_shell_steps = true".to_string(),
+            fix_snippet:
+                "To allow shell steps, run:\n  ledgerful config set verify.allow_shell_steps=true"
+                    .to_string(),
         }
     }
+}
+
+/// `ledgerful init` writes a `[verify]` table already, and a second one makes
+/// the file invalid.
+fn add_by_hand(command: &str) -> String {
+    format!(
+        "To allow this command, add \"{command}\" to `allowed_commands` below the `[verify]` line of config.toml."
+    )
+}
+
+/// A `config set` that allows `command` and keeps the user's own entries. The
+/// built-in programs stay allowed without being listed.
+fn allow_fix(command: &str, allowed: &[String]) -> String {
+    let built_in = builtin_allowed_commands();
+    let mut names: Vec<&str> = allowed
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !built_in.iter().any(|b| b == name))
+        .collect();
+    names.push(command);
+    // These would change inside the quotes of TOML or of a shell.
+    let unsafe_name = |name: &&str| {
+        name.contains(['\'', '"', '$', '`', '%', '!', '\r', '\n']) || name.contains("\\\\")
+    };
+    if names.iter().any(unsafe_name) {
+        return add_by_hand(command);
+    }
+    format!(
+        "To allow this command, run:\n  ledgerful config set \"verify.allowed_commands=['{}']\"",
+        names.join("', '")
+    )
 }
 
 pub fn check_policy(command: &str, policy: &ProcessPolicy) -> Result<(), ProcessPolicyError> {
@@ -128,14 +157,20 @@ fn check_policy_with(
     let normalized = command.trim();
 
     if matches_any(normalized, &policy.denied_commands, resolve) {
-        return Err(ProcessPolicyError::denied(normalized, "explicitly denied"));
+        // A denial wins over `allowed_commands`.
+        return Err(ProcessPolicyError::denied_with_fix(
+            normalized,
+            "explicitly denied",
+            "To allow this command, remove it from `denied_commands` below the `[verify]` line of config.toml.",
+        ));
     }
 
     if policy.allowed_commands.is_empty() {
         if policy.strict {
-            return Err(ProcessPolicyError::denied(
+            return Err(ProcessPolicyError::denied_with_fix(
                 normalized,
                 "not in allowed_commands (strict policy with empty allowlist)",
+                allow_fix(normalized, &[]),
             ));
         }
         return Ok(());
@@ -144,9 +179,10 @@ fn check_policy_with(
     if matches_any(normalized, &policy.allowed_commands, resolve) {
         Ok(())
     } else {
-        Err(ProcessPolicyError::denied(
+        Err(ProcessPolicyError::denied_with_fix(
             normalized,
             "not in allowed_commands",
+            allow_fix(normalized, &policy.allowed_commands),
         ))
     }
 }
@@ -689,11 +725,33 @@ mod tests {
         let text = err.to_string();
         assert!(text.contains("curl"), "command: {text}");
         assert!(text.contains("not in allowed_commands"), "reason: {text}");
-        assert!(text.contains("[verify]"), "snippet header: {text}");
         assert!(
-            text.contains("allowed_commands = [\"curl\"]"),
-            "snippet: {text}"
+            text.ends_with("ledgerful config set \"verify.allowed_commands=['curl']\""),
+            "fix: {text}"
         );
+    }
+
+    #[test]
+    fn the_fix_keeps_the_users_own_entries() {
+        let policy = merge_process_policy(
+            &builtin_allowed_commands(),
+            &["my-tool".to_string()],
+            &["rm".to_string()],
+            None,
+            300,
+        );
+        let fix = |command: &str| {
+            check_policy(command, &policy)
+                .expect_err(command)
+                .to_string()
+        };
+        assert!(
+            fix("java").ends_with("\"verify.allowed_commands=['my-tool', 'java']\""),
+            "{}",
+            fix("java")
+        );
+        assert!(fix("rm").contains("remove it from `denied_commands`"));
+        assert!(fix("it's").contains("add \"it's\" to `allowed_commands` below"));
     }
 
     #[rstest]

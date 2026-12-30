@@ -284,7 +284,10 @@ Human dry-run first product line is always `scope:` (`scope: fast` or
 full line. Fully-clean auto-policy dry-run skips `OutcomePredictor`
 (no stale Predicted Impacts). Docs-only dirty trees (CHANGELOG / `*.md`)
 are material and still predict. On MappingRefuse `--dry-run`,
-that line is **above** the greppable ℹ reason:
+that line is **above** the greppable ℹ reason. A refused text run, live or
+`--dry-run`, gives the reason on standard output only; standard error says
+`No check ran: fast scope was refused for the reason above.` `--json` and the
+pre-push hook keep the reason where it was (0860):
 
 ```text
 scope: fast
