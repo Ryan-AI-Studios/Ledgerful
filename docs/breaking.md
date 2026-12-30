@@ -18,6 +18,20 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Go calls follow the import to their package (0863)
+
+`cart.New()` is now a call of the function `New` of the package that `cart` is, by `go.mod` and the `package` line. Before, a call into another package was almost never linked.
+
+Links that Go does not have are gone:
+
+- A plain call `name()` no longer reaches a method or a function of another folder (except through a dot import), so `len()` or `close()` no longer name a method.
+- A method call `value.name()` no longer reaches a plain function, and a small first letter only reaches the same folder.
+- A call of a parameter or local variable is stored as a call of a value (`DYNAMIC`).
+
+A changed function can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher; where a wrong link is gone it can be lower, and `dead-code` can name more. The new `RESOLVE_RULES` marks a call graph of an older release `incomplete` until it is built again with `ledgerful index --analyze-graph`. No stored file facts change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "Go calls".
+
 ### A method called on a class in Python names it (0850)
 
 `Kit.create()`, `Kit.make()` and `Kit.setup(self)` on a class of the project are now linked to the method of `Kit`, also for an imported class and as `kit.Kit.create()` after `from pkg import kit`. Before, an imported class gave no target, and a class name that two files share gave `AMBIGUOUS`.

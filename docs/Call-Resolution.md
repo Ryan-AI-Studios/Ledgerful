@@ -1186,6 +1186,53 @@ the same name, their links follow with the next `index`.
 callers again: when a file gives out another function under a name and keeps the old one,
 links to the old one stay until the next `index`.
 
+## Go calls (0863)
+
+### `package.Function()`
+
+A call through an import, also `package.Function[T]()`, goes to the function of that
+package.
+
+- **The folder.** The `module` line of each `go.mod` of the project gives the module
+  paths. The import path leads to a folder of the module whose path is the longest start
+  of it; of two modules with one path, the one of the calling file. A folder below
+  another `go.mod` is not part of a module. `replace`, `go.work` and vendored copies are
+  not read. A path that leads to no folder with an indexed `.go` file is from outside and
+  stays unlinked.
+- **The name.** The alias of the import, else the name in the `package` line of the
+  folder's files (not `_test.go` files), so `…/my-util` can be `util` and `…/v8` can be
+  `redis`. For a package from outside, the last part of the path serves, without a
+  major version such as `v8` or `.v3`.
+- **The target.** A function (no method) of that name in a file of the folder, not in a
+  `_test.go` file. Several, such as files for different systems, are `AMBIGUOUS`. None, as
+  for a type conversion `pkg.Type(x)`, stays unlinked.
+- **Hidden.** A parameter, receiver, named result, variable, constant or type of the
+  function with the name of the import hides it, from the end of its declaration to the
+  end of its block: in `config := config.Load()` the right side is the package, and
+  `config.Get()` after it is a method call. A blank import and a dot import bring no
+  name in.
+
+### `name()` and `value.name()`
+
+- A plain call goes to a function of the same folder, or of a dot import of a package of
+  the project (exported names). It never reaches a method, and a function of a
+  `_test.go` file only from a `_test.go` file. A built-in such as `len` or `close` is
+  linked only when the folder has a function of that name. A call of a parameter or a
+  local variable is a call of a value and is not linked.
+- A method call goes to a method, never to a plain function. A name with a small first
+  letter only reaches a method of the same folder. The type of `value` is not found: the
+  method is matched by its name.
+
+A call outside every function, such as `var x = cart.New()`, is a use of the file when
+it is a plain or a package call.
+
+A changed `go.mod` or `package` line takes effect with the next `ledgerful index`.
+
+**Not followed:** `replace` and `go.work`; a `_test` package that calls what an
+`export_test.go` declares; a method of a value by its type; a handler of another package
+written as `api.Checkout` in a route when several functions have that name (it is taken
+by name, as before).
+
 ## Honesty ceiling (quantitative)
 
 Measured on a clean full index of this repo (mostly Rust), the realistic ceiling
@@ -1202,9 +1249,8 @@ for name+path heuristics is roughly **1–2% of structural edges**:
   (`insert`, `len`) has no link from `x.insert()` unless `x` is `self`.
 - **Glob / wildcard imports** bind names this engine cannot enumerate and never
   prove locality.
-- **Go imports** whose package name diverges from the import path's last segment
-  (e.g. `…/my-util` declaring `package util`) are not statically resolvable at
-  file level without a directory-level package parse.
+- **Go method calls** are matched by the method's name, as the type of the value is
+  not inferred. Go `replace` and `go.work` are not read (see "Go calls").
 
 ## SCIP augment (0095)
 
@@ -1434,6 +1480,7 @@ Other stacks are out of the map until extractors exist. Empty `api_routes` →
 ### Go positioning (honest)
 
 Ledgerful **does** ship Gin / `net/http` route extractors and Go call extractors.
+A call of `package.Function()` is followed to its package (see "Go calls").
 That is **not** a claim of CRG-parity path tracing. Peer CRG FAQ material documents
 weaker Go flow detection (order-of-magnitude **~33% recall** on some Go fixtures)
 versus stronger TypeScript/Python paths. Ledgerful `affectedFlows` is still a

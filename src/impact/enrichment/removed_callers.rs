@@ -9,8 +9,10 @@ use crate::impact::enrichment::previous_version::{blank_out, disk_holds};
 use crate::impact::packet::{Callee, ChangedFile, ImpactPacket, primary_changes};
 use crate::index::call_facts::ASSIGNED;
 use crate::index::languages;
+use crate::index::languages::go::GoNames;
 use crate::index::resolve::{
-    Family, FileBindings, ImportIndex, PathTarget, file_family, normalize_callee_name,
+    Family, FileBindings, ImportIndex, PathTarget, file_family, go_package_folder,
+    normalize_callee_name,
 };
 use crate::index::rows::load_all_file_bindings;
 use crate::index::std_methods::is_std_method;
@@ -243,6 +245,7 @@ pub(crate) fn find(
         });
         if finder_runs {
             let finder = Finder {
+                root: project_root,
                 imports,
                 bindings: loaded,
                 unique_names: unheld(conn, packet, &gone, &targets, "symbol_name")?,
@@ -648,6 +651,10 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
 /// The positions of the targets of each name.
 fn by_name(targets: &[Target]) -> HashMap<&str, Vec<usize>> {
     let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -935,6 +942,8 @@ fn has_name(family: Family, code: &str, name: &str, private: bool) -> bool {
 
 /// Says which removed function a call without a target means.
 struct Finder<'a> {
+    /// Where the Go imports of a caller are read.
+    root: &'a Path,
     targets: &'a [Target],
     by_name: HashMap<&'a str, Vec<usize>>,
     imports: ImportIndex,
@@ -1001,6 +1010,32 @@ impl Finder<'_> {
         })
     }
 
+    /// The imports of the Go file of `call` that `x` can be, each with its
+    /// folder of the project; for `None`, the dot imports.
+    fn go_imports(&self, call: &Call, x: Option<&str>) -> Vec<Option<String>> {
+        let names = read_to_string_with_encoding(&self.root.join(&call.file))
+            .ok()
+            .and_then(|text| GoNames::read(&text).ok());
+        let Some(names) = names else {
+            return Vec::new();
+        };
+        let found = |path: &str, x: &str, aliased| {
+            go_package_folder(&self.imports, &call.file, path, x, aliased)
+        };
+        match x {
+            // The name stored with its package is no local one.
+            Some(x) => names
+                .imports_of(x, usize::MAX)
+                .into_iter()
+                .filter_map(|import| found(&import.path, x, import.alias.is_some()))
+                .collect(),
+            None => names
+                .dot_imports()
+                .filter_map(|path| found(path, ".", true))
+                .collect(),
+        }
+    }
+
     /// `name(..)`, or a Rust, Go or C++ method call, which has no receiver.
     fn plain(&self, call: &Call, family: Family, name: &str) -> Vec<usize> {
         let file_bindings = self.bindings.get(&call.file_id);
@@ -1040,10 +1075,24 @@ impl Finder<'_> {
             }
         }
 
+        let method_call = call.kind == "METHOD_CALL";
+        // A plain Go call stays in its folder, or takes a dot import (0863).
+        if family == Family::Go && !method_call {
+            if !self.by_name.contains_key(name) {
+                return Vec::new();
+            }
+            let dots = self.go_imports(call, None);
+            return self.named(family, name, |t| {
+                let folder = folder_of(&t.path);
+                !t.method
+                    && (folder == folder_of(&call.file)
+                        || dots.iter().flatten().any(|dot| dot == folder))
+            });
+        }
+
         if !self.unique_names.contains(name) || is_std_method(name) {
             return Vec::new();
         }
-        let method_call = call.kind == "METHOD_CALL";
         let glob = file_bindings.is_some_and(|b| b.contains_key("*"));
 
         // A chain that starts at a path says which type it goes on with.
@@ -1089,7 +1138,11 @@ impl Finder<'_> {
             Family::Script | Family::Python => {
                 !t.method && !method_call && (glob || t.files.contains(&call.file_id))
             }
-            Family::Go => t.method == method_call,
+            Family::Go => {
+                t.method
+                    && (name.starts_with(char::is_uppercase)
+                        || folder_of(&t.path) == folder_of(&call.file))
+            }
             Family::C => t.method || !method_call,
             Family::Java => true,
         });
@@ -1154,14 +1207,20 @@ impl Finder<'_> {
         };
         let mut found = self.in_files(family, name, &files);
 
-        // A Go package is named after its folder.
+        // `x.name` of a Go import: a function that left that folder.
         if family == Family::Go
-            && let [package] = qualifier
-            && self.unique_names.contains(name)
+            && let [x] = qualifier
         {
-            found.extend(self.named(family, name, |t| {
-                !t.method && t.path.rsplit('/').nth(1) == Some(*package)
-            }));
+            let imports = self.go_imports(call, Some(x));
+            outside = !imports.is_empty();
+            if let [Some(folder)] = imports.as_slice() {
+                found.extend(self.left(family, name, |t| {
+                    !t.method
+                        && folder_of(&t.path) == folder
+                        && (!t.moved || folder_of(&t.new_path) != folder)
+                        && !t.path.ends_with("_test.go")
+                }));
+            }
         }
 
         // The type of a method, unless it is one of a package.
@@ -1261,6 +1320,7 @@ mod tests {
     fn finder<'a>(targets: &'a [Target], unique: &[&str]) -> Finder<'a> {
         let unique: HashSet<String> = unique.iter().map(|name| (*name).to_string()).collect();
         Finder {
+            root: Path::new("no-such-root"),
             targets,
             by_name: by_name(targets),
             imports: ImportIndex::default(),

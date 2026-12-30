@@ -1,6 +1,7 @@
 use super::ProjectIndexer;
 use crate::index::analysis::analyze_file;
 use crate::index::derived_rows::{self, Built, FileRows};
+use crate::index::derived_steps::GO_MODULES_KEY;
 use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
@@ -1089,7 +1090,46 @@ pub(crate) fn upsert_batch_rows(
     Ok(ids)
 }
 
+/// The `go.mod` files above the indexed Go files, as one digest; `None` when
+/// there is none.
+fn go_modules_digest(
+    conn: &rusqlite::Connection,
+    repo: &std::path::Path,
+) -> Result<Option<String>> {
+    let mut read = conn
+        .prepare(
+            "SELECT file_path FROM project_files \
+             WHERE file_path LIKE '%.go' AND COALESCE(parse_status, '') <> 'DELETED'",
+        )
+        .into_diagnostic()?;
+    let mut folders = std::collections::BTreeSet::new();
+    let paths = read
+        .query_map([], |row| row.get::<_, String>(0))
+        .into_diagnostic()?;
+    for path in paths {
+        let path = path.into_diagnostic()?.replace('\\', "/");
+        let mut folder = path.as_str();
+        while let Some((above, _)) = folder.rsplit_once('/') {
+            folders.insert(above.to_string());
+            folder = above;
+        }
+        folders.insert(String::new());
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut found = false;
+    for folder in folders {
+        if let Ok(text) = std::fs::read(repo.join(&folder).join("go.mod")) {
+            found = true;
+            hasher.update(folder.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(blake3::hash(&text).as_bytes());
+        }
+    }
+    Ok(found.then(|| hasher.finalize().to_hex().to_string()))
+}
+
 pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
+    let repo_path = indexer.repo_path.clone();
     let conn = indexer.storage.get_connection_mut();
     let tx = conn.unchecked_transaction().into_diagnostic()?;
     let now = chrono::Utc::now().to_rfc3339();
@@ -1107,6 +1147,18 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
         )
         .into_diagnostic()?;
     }
+
+    match go_modules_digest(&tx, repo_path.as_std_path())? {
+        Some(digest) => tx.execute(
+            "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",
+            (GO_MODULES_KEY, digest),
+        ),
+        None => tx.execute(
+            "DELETE FROM index_metadata WHERE key = ?1",
+            [GO_MODULES_KEY],
+        ),
+    }
+    .into_diagnostic()?;
 
     // Honest HEAD metadata for verify fast-scope staleness (0135).
     // When git HEAD is resolvable, persist it; when unresolvable (non-git,

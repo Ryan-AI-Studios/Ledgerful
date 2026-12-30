@@ -8,8 +8,8 @@
 use crate::index::languages;
 use crate::index::resolve::{
     Family, ResolveInput, ResolveResult, file_family, is_callable_kind, resolve_constructed,
-    resolve_constructor, resolve_given, resolve_loaded, resolve_made, resolve_module_call,
-    resolve_value, unlinked_call,
+    resolve_constructor, resolve_given, resolve_go, resolve_loaded, resolve_made,
+    resolve_module_call, resolve_value, unlinked_call,
 };
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -57,7 +57,7 @@ impl<'c> FileUseCollector<'c> {
             content,
             read: matches!(
                 file_family(path),
-                Some(Family::Rust | Family::Script | Family::Python)
+                Some(Family::Rust | Family::Script | Family::Python | Family::Go)
             ),
             seen: HashSet::new(),
             functions: OnceCell::new(),
@@ -69,7 +69,11 @@ impl<'c> FileUseCollector<'c> {
     /// A named caller that the index does not have is a function all the same,
     /// so only the names that the extractors give without one count.
     pub(crate) fn takes(&self, call: &CallEdge) -> bool {
-        self.read && matches!(call.caller_name.as_str(), "<module>" | "<arrow>")
+        self.read
+            && matches!(
+                call.caller_name.as_str(),
+                "<module>" | "<arrow>" | "<package>" | "<func_literal>"
+            )
     }
 
     /// Keeps `call` when it has one sure target. `symbols` are those of the
@@ -106,6 +110,10 @@ impl<'c> FileUseCollector<'c> {
     /// Whether the file defines the symbol inside a function, also one that is
     /// no symbol, such as the callback of a test block. `true` when unsure.
     fn is_inside_function(&self, symbol_id: i64, symbols: &[CallerLookupRow]) -> bool {
+        // Go has no function inside a function that is a symbol.
+        if file_family(self.path) == Some(Family::Go) {
+            return false;
+        }
         let span = symbols
             .iter()
             .find(|row| row.id == symbol_id && is_callable_kind(&row.symbol_kind))
@@ -128,6 +136,10 @@ impl<'c> FileUseCollector<'c> {
 /// that name in the project, and no method of a value that nothing tells.
 fn resolve_use(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let name = call.callee_name.as_str();
+    // Go: a plain or a package call, never a method by its name (0863).
+    if let Some(found) = resolve_go(&input, call, false) {
+        return found;
+    }
     // A value, unless an import gives the local its function (0817).
     if call.call_kind == CallKind::Dynamic {
         return resolve_given(&input)

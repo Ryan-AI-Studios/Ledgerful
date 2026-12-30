@@ -20,6 +20,9 @@ use std::path::Path;
 use tracing::{debug, info, warn};
 
 const KEY: &str = "derived_steps_done";
+/// A digest of the `go.mod` files: they say where a Go call goes (0863) and
+/// have no row in `project_files`.
+pub(crate) const GO_MODULES_KEY: &str = "go_modules";
 
 /// The names that the output gives the skipped steps.
 pub(crate) const STEP_NAMES: [&str; 4] = ["call_graph", "routes", "data_models", "observability"];
@@ -280,7 +283,16 @@ fn inputs(conn: &Connection, program: &str) -> Result<String> {
         .into_diagnostic()?
         .collect::<std::result::Result<Vec<_>, _>>()
         .into_diagnostic()?;
-    let bytes = serde_json::to_vec(&(program, generation, files, generated)).into_diagnostic()?;
+    let go_modules: Option<String> = conn
+        .query_row(
+            "SELECT value FROM index_metadata WHERE key = ?1",
+            [GO_MODULES_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .into_diagnostic()?;
+    let bytes = serde_json::to_vec(&(program, generation, files, generated, go_modules))
+        .into_diagnostic()?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 

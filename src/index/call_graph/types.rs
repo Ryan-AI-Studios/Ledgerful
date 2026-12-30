@@ -76,6 +76,11 @@ pub(crate) fn constructed(evidence: &str) -> Option<&str> {
         .then_some(class)
 }
 
+/// Before the name in front of a Go call and the paths of the imports that it
+/// can be, `=path` for a written alias, at the end of the evidence (0863). `.`
+/// stands for the dot imports of a plain call.
+pub(crate) const GO_EVIDENCE: &str = " #go:";
+
 /// Before `Owner.name` at the end of the evidence of `this.name` or `super.name`
 /// in a script, when the file says which method that is (0816).
 pub(crate) const THIS_EVIDENCE: &str = " #this:";
@@ -152,6 +157,9 @@ pub(crate) fn init_mark(evidence: &str) -> Option<InitMark<'_>> {
 /// The evidence as it is stored and shown, without a mark at its end that only
 /// the resolver reads. Calls are never resolved again from stored rows.
 pub(crate) fn stored_evidence(evidence: &str) -> &str {
+    if let Some((text, _)) = evidence.rsplit_once(GO_EVIDENCE) {
+        return text;
+    }
     if this_mark(evidence).is_some()
         || constructed(evidence).is_some()
         || init_mark(evidence).is_some()

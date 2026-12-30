@@ -18,9 +18,11 @@ use crate::index::std_methods::{is_script_builtin_method, is_std_method};
 use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
 
+mod go;
 mod imports;
 mod inline;
 mod module_calls;
+pub(crate) use go::{go_package_folder, resolve_go};
 pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
