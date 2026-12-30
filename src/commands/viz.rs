@@ -298,6 +298,9 @@ pub fn execute_viz(
     println!("{banner}");
     println!("Visualization generated at {}", out.display());
     println!("{}", format_graph_drawn(nodes.len(), edges.len()));
+    if let Some(notice) = cozo.graph_not_built_notice() {
+        eprintln!("{notice}");
+    }
     Ok(())
 }
 

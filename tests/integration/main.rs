@@ -135,6 +135,7 @@ mod cli_verify_rules;
 mod cli_verify_stacks;
 mod cli_viz;
 mod cli_watch;
+mod cli_young_project;
 mod common;
 mod complexity_scoring;
 mod config_schema_diff_honesty;
