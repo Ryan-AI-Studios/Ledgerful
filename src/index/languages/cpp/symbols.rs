@@ -22,7 +22,6 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     };
     collect_cpp_symbols(tree.root_node(), &mut Vec::new(), walk, &mut symbols);
 
-    share_marks(&mut symbols);
     // Deterministic order for stable index output
     symbols.sort_by(|a, b| {
         a.name
@@ -39,6 +38,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
             .then(is_declaration(b).cmp(&is_declaration(a)))
             .then(is_internal(b).cmp(&is_internal(a)))
     });
+    // Only now: the order needs what each row says for itself.
+    share_marks(&mut symbols);
 
     Ok(Some(symbols))
 }
@@ -541,6 +542,23 @@ void use_add() {
             let symbols = extract_symbols(&text).unwrap().unwrap();
             let found = symbols.iter().find(|s| s.name == name).unwrap();
             assert_eq!(found.metadata.get(META_C_SCOPE), None, "{symbols:?}");
+        }
+    }
+
+    #[test]
+    fn the_overload_with_a_body_is_the_row_that_is_kept() {
+        let source = "class Lock {\npublic:\n  Lock(int *mu) { mu_ = mu; }\n  \
+                      Lock(const Lock &) = delete;\n};\n\
+                      int size(int a) { return a; }\nint size(long a);\n";
+        let symbols = extract_symbols(source).unwrap().unwrap();
+        // The index keeps the last row of a name.
+        for (name, kind, line) in [
+            ("Lock", SymbolKind::Method, 3),
+            ("size", SymbolKind::Function, 6),
+        ] {
+            let kept = symbols.iter().rfind(|s| s.name == name && s.kind == kind);
+            assert_eq!(kept.unwrap().line_start, Some(line), "{symbols:?}");
+            assert!(!is_declaration(kept.unwrap()), "{symbols:?}");
         }
     }
 
