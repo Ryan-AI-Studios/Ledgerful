@@ -1231,7 +1231,8 @@ A changed `go.mod` or `package` line takes effect with the next `ledgerful index
 **Not followed:** `replace` and `go.work`; a `_test` package that calls what an
 `export_test.go` declares; a method of a value by its type; a handler of another package
 written as `api.Checkout` in a route when several functions have that name (it is taken
-by name, as before).
+by name, as before); after a function is removed or renamed, a file that calls it only
+outside every function (its calls inside functions are found).
 
 ## Honesty ceiling (quantitative)
 
