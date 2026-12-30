@@ -134,10 +134,12 @@ fn log_lines_are_short_unless_detail_is_asked_for() {
     ] {
         let stderr = detailed.stderr;
         let line = stderr.lines().find(|line| line.contains(message));
-        // Time, level, module path, message. No color codes in a pipe.
+        // Time, level, module path (after the span with `--verbose`), message.
+        // No color codes in a pipe.
         assert!(
             line.is_some_and(|line| line.starts_with("20")
-                && line.contains("WARN ledgerful::commands::ask::gather: ")),
+                && line.contains(" WARN ")
+                && line.contains("ledgerful::commands::ask::gather: ")),
             "{stderr}"
         );
         assert!(!stderr.contains('\x1b'), "{stderr}");
