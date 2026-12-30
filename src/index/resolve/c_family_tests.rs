@@ -173,6 +173,13 @@ fn a_function_of_another_namespace_is_no_definition() {
     assert_eq!(global, "device.h");
     let named = call_as(&project, "run.cpp", "close", CallKind::Direct, Some("io"));
     assert_eq!(named, "io.cpp");
+    // Also when the library header has a place that the parser cannot read.
+    let unread = (
+        "device.h",
+        "int broken(void) {\n#if X\n  if (b) {\n#else\n  if (c) {\n#endif\n  }\n  return 1;\n}\n\
+         int close(int handle);\n",
+    );
+    assert_ne!(call(&[unread, own, caller], "run.cpp", "close"), "io.cpp");
     // Control: its own declaration gives way.
     let header = ("io.hpp", "namespace io {\nint close(int handle);\n}\n");
     assert_eq!(call(&[header, own, caller], "run.cpp", "close"), "io.cpp");
