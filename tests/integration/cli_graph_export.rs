@@ -254,7 +254,7 @@ fn graph_export__does_not_init_state() {
     let (stdout, stderr, code) = run(tmp.path(), &["graph", "export", "--format", "graphml"]);
     assert_ne!(code, 0);
     assert!(stderr.contains("Ledgerful is not set up"), "{stderr}");
-    assert!(stderr.contains("ledgerful scan"), "{stderr}");
+    assert!(stderr.contains("`ledgerful init`"), "{stderr}");
     assert!(
         !tmp.path().join(".ledgerful").exists(),
         "export must not create .ledgerful"
