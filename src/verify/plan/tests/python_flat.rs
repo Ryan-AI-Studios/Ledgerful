@@ -76,6 +76,13 @@ fn a_second_module_of_the_name_refuses_and_both_are_named() {
         "shop/cart.py",
         "; shop/cart.py and other/Cart.py share the name",
     );
+    // A package folder is a module too.
+    assert_refuses(
+        &["utils/cart.py", "app/cart/__init__.py", TEST],
+        modified(&["utils/cart.py"]),
+        "utils/cart.py",
+        "; utils/cart.py and app/cart/__init__.py share the name",
+    );
     // Without a candidate the second module is not the reason.
     assert_refuses(
         &["shop/cart.py", "other/cart.py"],

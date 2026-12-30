@@ -515,6 +515,8 @@ fn status_compact(
         eprintln!("  Recover with: {hint}");
     }
     if exit_code {
+        // The recovery hint above settles the transaction of a stopped promotion.
+        let pending: &[Transaction] = if signals.promote_orphan { &[] } else { pending };
         for blocker in blocker_lines(pending, unaudited) {
             eprintln!("{blocker}");
         }
