@@ -9,12 +9,16 @@ use super::{Family, ResolveCandidate, ResolveInput, file_family};
 use crate::index::std_methods::is_cpp_std_method;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// The function is only declared here: there is no body.
 pub(crate) const META_C_DECLARATION: &str = "cDeclaration";
 /// `static` outside a class, or in an unnamed namespace.
 pub(crate) const META_C_INTERNAL: &str = "cInternal";
+/// The namespaces and types around the function that its qualified name leaves
+/// out, as `ns.Outer`.
+pub(crate) const META_C_SCOPE: &str = "cScope";
 
 /// `index_metadata` key and value that say the C and C++ rows carry these marks.
 pub(crate) const C_FACTS_KEY: &str = "c_facts";
@@ -28,6 +32,7 @@ pub(crate) const INCLUDES_BINDING: &str = "#includes";
 pub(super) struct CFacts {
     declarations: HashSet<i64>,
     internal: HashSet<i64>,
+    scopes: HashMap<i64, String>,
 }
 
 impl CFacts {
@@ -38,6 +43,14 @@ impl CFacts {
         if metadata.contains_key(META_C_INTERNAL) {
             self.internal.insert(symbol_id);
         }
+        if let Some(scope) = metadata.get(META_C_SCOPE) {
+            self.scopes.insert(symbol_id, scope.clone());
+        }
+    }
+
+    fn full_name<'a>(&self, c: &'a ResolveCandidate) -> Cow<'a, str> {
+        let scope = self.scopes.get(&c.symbol_id).map(String::as_str);
+        full_name(scope, own_name(c))
     }
 }
 
@@ -61,21 +74,22 @@ fn own_name(c: &ResolveCandidate) -> &str {
     }
 }
 
-/// Whether a definition of the name `defined` can be that of a declaration of
-/// the name `declared`: they agree, or the definition only adds what is around
-/// it. For `Widget.value` that is `ns.Widget.value`. For `add` it is `ns.add`,
-/// where `ns` is a namespace, and not the method `Widget.add`.
-fn defines(declared: &str, defined: &str, is_namespace: impl Fn(&str) -> bool) -> bool {
-    if declared == defined {
-        return true;
+/// The name with every namespace and type around it: `ns.Widget.value`.
+fn full_name<'a>(scope: Option<&str>, own: &'a str) -> Cow<'a, str> {
+    match scope {
+        Some(scope) => Cow::Owned(format!("{scope}.{own}")),
+        None => Cow::Borrowed(own),
     }
-    let Some(around) = defined
-        .strip_suffix(declared)
-        .and_then(|around| around.strip_suffix('.'))
-    else {
-        return false;
-    };
-    declared.contains('.') || is_namespace(around.rsplit('.').next().unwrap_or(around))
+}
+
+/// Whether a definition that is written as `Widget::value`, with the full name
+/// `defined`, can be that of the declaration `declared` in a namespace: after
+/// `using namespace ns;` it is the one of `ns.Widget.value`. Only for a
+/// definition without a declaration of its very name.
+fn defines_after_using(declared: &str, defined: &str) -> bool {
+    declared
+        .strip_suffix(defined)
+        .is_some_and(|around| around.ends_with('.'))
 }
 
 impl ResolveInput<'_> {
@@ -94,36 +108,59 @@ impl ResolveInput<'_> {
                 || c.file_id == self.caller_file_id
                 || self.shares_internal(c.file_id)
         });
-        self.retain_named_owner(reach.owner, matches);
-        let definitions: Vec<&str> = matches
+        self.retain_named_owner(facts, reach.owner, matches);
+        let is_declared = |c: &&ResolveCandidate| facts.declarations.contains(&c.symbol_id);
+        if !matches.iter().any(is_declared) || matches.iter().all(is_declared) {
+            return;
+        }
+        let declared: HashSet<Cow<'_, str>> = matches
             .iter()
-            .filter(|c| !facts.declarations.contains(&c.symbol_id))
-            .map(|c| own_name(c))
+            .filter(|c| is_declared(c))
+            .map(|c| facts.full_name(c))
             .collect();
-        let is_namespace = |name: &str| {
-            let named = self.candidates_by_bare_name.get(name);
-            named
-                .into_iter()
-                .flatten()
-                .any(|c| c.symbol_kind == "Module" && self.family(c.file_id) == Some(Family::C))
-        };
+        let mut defined = HashSet::new();
+        let mut after_using = Vec::new();
+        for c in matches.iter().filter(|c| !is_declared(c)) {
+            let name = facts.full_name(c);
+            if !declared.contains(&name) && own_name(c).contains('.') {
+                after_using.push(name);
+            } else {
+                defined.insert(name);
+            }
+        }
         // A declaration of something else, as of a library outside the project,
         // stays: nothing says which of the two is called.
         matches.retain(|c| {
-            !facts.declarations.contains(&c.symbol_id)
-                || !definitions
+            if !is_declared(c) {
+                return true;
+            }
+            let name = facts.full_name(c);
+            !defined.contains(&name)
+                && !after_using
                     .iter()
-                    .any(|defined| defines(own_name(c), defined, is_namespace))
+                    .any(|definition| defines_after_using(&name, definition))
         });
     }
 
     /// `std::move()` is no function of the project, and `Status::ok()` is the
     /// `ok` of `Status` when there is one. Without one, `Status` can be a
-    /// namespace, an alias or a class that inherits it.
-    fn retain_named_owner(&self, owner: Option<&str>, matches: &mut Vec<&ResolveCandidate>) {
+    /// namespace, an alias or a class that inherits it. `::close()` is outside
+    /// every namespace and type.
+    fn retain_named_owner(
+        &self,
+        facts: &CFacts,
+        owner: Option<&str>,
+        matches: &mut Vec<&ResolveCandidate>,
+    ) {
         let Some(owner) = owner else {
             return;
         };
+        if owner.is_empty() {
+            matches.retain(|c| !facts.full_name(c).contains('.'));
+            return;
+        }
+        // `::std::move()` is `std::move()`.
+        let owner = owner.strip_prefix('.').unwrap_or(owner);
         if owner == "std" || owner.starts_with("std.") {
             matches.clear();
             return;
@@ -133,8 +170,8 @@ impl ResolveInput<'_> {
             return;
         }
         let is_named = |c: &&ResolveCandidate| {
-            let around = c.qualified_name.strip_suffix(c.symbol_name.as_str());
-            around
+            let name = facts.full_name(c);
+            name.strip_suffix(c.symbol_name.as_str())
                 .and_then(|around| around.strip_suffix('.'))
                 .is_some_and(|around| around.rsplit('.').next() == Some(class))
         };
@@ -196,13 +233,15 @@ pub(crate) struct CDefinition {
     pub used: bool,
 }
 
-/// Every pair of a declaration and a definition of its name, for the readers of
-/// a stored index. See [`defines`] for the names.
+/// Every pair of a declaration and its definition, for the readers of a stored
+/// index. The names agree as in [`ResolveInput::retain_c_targets`].
 pub(crate) fn c_definitions(conn: &Connection) -> Result<Vec<CDefinition>> {
-    let namespaces: HashSet<String> = conn
-        .prepare("SELECT DISTINCT symbol_name FROM project_symbols WHERE symbol_kind = 'Module'")
-        .and_then(|mut stmt| stmt.query_map([], |row| row.get(0))?.collect())
-        .into_diagnostic()?;
+    let scope = |row: &str| {
+        format!(
+            "CASE WHEN instr(IFNULL({row}.metadata, ''), '\"{META_C_SCOPE}\"') > 0
+                  THEN json_extract({row}.metadata, '$.{META_C_SCOPE}') END"
+        )
+    };
     let mut stmt = conn
         .prepare(&format!(
             "SELECT d.id, x.id, IFNULL(NULLIF(d.qualified_name, ''), d.symbol_name),
@@ -211,39 +250,59 @@ pub(crate) fn c_definitions(conn: &Connection) -> Result<Vec<CDefinition>> {
                     instr(IFNULL(x.metadata, ''), '\"{META_C_INTERNAL}\"') > 0,
                     IFNULL(x.entrypoint_kind, '') IN ('ENTRYPOINT', 'HANDLER', 'PUBLIC_API')
                       OR EXISTS (SELECT 1 FROM structural_edges e WHERE e.callee_symbol_id = x.id)
-                      OR EXISTS (SELECT 1 FROM file_uses u WHERE u.callee_symbol_id = x.id)
+                      OR EXISTS (SELECT 1 FROM file_uses u WHERE u.callee_symbol_id = x.id),
+                    {}, {}
              FROM project_symbols d
              JOIN project_files df ON df.id = d.file_id
              JOIN project_symbols x ON x.symbol_name = d.symbol_name
              JOIN project_files xf ON xf.id = x.file_id
              WHERE instr(IFNULL(d.metadata, ''), '\"{META_C_DECLARATION}\"') > 0
                AND instr(IFNULL(x.metadata, ''), '\"{META_C_DECLARATION}\"') = 0
-               AND x.symbol_kind IN ('Function', 'Method')"
+               AND x.symbol_kind IN ('Function', 'Method')",
+            scope("d"),
+            scope("x"),
         ))
         .into_diagnostic()?;
     let mut rows = stmt.query([]).into_diagnostic()?;
     let mut found = Vec::new();
+    let mut after_using = Vec::new();
+    let mut declared_itself: HashSet<i64> = HashSet::new();
     while let Some(row) = rows.next().into_diagnostic()? {
-        let declared: String = row.get(2).into_diagnostic()?;
-        let defined: String = row.get(3).into_diagnostic()?;
+        let own_declared: String = row.get(2).into_diagnostic()?;
+        let own_defined: String = row.get(3).into_diagnostic()?;
+        let declared_scope: Option<String> = row.get(10).into_diagnostic()?;
+        let defined_scope: Option<String> = row.get(11).into_diagnostic()?;
+        let declared = full_name(declared_scope.as_deref(), &own_declared);
+        let defined = full_name(defined_scope.as_deref(), &own_defined);
+        let same_name = declared == defined;
+        if !same_name && !(own_defined.contains('.') && defines_after_using(&declared, &defined)) {
+            continue;
+        }
         let same_file =
             row.get::<_, i64>(4).into_diagnostic()? == row.get::<_, i64>(5).into_diagnostic()?;
         let declared_in: String = row.get(6).into_diagnostic()?;
         let defined_in: String = row.get(7).into_diagnostic()?;
         let internal: bool = row.get(8).into_diagnostic()?;
-        if !defines(&declared, &defined, |name| namespaces.contains(name))
-            || file_family(&declared_in) != Some(Family::C)
+        if file_family(&declared_in) != Some(Family::C)
             || file_family(&defined_in) != Some(Family::C)
             || (internal && !same_file && !is_header(&defined_in))
         {
             continue;
         }
-        found.push(CDefinition {
+        let pair = CDefinition {
             declaration: row.get(0).into_diagnostic()?,
             definition: row.get(1).into_diagnostic()?,
             used: row.get(9).into_diagnostic()?,
-        });
+        };
+        if same_name {
+            declared_itself.insert(pair.definition);
+            found.push(pair);
+        } else {
+            after_using.push(pair);
+        }
     }
+    after_using.retain(|pair| !declared_itself.contains(&pair.definition));
+    found.extend(after_using);
     Ok(found)
 }
 

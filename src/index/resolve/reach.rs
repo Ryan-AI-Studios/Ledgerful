@@ -5,7 +5,10 @@
 //! the module tree is not proven, leaves the candidate in.
 
 use super::c_family::CFacts;
-use super::{ImportIndex, META_C_DECLARATION, META_C_INTERNAL, Made, ModuleRef, ResolveCandidate};
+use super::{
+    ImportIndex, META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE, Made, ModuleRef,
+    ResolveCandidate,
+};
 use crate::index::call_graph::{CallEdge, CallKind};
 use crate::index::symbols::META_IN_TESTS;
 use std::collections::{HashMap, HashSet};
@@ -194,6 +197,7 @@ impl RustFacts {
                     META_MOD_FILE,
                     META_C_DECLARATION,
                     META_C_INTERNAL,
+                    META_C_SCOPE,
                 ]
                 .iter()
                 .any(|key| m.contains(key))

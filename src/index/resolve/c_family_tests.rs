@@ -159,6 +159,46 @@ fn a_declaration_gives_way_only_to_its_own_definition() {
 }
 
 #[test]
+fn a_function_of_another_namespace_is_no_definition() {
+    let library = ("device.h", "int close(int handle);\n");
+    let own = (
+        "io.cpp",
+        "namespace io {\nint close(int handle) { return handle; }\n}\n",
+    );
+    let caller = ("run.cpp", "int run() { return close(1); }\n");
+    let project = [library, own, caller];
+    assert_eq!(call(&project, "run.cpp", "close"), "AMBIGUOUS");
+    // `::close()` is the one outside every namespace, also in `io.cpp`.
+    let global = call_as(&project, "io.cpp", "close", CallKind::Direct, Some(""));
+    assert_eq!(global, "device.h");
+    let named = call_as(&project, "run.cpp", "close", CallKind::Direct, Some("io"));
+    assert_eq!(named, "io.cpp");
+    // Control: its own declaration gives way.
+    let header = ("io.hpp", "namespace io {\nint close(int handle);\n}\n");
+    assert_eq!(call(&[header, own, caller], "run.cpp", "close"), "io.cpp");
+}
+
+#[test]
+fn a_method_defined_after_using_a_namespace_is_the_target() {
+    let header = (
+        "w.hpp",
+        "namespace ns {\nclass Widget {\npublic:\n  int value();\n};\n}\n",
+    );
+    let source = (
+        "w.cpp",
+        "using namespace ns;\nint Widget::value() { return 1; }\n",
+    );
+    let caller = ("run.cpp", "int run() { return 0; }\n");
+    assert_eq!(call(&[header, source, caller], "run.cpp", "value"), "w.cpp");
+    // The definition belongs to the class outside the namespace when there is one.
+    let other = ("other.hpp", "class Widget {\npublic:\n  int value();\n};\n");
+    assert_eq!(
+        call(&[header, other, source, caller], "run.cpp", "value"),
+        "AMBIGUOUS"
+    );
+}
+
+#[test]
 fn two_definitions_stay_ambiguous() {
     let second = ("add_win.c", "int add(int a) { return a; }\n");
     assert_eq!(
@@ -258,6 +298,7 @@ fn the_class_that_a_call_names_is_meant() {
     assert_eq!(named("Bad", "Other"), "open.cpp");
     assert_eq!(named("move", "std"), "UNRESOLVED");
     assert_eq!(named("move", "std.ranges"), "UNRESOLVED");
+    assert_eq!(named("move", ".std"), "UNRESOLVED");
     assert_eq!(named("move", ""), "open.cpp");
 }
 

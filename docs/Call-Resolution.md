@@ -1253,8 +1253,9 @@ goes to the definition.
   function of another file is no target, unless that file is a header or the calling file
   includes it as a source file (`#include "impl.c"`).
 - **The choice.** A declaration is left out when its own definition is among the
-  candidates of the name: one with the same qualified name, or with an outer namespace
-  or type added. A declaration without its definition, as of a library outside the
+  candidates of the name: one of the same name in the same namespaces and types. After
+  `using namespace ns;`, a definition written as `Widget::value` is that of
+  `ns::Widget::value`, unless a class `Widget` outside `ns` declares it. A declaration without its definition, as of a library outside the
   project, stays. Then one candidate is the target, one in the calling file
   wins, and several are `AMBIGUOUS`. Declarations alone are matched as before.
 - **A changed declaration.** `scan --impact` and `change-context` show the callers of
@@ -1262,10 +1263,15 @@ goes to the definition.
 - **Dead code.** A declaration of a definition that is called is not listed.
 
 - **What a call names.** `Status::Bad()` goes to the `Bad` of `Status` when there is one.
+  `::close()` goes only to a function outside every namespace and type.
   `std::move()` is never linked. A call on another object, as `list.size()`, is matched
   by the last name, as its type is not known. With several methods of that name it is
   `AMBIGUOUS`, also when one is in the calling file. A method name that the C++ standard library
-  has as well is `AMBIGUOUS`.
+  has as well is never linked by the name alone.
+
+The overloads of a name in one file have one row, so a call goes to that row and not to
+one overload. The same is true of functions of one name in two namespaces of one file.
+Overloads that are defined in different files are `AMBIGUOUS`.
 
 Not followed: overloads by parameter types, macros, function pointers, templates,
 includes of includes, and which of two platform files is meant.
