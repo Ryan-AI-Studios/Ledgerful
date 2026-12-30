@@ -110,7 +110,7 @@ pub fn validate_config(config: &Config) -> Result<()> {
     match (&config.verify.mode, config.verify.steps.is_empty()) {
         (Some(crate::config::model::VerifyMode::Auto), false) => {
             return Err(ConfigError::ValidationFailed {
-                reason: "verify.mode = \"auto\" is invalid with non-empty steps. Silently ignoring steps is unsafe.".to_string(),
+                reason: "verify.mode = \"auto\" is invalid with non-empty steps. Set verify.mode = \"explicit\" to run them. Silently ignoring steps is unsafe.".to_string(),
             }.into());
         }
         (Some(crate::config::model::VerifyMode::Explicit), true) => {

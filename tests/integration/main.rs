@@ -87,6 +87,7 @@ mod cli_migration_prompt;
 mod cli_module_calls;
 mod cli_module_function;
 mod cli_named_callers;
+mod cli_no_fast_check;
 mod cli_no_guessed_calls;
 mod cli_plain_call_imports;
 mod cli_pre_push_committed;

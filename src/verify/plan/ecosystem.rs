@@ -10,8 +10,36 @@ use crate::platform::repository::{DetectionEvidence, DetectionWarning, Repositor
 use std::path::Path;
 
 /// Trigger text for "no fast planner for this repository" (the 0687 refusal).
-/// Byte-identical to the literal that `scoped.rs` carried before this track.
-pub(super) const NO_PLANNER_TRIGGER: &str = "no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config";
+pub(super) const NO_PLANNER_TRIGGER: &str = concat!(
+    "the fast check can choose tests for a Rust project, or for a project that is only Deno, Python, Go or Node, at the repository root, and this project is none of these; run `ledgerful verify --scope full` or ",
+    own_checks_remedy!()
+);
+
+/// What to do after a refusal that no index command can change. The indented lines are TOML that works
+/// when added as described, with a real command in place of the placeholder.
+const OWN_CHECKS_NEXT: &str = r#"Next: ledgerful verify --scope full
+      Or run your own checks. In .ledgerful/config.toml, change the mode line
+      under [verify] and add the step at the end of the file:
+        [verify]
+        mode = "explicit"
+
+        [[verify.steps]]
+        description = "Run my tests"
+        command = "<your test command>""#;
+
+/// The "Next:" text for a fallback reason that names own checks as the remedy:
+/// a project without a planner, and every refusal of the Deno, Python, Go and
+/// Node planners. The refusal for a file that Python, Go or script code reads
+/// comes before them and gets it too. None of them reads the index.
+pub(super) fn own_checks_next(reason: &str) -> Option<&'static str> {
+    [
+        own_checks_remedy!(),
+        super::non_rust_embed::NON_RUST_EMBEDDED,
+    ]
+    .iter()
+    .any(|marker| reason.contains(marker))
+    .then_some(OWN_CHECKS_NEXT)
+}
 
 /// Which ecosystem plans a fast run on the mapped-source path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
