@@ -2232,7 +2232,7 @@ fn cli_verify_python_fast_no_test_refuses_and_fallback_runs_git_checks_only() {
     let value = parse_json(&refused);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other file of the project has the module name)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
         "{value}"
     );
     assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
@@ -2256,7 +2256,7 @@ fn cli_verify_python_fast_no_test_refuses_and_fallback_runs_git_checks_only() {
     let value = parse_json(&allowed);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other file of the project has the module name)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full",
         "{value}"
     );
     assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
@@ -2479,7 +2479,7 @@ fn cli_verify_python_full_allow_full_fallback_dry_run_plans_pytest() {
     assert_eq!(value["scopeExecuted"], "full", "{value}");
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other file of the project has the module name)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full",
         "{value}"
     );
     let commands: Vec<&str> = value["steps"]

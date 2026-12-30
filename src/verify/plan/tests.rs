@@ -10,6 +10,7 @@ mod jest;
 mod mocha;
 mod no_known_test;
 mod node_mirror;
+mod python_flat;
 
 fn empty_packet() -> ImpactPacket {
     ImpactPacket {
@@ -7572,7 +7573,7 @@ fn python_fast_pin_nested_rust_memo_with_python_markers_cargo_selected_as_withou
 
 const PY_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config";
 
-const PY_CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)";
+const PY_CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped; leading folders of that path may be left out when no other file of the project has the module name)";
 
 fn py_refusal(trigger: &str) -> String {
     pinned_refusal(&format!("{trigger}; {PY_REMEDY}"))
@@ -7739,9 +7740,7 @@ fn python_fast_accepted_layouts_table() {
 #[test]
 fn python_fast_refusing_layouts_table() {
     let cases = [
-        ("src/pkg/mod.py", "tests/test_mod.py"),
         ("src/pkg/mod.py", "tests/unit/pkg/test_mod.py"),
-        ("mypkg/sub/mod.py", "tests/sub/test_mod.py"),
         ("app/models.py", "app/tests.py"),
         ("app/models.py", "app/tests/test_views.py"),
         ("pkg/mod.py", "pkg/test_other.py"),
