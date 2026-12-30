@@ -153,6 +153,8 @@ closure, a macro or a symbol outside the index.
      class, see [a method called on a variable](#a-method-called-on-a-variable-0845), and a
      name whose class a field or a written type gives, see
      [a method called on a field or a typed name](#a-method-called-on-a-field-or-a-typed-name-0847).
+     A Python [call on a class](#a-method-called-on-a-class-in-python-0850) is one too, and
+     can also replace the `AMBIGUOUS` of two or more matches.
    Type arguments are ignored (0740): `x.get::<T>()` is read as the method call
    `x.get()`, and `size_of::<T>()`, `a::b::<T>()` or `Type::<T>::new()` as
    `DIRECT` calls of `size_of`, `a.b` and `Type.new`.
@@ -359,7 +361,9 @@ method, or to a package, leaves `X.name()` unlinked; after a `require` the next 
 
 Without such a name, and in Python without a sure class and method of `Kit().name()` (0845,
 below), the only method of the project with the name is meant: `expression.name()` goes to
-the only method `name`, `X.name()` to the only `X.name`. Not when `name` is one that arrays,
+the only method `name`, `X.name()` to the only `X.name`. A Python
+[call on a class](#a-method-called-on-a-class-in-python-0850) that is sure goes to that class.
+Not when `name` is one that arrays,
 strings, maps, promises or other built-ins have too, such as `push`, `get`, `join` or `then`
 (the list is in `src/index/std_methods.rs`): `parts.map(..).join()` is no call of a method
 `join` of the project. This leaves out true calls of such a method on a value, as in
@@ -525,6 +529,58 @@ A file is read for this only when the project has a method of the called name.
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
+### A method called on a class in Python (0850)
+
+`Kit.create()` is a call of the method `create` of the class `Kit`, when `Kit` is surely one
+class of the project at that place. The method can be a `@classmethod`, a `@staticmethod` or
+an ordinary method, as in `Kit.setup(self)`.
+
+**The class** is what `Kit` means [where an object of it is made](#a-method-called-on-a-variable-0845):
+a class that the file declares outside functions and classes, or one that an import gives,
+also under another name, by an import inside a function, a relative import or a re-export
+through `__init__.py`. An import under `if TYPE_CHECKING:` counts, as it does for `Kit()`.
+A module that is imported whole can name it too: `kit.Kit.create()`
+after `from pkg import kit`, `k.Kit.create()` after `import pkg.kit as k`, and
+`pkg.kit.Kit.create()` after `import pkg.kit`.
+
+A class of the calling file without the method asks the class that it extends, as for a
+[variable](#a-method-called-on-a-variable-0845). An imported class without the method is not
+linked. A name that holds an object in the sense of that section is that object, not a class.
+
+**What changes.** A call that was `UNRESOLVED` or `AMBIGUOUS` gets the method of the class. A
+call that was already linked keeps its target. A miss stays as it was: the call is never sent
+to the only method of the name.
+
+**Never a guess.** These rules do not link:
+
+- a `Kit` that is a parameter, a local, a loop variable or a type parameter, one that the file
+  also binds to something else, before the call or after it, or has under `global`,
+  `nonlocal` or `del`;
+- code that runs before the class of the calling file is bound: above the class, in its body,
+  and in a default value or decorator inside it. A call in a method of the class is linked;
+- a call when the calling file assigns `create` on anything but `self` and `cls`, as in
+  `Kit.create = other` or `kit.Kit.create = other`, and `kit.Kit.create()` also when it
+  assigns `Kit` so (`kit.Kit = other`);
+- a name that two imports give, in the branches of `try` or `if`, when one of the two classes
+  does not have the method itself. This holds for a call on an object of it too;
+- a name that the class body gives a value (`create = other.create`), a property, a nested
+  class, and a name that the file of the class assigns as `Kit.create`. So is a name that a
+  method assigns to its own object (`self.create = ..`), although `Kit.create` is then still
+  the method;
+- a class that is [not sure for its objects](#a-method-called-on-a-variable-0845): with a
+  written `metaclass=`, with another decorator than those listed there, or with
+  `__getattribute__`;
+- a class of a package from outside the project, a name that only `from a import *` gives,
+  a deeper value (`Kit.db.run()`), `Outer.Inner.create()`, and a name such as `Kit.__create`,
+  which Python changes.
+
+Not seen: `setattr`, an assignment to the method from a third file, and a name that a
+metaclass of an imported base adds or replaces. A `__getattr__` on a metaclass changes only
+names that the class does not have, and those are not linked.
+
+`index` and `index --incremental` build the call graph anew; `watch` does not read the callers
+again. Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
 ### A name written on a function or class (0846)
 
 After `Card.Header = Header;`, the calls `Card.Header()`, `<Card.Header />` and
@@ -667,7 +723,8 @@ Not linked:
 - a call in a `@staticmethod`, or after the name of the object was bound again;
 - `self.name()` in a metaclass, which is a class with a base `type` or one whose name ends
   in `Meta` or `Metaclass`, and in a class with `__getattribute__`;
-- `Kit.name(self)`, `type(self).name()`, `self().name()` and `getattr(self, "name")()`;
+- `type(self).name()`, `self().name()` and `getattr(self, "name")()`. `Kit.name(self)` is a
+  [call on a class](#a-method-called-on-a-class-in-python-0850);
 - `self.other.name()`, unless the class of the field `other` is known (0847, above);
 - a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
   `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
@@ -1443,7 +1500,8 @@ The following remain out of reach of a name+path heuristic:
 - Macro-generated symbols
 - Dynamic / reflective dispatch
 - Trait / interface dispatch that needs type inference on the receiver
-- The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845)
+- The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845),
+  [a class that Python code names](#a-method-called-on-a-class-in-python-0850)
   and [the written type of a field or name](#a-method-called-on-a-field-or-a-typed-name-0847):
   no inferred types, no return types and no factories
 - Multi-package root mapping for names of several parts (Cargo workspace
