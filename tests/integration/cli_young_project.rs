@@ -115,7 +115,7 @@ fn log_lines_are_short_unless_detail_is_asked_for() {
     assert!(!plain.contains('\x1b'), "{plain}");
 
     for detailed in [
-        project.run(&["ask", "what changed", "--verbose"]),
+        project.run(&["--verbose", "ask", "what changed"]),
         project.run_env(&["ask", "what changed"], &[("RUST_LOG", "warn")]),
     ] {
         let stderr = detailed.stderr;
