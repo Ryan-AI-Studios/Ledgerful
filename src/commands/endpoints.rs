@@ -1,4 +1,5 @@
 use crate::commands::helpers::get_layout;
+use crate::index::route_identity::{RouteKey, RouteRef, route_keys};
 use crate::output::table::Table;
 use crate::state::storage::StorageManager;
 use clap::Args;
@@ -80,23 +81,31 @@ struct EndpointRow {
     handler_file: Option<String>,
 }
 
-/// Dedupe key: (method uppercase, path_pattern, framework) — exact 0118 3-tuple.
-type EndpointDedupeKey = (String, String, String);
+/// The key of each row, see [`route_keys`].
+fn endpoint_keys(rows: &[EndpointRow]) -> Vec<RouteKey> {
+    let refs: Vec<RouteRef<'_>> = rows
+        .iter()
+        .map(|row| RouteRef {
+            method: &row.method,
+            path: &row.path_pattern,
+            framework: &row.framework,
+            file: row.file_path.as_deref(),
+        })
+        .collect();
+    route_keys(&refs)
+}
 
-/// Collapse stacked identical route identities to one row.
+/// Collapse the rows of one route to one row (see [`route_keys`]).
 ///
-/// Keep-best: higher `route_confidence`; then non-empty handler; then lex lower
-/// handler; then TypeScript before a script compiled from it; then lower `id`. After dedupe, sort `path_pattern ASC`, `method ASC`,
-/// `framework ASC`, then `id ASC` for multi-framework same path+method determinism.
+/// Keep-best: TypeScript before a script compiled from it; then product before a
+/// test route; then higher
+/// `route_confidence`; then non-empty handler; then lex lower handler; then
+/// lower `id`. After dedupe, sort `path_pattern ASC`, `method ASC`,
+/// `framework ASC`, registration file, then `id ASC`.
 fn dedupe_endpoint_rows(rows: Vec<EndpointRow>) -> Vec<EndpointRow> {
-    let mut best: HashMap<EndpointDedupeKey, EndpointRow> = HashMap::new();
+    let mut best: HashMap<RouteKey, EndpointRow> = HashMap::new();
 
-    for row in rows {
-        let key = (
-            row.method.to_uppercase(),
-            row.path_pattern.clone(),
-            row.framework.clone(),
-        );
+    for (key, row) in endpoint_keys(&rows).into_iter().zip(rows) {
         match best.get(&key) {
             None => {
                 best.insert(key, row);
@@ -115,6 +124,7 @@ fn dedupe_endpoint_rows(rows: Vec<EndpointRow>) -> Vec<EndpointRow> {
             .cmp(&b.path_pattern)
             .then_with(|| a.method.cmp(&b.method))
             .then_with(|| a.framework.cmp(&b.framework))
+            .then_with(|| a.file_path.cmp(&b.file_path))
             .then_with(|| a.id.cmp(&b.id))
     });
     out
@@ -122,6 +132,19 @@ fn dedupe_endpoint_rows(rows: Vec<EndpointRow>) -> Vec<EndpointRow> {
 
 /// Whether `cand` should replace `prev` under keep-best rules.
 fn endpoint_row_better_than(cand: &EndpointRow, prev: &EndpointRow) -> bool {
+    // The source, not the `dist/server.js` compiled from it. The rows of one
+    // route differ in this only for such twins.
+    let (cand_source, prev_source) = (is_typescript(cand), is_typescript(prev));
+    if cand_source != prev_source {
+        return cand_source;
+    }
+
+    // A test in the file of the route can register it too, and is omitted.
+    let (cand_test, prev_test) = (cand.route_source == "TEST", prev.route_source == "TEST");
+    if cand_test != prev_test {
+        return prev_test;
+    }
+
     // 1. Higher route_confidence
     if cand.route_confidence > prev.route_confidence {
         return true;
@@ -151,13 +174,7 @@ fn endpoint_row_better_than(cand: &EndpointRow, prev: &EndpointRow) -> bool {
         return false;
     }
 
-    // 4. The source, not the `dist/server.js` compiled from it
-    let (cand_source, prev_source) = (is_typescript(cand), is_typescript(prev));
-    if cand_source != prev_source {
-        return cand_source;
-    }
-
-    // 5. Lower id
+    // 4. Lower id
     cand.id < prev.id
 }
 
@@ -177,7 +194,7 @@ fn query_filter_and_dedupe_endpoints(
     conn: &rusqlite::Connection,
     method: Option<&str>,
     path: Option<&str>,
-    matched_route_keys: Option<&std::collections::HashSet<(String, String)>>,
+    matched_route_keys: Option<&std::collections::HashSet<RouteKey>>,
 ) -> Result<(Vec<EndpointRow>, bool)> {
     let mut query = String::from(
         "SELECT ar.id, ar.method, ar.path_pattern, ar.handler_symbol_name, ar.framework, \
@@ -237,9 +254,12 @@ fn query_filter_and_dedupe_endpoints(
 
     // Apply --changed filter: keep routes matched by shared affected-flows lib.
     let filtered: Vec<EndpointRow> = if let Some(keys) = matched_route_keys {
-        all_rows
+        // The twins share a key, so a script that matched keeps its source.
+        endpoint_keys(&all_rows)
             .into_iter()
-            .filter(|r| keys.contains(&(r.method.to_uppercase(), r.path_pattern.clone())))
+            .zip(all_rows)
+            .filter(|(key, _)| keys.contains(key))
+            .map(|(_, row)| row)
             .collect()
     } else {
         all_rows
@@ -261,7 +281,7 @@ pub fn execute_endpoints(args: EndpointsArgs) -> Result<()> {
     //
     // This is a route-map filter on the working-tree diff, not a full impact
     // run: no execute_impact_silent / federation / cache rewrite (0146).
-    let matched_route_keys: Option<std::collections::HashSet<(String, String)>> = if args.changed {
+    let matched_route_keys: Option<std::collections::HashSet<RouteKey>> = if args.changed {
         use crate::git::RepoSnapshot;
         use crate::git::repo::{get_head_info, open_repo};
         use crate::git::status::collect_changed_files_for_filter;
@@ -1150,8 +1170,16 @@ mod tests {
             1.0,
         );
 
+        let key = |method: &str, path: &str| {
+            (
+                method.to_string(),
+                path.to_string(),
+                "Axum".to_string(),
+                Some("src/routes.rs".to_string()),
+            )
+        };
         let mut keys = HashSet::new();
-        keys.insert(("GET".to_string(), "/changes".to_string()));
+        keys.insert(key("GET", "/changes"));
 
         let (rows, raw_empty) =
             query_filter_and_dedupe_endpoints(conn, None, None, Some(&keys)).expect("query+dedupe");
@@ -1184,7 +1212,7 @@ mod tests {
         );
 
         // With both keys present, unrelated POST /other is included (deduped).
-        keys.insert(("POST".to_string(), "/other".to_string()));
+        keys.insert(key("POST", "/other"));
         let (rows2, _) =
             query_filter_and_dedupe_endpoints(conn, None, None, Some(&keys)).expect("query+dedupe");
         assert_eq!(rows2.len(), 2);
@@ -1281,6 +1309,25 @@ mod tests {
         let (built, source) = (of_file(1, "dist/server.js"), of_file(9, "src/server.ts"));
         assert!(endpoint_row_better_than(&source, &built));
         assert!(!endpoint_row_better_than(&built, &source));
+    }
+
+    #[test]
+    fn each_service_keeps_its_route_and_only_fixtures_are_omitted() {
+        let of = |id, file: &str, source: &str| EndpointRow {
+            file_path: Some(file.to_string()),
+            route_source: source.to_string(),
+            ..row(id, "GET", "/health", Some("h"), "express", 1.0)
+        };
+        let rows = vec![
+            of(1, "worker/src/index.ts", "APP_METHOD"),
+            of(2, "api/src/index.ts", "TEST"),
+            of(3, "tests/fixtures/app/index.ts", "APP_METHOD"),
+            of(4, "api/src/index.ts", "APP_METHOD"),
+        ];
+        let (kept, omitted) = omit_fixture_endpoint_rows(dedupe_endpoint_rows(rows), false);
+        let ids: Vec<i64> = kept.iter().map(|row| row.id).collect();
+        assert_eq!(ids, [4, 1]);
+        assert_eq!(omitted, 1);
     }
 
     #[test]

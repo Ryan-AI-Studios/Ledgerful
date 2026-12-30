@@ -19,6 +19,7 @@ use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, ImpactPacket, SymbolChange, primary_changes,
 };
 use crate::index::derived_rows::{self, DerivedTable};
+use crate::index::route_identity::{RouteKey, RouteRef, route_keys};
 use inline_handlers::InlineCalls;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -165,20 +166,22 @@ fn default_notes() -> Vec<String> {
 
 /// Sort flows: matchKind priority asc, then method, pathPattern, framework, handler.
 pub fn sort_affected_flows(flows: &mut [AffectedFlowEntry]) {
-    flows.sort_by(|a, b| {
-        a.match_kind
-            .priority()
-            .cmp(&b.match_kind.priority())
-            .then_with(|| a.method.cmp(&b.method))
-            .then_with(|| a.path_pattern.cmp(&b.path_pattern))
-            .then_with(|| a.framework.cmp(&b.framework))
-            .then_with(|| {
-                a.handler_symbol_name
-                    .as_deref()
-                    .unwrap_or("")
-                    .cmp(b.handler_symbol_name.as_deref().unwrap_or(""))
-            })
-    });
+    flows.sort_by(flow_order);
+}
+
+fn flow_order(a: &AffectedFlowEntry, b: &AffectedFlowEntry) -> std::cmp::Ordering {
+    a.match_kind
+        .priority()
+        .cmp(&b.match_kind.priority())
+        .then_with(|| a.method.cmp(&b.method))
+        .then_with(|| a.path_pattern.cmp(&b.path_pattern))
+        .then_with(|| a.framework.cmp(&b.framework))
+        .then_with(|| {
+            a.handler_symbol_name
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.handler_symbol_name.as_deref().unwrap_or(""))
+        })
 }
 
 /// Probe `sqlite_master` for the `api_routes` table.
@@ -709,31 +712,36 @@ fn entry_from_route(route: &RouteRow, cand: MatchCandidate) -> AffectedFlowEntry
     }
 }
 
-/// Dedupe key: (method, path_pattern, framework).
-type DedupeKey = (String, String, String);
+/// One matched registration. `compiled`: its file is a script listed under the
+/// TypeScript file of the key.
+struct Matched {
+    key: RouteKey,
+    compiled: bool,
+    entry: AffectedFlowEntry,
+    cand: MatchCandidate,
+}
 
-fn dedupe_keep_best(entries: Vec<(AffectedFlowEntry, MatchCandidate)>) -> Vec<AffectedFlowEntry> {
-    // key → (entry, candidate)
-    let mut best: HashMap<DedupeKey, (AffectedFlowEntry, MatchCandidate)> = HashMap::new();
+/// The best match of each route, in the order of the report.
+fn dedupe_keep_best(entries: Vec<Matched>) -> Vec<(RouteKey, AffectedFlowEntry)> {
+    let mut best: HashMap<RouteKey, Matched> = HashMap::new();
 
-    for (entry, cand) in entries {
-        let key = (
-            entry.method.clone(),
-            entry.path_pattern.clone(),
-            entry.framework.clone(),
-        );
-        match best.get(&key) {
+    for found in entries {
+        match best.get(&found.key) {
             None => {
-                best.insert(key, (entry, cand));
+                best.insert(found.key.clone(), found);
             }
-            Some((prev_entry, prev_cand)) => {
+            Some(prev) => {
+                let (entry, cand) = (&found.entry, &found.cand);
+                let (prev_entry, prev_cand) = (&prev.entry, &prev.cand);
                 let better = cand.better_than(
                     prev_cand,
                     entry.route_confidence,
                     prev_entry.route_confidence,
                 );
                 // Tie-break: lex lower handler name wins when still equal.
-                let take = if better {
+                let take = if found.compiled != prev.compiled {
+                    prev.compiled
+                } else if better {
                     true
                 } else if cand.kind.priority() == prev_cand.kind.priority()
                     && cand.collapse_priority == prev_cand.collapse_priority
@@ -748,14 +756,18 @@ fn dedupe_keep_best(entries: Vec<(AffectedFlowEntry, MatchCandidate)>) -> Vec<Af
                     false
                 };
                 if take {
-                    best.insert(key, (entry, cand));
+                    best.insert(found.key.clone(), found);
                 }
             }
         }
     }
 
-    let mut out: Vec<AffectedFlowEntry> = best.into_values().map(|(e, _)| e).collect();
-    sort_affected_flows(&mut out);
+    let mut out: Vec<(RouteKey, AffectedFlowEntry)> = best
+        .into_values()
+        .map(|found| (found.key, found.entry))
+        .collect();
+    // The key last: flows that look the same keep the order of their files.
+    out.sort_by(|a, b| flow_order(&a.1, &b.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
 
@@ -764,7 +776,7 @@ enum MatchOutcome {
     /// Probe/seed/load short-circuit (status-bearing report, zero matches).
     Early(AffectedFlowsReport),
     /// Successful available scan with full deduped flows (uncapped).
-    Matched(Vec<AffectedFlowEntry>),
+    Matched(Vec<(RouteKey, AffectedFlowEntry)>),
 }
 
 /// Shared match path used by report payloads and filter consumers.
@@ -835,11 +847,25 @@ fn match_affected_flows_uncapped(
         }
     };
 
-    let mut matched: Vec<(AffectedFlowEntry, MatchCandidate)> = Vec::new();
-    for route in &routes {
+    let refs: Vec<RouteRef<'_>> = routes
+        .iter()
+        .map(|route| RouteRef {
+            method: &route.method,
+            path: &route.path_pattern,
+            framework: &route.framework,
+            file: Some(&route.registration_file),
+        })
+        .collect();
+    let mut matched: Vec<Matched> = Vec::new();
+    for (route, key) in routes.iter().zip(route_keys(&refs)) {
         match match_route(conn, route, &seeds, blast, &routes, &inline) {
             Ok(Some(cand)) => {
-                matched.push((entry_from_route(route, cand.clone()), cand));
+                matched.push(Matched {
+                    compiled: key.3.as_deref() != Some(route.registration_file.as_str()),
+                    entry: entry_from_route(route, cand.clone()),
+                    key,
+                    cand,
+                });
             }
             Ok(None) => {}
             Err(e) => {
@@ -856,7 +882,7 @@ fn match_affected_flows_uncapped(
     Ok(MatchOutcome::Matched(dedupe_keep_best(matched)))
 }
 
-/// Full deduped `(method_upper, path_pattern)` match set **before** [`FLOWS_CAP`]
+/// Full deduped match set of [`RouteKey`]s **before** [`FLOWS_CAP`]
 /// truncate — for filter consumers such as `endpoints --changed`.
 ///
 /// Report payloads (impact / PR / change-context) still use
@@ -867,11 +893,11 @@ fn match_affected_flows_uncapped(
 /// so filter callers cannot present a false "no endpoints changed" after a
 /// matching failure. Soft-open report builders should keep using
 /// [`compute_affected_flows`] / [`compute_pr_affected_flows_soft`].
-pub fn match_affected_route_keys(
+pub(crate) fn match_affected_route_keys(
     conn: &Connection,
     packet: &ImpactPacket,
     opts: &AffectedFlowsOpts,
-) -> miette::Result<HashSet<(String, String)>> {
+) -> miette::Result<HashSet<RouteKey>> {
     let blast = packet.blast_radius.as_ref();
     match match_affected_flows_uncapped(conn, &packet.changes, blast, opts, Some(packet))? {
         MatchOutcome::Early(report) => {
@@ -888,10 +914,7 @@ pub fn match_affected_route_keys(
             // empty_map / missing_table / no_change_seeds → honest empty filter
             Ok(HashSet::new())
         }
-        MatchOutcome::Matched(flows) => Ok(flows
-            .into_iter()
-            .map(|f| (f.method.to_uppercase(), f.path_pattern))
-            .collect()),
+        MatchOutcome::Matched(flows) => Ok(flows.into_iter().map(|(key, _)| key).collect()),
     }
 }
 
@@ -970,7 +993,9 @@ fn compute_ranked(
 ) -> miette::Result<AffectedFlowsReport> {
     match match_affected_flows_uncapped(conn, changes, blast, opts, packet)? {
         MatchOutcome::Early(report) => Ok(mark_incomplete(conn, report)),
-        MatchOutcome::Matched(mut flows) => {
+        MatchOutcome::Matched(flows) => {
+            let mut flows: Vec<AffectedFlowEntry> =
+                flows.into_iter().map(|(_, flow)| flow).collect();
             let flow_total = flows.len();
             let flow_capped = flow_total > FLOWS_CAP;
             if let Some(packet) = packet.filter(|_| flow_capped) {
@@ -2097,7 +2122,12 @@ mod tests {
         );
         for i in 0..25 {
             assert!(
-                keys.contains(&("GET".to_string(), format!("/p{i:02}"))),
+                keys.contains(&(
+                    "GET".to_string(),
+                    format!("/p{i:02}"),
+                    "Axum".to_string(),
+                    Some("src/router.rs".to_string()),
+                )),
                 "missing key for /p{i:02}: {:?}",
                 keys
             );
@@ -2108,6 +2138,44 @@ mod tests {
         assert_eq!(report.flows.len(), FLOWS_CAP);
         assert_eq!(report.flow_total, 25);
         assert!(report.flow_capped);
+    }
+
+    #[test]
+    fn affected_flow_keeps_the_route_of_each_registration_file() {
+        let conn = setup_conn();
+        for file in [
+            "api/src/index.ts",
+            "api/dist/index.js",
+            "worker/src/index.ts",
+            "worker/dist/index.js",
+        ] {
+            let id = insert_file(&conn, file);
+            insert_route(&conn, "GET", "/health", None, None, id, "express", 1.0);
+        }
+        let report = |changed: &[&str]| {
+            let changes: Vec<ChangedFile> =
+                changed.iter().map(|file| change_file_only(file)).collect();
+            compute_affected_flows(&conn, &changes, None, &AffectedFlowsOpts::default()).unwrap()
+        };
+        let files = |report: &AffectedFlowsReport| -> Vec<String> {
+            report
+                .flows
+                .iter()
+                .filter_map(|flow| flow.handler_file.clone())
+                .collect()
+        };
+
+        let both = report(&[
+            "api/src/index.ts",
+            "api/dist/index.js",
+            "worker/src/index.ts",
+            "worker/dist/index.js",
+        ]);
+        assert_eq!(both.flow_total, 2);
+        assert_eq!(files(&both), ["api/src/index.ts", "worker/src/index.ts"]);
+        // Only the script of one service: its route alone, shown by the script.
+        let built = report(&["worker/dist/index.js"]);
+        assert_eq!(files(&built), ["worker/dist/index.js"]);
     }
 
     #[test]

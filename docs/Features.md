@@ -93,7 +93,9 @@ Understand the "blast radius" of any change before it is committed.
         `inline_handler` when its text calls an edited function or a caller of one
         (0857). Surfaces: impact, change-context, `scan --pr`, and
         `endpoints --changed` (shared match library; report samples cap at 20,
-        filter keys uncapped). Frameworks: Axum/Actix/Rocket, Gin/`net/http`,
+        filter keys uncapped). Services with the same route each keep theirs: a
+        route is method, path, framework and registration file, and a compiled
+        script counts with its TypeScript source (0858). Frameworks: Axum/Actix/Rocket, Gin/`net/http`,
         Express/Fastify, FastAPI/Flask — **route map, not** CRG call-chain traces.
 *   **Knowledge Graph (KG)**: CozoDB-backed graph of structural and semantic links with Datalog reachability queries.
 *   **Dependency Visualization**: `viz` command exports interactive HTML dependency maps with risk heatmaps.

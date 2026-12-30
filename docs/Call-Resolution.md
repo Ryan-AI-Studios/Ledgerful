@@ -1388,6 +1388,13 @@ impl file, registration file, and optionally blast **`edges`** — never bare
 `must_touch_*` name sets). `endpoints --changed` uses the **same match library**
 with an **uncapped** key set (report payloads still cap sample `flows` at 20).
 
+A route is method, path, framework and registration file (0858), for both
+`endpoints` and `affectedFlows`: `GET /health` of two services is two routes. A
+script compiled from a TypeScript file is listed under that file when both
+register the route, their names differ only in the extension, and the script is
+beside the source or in a `dist`, `build`, `out` or `lib` folder of the same
+project.
+
 A TypeScript or JavaScript handler written in place has no symbol. It is matched
 (`inline_handler`, 0857) when its text calls a name that the registration file
 gives to an edited function, or to a function that reaches one within the blast

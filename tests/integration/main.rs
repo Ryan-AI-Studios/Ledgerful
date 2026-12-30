@@ -97,6 +97,7 @@ mod cli_release;
 mod cli_removed_callers;
 mod cli_reset;
 mod cli_review_symbols;
+mod cli_routes_of_each_file;
 mod cli_scan;
 mod cli_scannability;
 mod cli_script_tests;
