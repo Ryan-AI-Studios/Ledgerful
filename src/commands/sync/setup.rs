@@ -134,7 +134,7 @@ fn emit_json(report: &ReadinessReport) -> Result<()> {
 }
 
 fn print_checklist(report: &ReadinessReport) {
-    println!("Team Sync Setup [Available — opt-in shared-folder v1]");
+    println!("Team Sync Setup [Beta — opt-in shared-folder v1]");
     println!();
     println!("Readiness checklist:");
     println!(
