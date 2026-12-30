@@ -21,6 +21,7 @@ use crate::impact::packet::{
 use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::route_identity::{RouteKey, RouteRef, route_keys};
 use inline_handlers::InlineCalls;
+use miette::IntoDiagnostic;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -919,20 +920,33 @@ pub(crate) fn match_affected_route_keys(
 }
 
 /// Gives a working-tree packet what the matches need: how each symbol changed,
-/// and the blast radius, as `change-context` computes them. Without a blast
-/// radius the direct matches and the uses outside functions remain.
+/// and the blast radius, as `change-context` computes them. A store without the
+/// call tables gets none; a failure with them is an error, so that no caller
+/// reports "nothing affected" after it.
 pub(crate) fn attach_route_blast(
     conn: &Connection,
     project_root: &Path,
     config: &Config,
     packet: &mut ImpactPacket,
-) {
+) -> miette::Result<()> {
     previous_version::load(project_root, packet);
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN
+             ('project_symbols', 'structural_edges', 'file_uses', 'file_bindings')",
+            [],
+            |row| row.get(0),
+        )
+        .into_diagnostic()?;
+    if tables < 4 {
+        return Ok(());
+    }
     let blast = resolve_seeds(packet, conn).and_then(|seeds| {
-        let removed = removed_callers::find(conn, project_root, packet).unwrap_or_else(|e| {
-            tracing::warn!("callers of removed functions failed: {e}");
-            Default::default()
-        });
+        let removed = removed_callers::find(conn, project_root, packet)?;
+        packet
+            .change_basis
+            .removed_imports
+            .clone_from(&removed.imports);
         compute_blast_with_removed(
             conn,
             &seeds,
@@ -947,10 +961,9 @@ pub(crate) fn attach_route_blast(
             &BlastAugment::silent(),
         )
     });
-    match blast {
-        Ok(blast) => packet.set_blast_radius(Some(blast)),
-        Err(e) => tracing::warn!("compute_blast failed: {e}"),
-    }
+    let blast = blast.map_err(|e| miette::miette!("failed to compute the blast radius: {e}"))?;
+    packet.set_blast_radius(Some(blast));
+    Ok(())
 }
 
 /// Compute affected HTTP flows for a change set.
@@ -1423,6 +1436,45 @@ mod tests {
         let report = greet_report(&conn, None);
         assert_eq!(report.status, AffectedFlowsStatus::Unavailable);
         assert!(report.flows.is_empty());
+    }
+
+    /// A name that the file imports and that is gone needs no edge or use.
+    #[test]
+    fn inline_handler_matches_a_removed_import_of_its_file() {
+        let conn = setup_conn();
+        let server = insert_file(&conn, "src/server.ts");
+        insert_inline(&conn, "/inline", server, "(q, r) => r.send(hi())");
+        insert_inline(&conn, "/space", server, "(q, r) => r.send(u.greet())");
+        insert_inline(&conn, "/other", server, "(q, r) => r.send(other())");
+        let mut packet = packet_of(&[change_file_only("src/user.ts")]);
+        for written in ["hi", "u.greet"] {
+            let import = ("src/server.ts".to_string(), written.to_string());
+            packet.change_basis.removed_imports.insert(import);
+        }
+
+        let report =
+            compute_packet_affected_flows(&conn, &packet, &AffectedFlowsOpts::default()).unwrap();
+        assert_eq!(listed(&report), ["/inline", "/space"]);
+        assert_eq!(
+            report.flows[0].evidence.as_deref(),
+            Some("target_removed:call_expr:hi()")
+        );
+    }
+
+    #[test]
+    fn route_blast_fails_on_a_fault_and_not_without_call_tables() {
+        let conn = setup_conn();
+        let root = tempfile::tempdir().unwrap();
+        let attach = |conn: &Connection| {
+            let mut packet = ImpactPacket::default();
+            attach_route_blast(conn, root.path(), &Config::default(), &mut packet)
+        };
+        assert!(attach(&conn).is_ok());
+        conn.execute_batch("ALTER TABLE project_symbols RENAME COLUMN symbol_name TO x")
+            .unwrap();
+        assert!(attach(&conn).is_err());
+        conn.execute_batch("DROP TABLE file_uses").unwrap();
+        assert!(attach(&conn).is_ok());
     }
 
     #[test]

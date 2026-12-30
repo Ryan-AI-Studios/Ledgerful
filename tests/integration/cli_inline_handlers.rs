@@ -113,7 +113,24 @@ fn an_inline_handler_is_affected_by_what_it_calls__slow() {
     ledgerful(root, &["init"]);
     ledgerful(root, &["index", "--analyze-graph"]);
     write(root, "src/user.ts", &USER.replace("\"hi \"", "\"hello \""));
+    assert_affected(root, "call_expr:");
 
+    // `greet` removed, then renamed: with the index of before the change, and
+    // with one that no longer has it.
+    let removed = "export function other(name: string) {\n  return name;\n}\n";
+    let renamed = USER.replace("greet", "salute");
+    for changed in [removed, renamed.as_str()] {
+        write(root, "src/user.ts", USER);
+        ledgerful(root, &["index", "--incremental"]);
+        write(root, "src/user.ts", changed);
+        assert_affected(root, "target_removed:");
+        ledgerful(root, &["index", "--incremental"]);
+        assert_affected(root, "target_removed:");
+    }
+}
+
+/// Both surfaces list [`AFFECTED`], so not the routes that call `other`.
+fn assert_affected(root: &Path, evidence: &str) {
     let context = json(root, &["change-context", "--json", "--detail", "standard"]);
     let report = &context["affectedFlows"];
     assert_eq!(report["flowTotal"], 6, "{report}");
@@ -130,7 +147,7 @@ fn an_inline_handler_is_affected_by_what_it_calls__slow() {
         };
         assert_eq!(flow["matchKind"], kind, "{flow}");
         assert!(
-            flow["evidence"].as_str().unwrap().starts_with("call_expr:"),
+            flow["evidence"].as_str().unwrap().starts_with(evidence),
             "{flow}"
         );
     }

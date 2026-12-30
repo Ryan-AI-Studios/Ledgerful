@@ -81,22 +81,29 @@ fn folders(file: &str) -> Vec<&str> {
 }
 
 /// The TypeScript file that `script` was compiled from: one beside it, or, for
-/// a script in a build folder, one of the project that holds that folder, so
-/// that the script of one service never joins the source of another. Of
-/// several, the one with the longest shared folders from the front, then from
-/// the back.
+/// a script in a build folder, one in the folders that the compiler reads for
+/// it. Those are the project that holds the build folder, at most one root
+/// folder such as `src`, and the folders of the script behind the build folder.
+/// So the script of one service never joins the source of another. Of several,
+/// the one with the longest shared folders from the front, then from the back.
 fn source_of<'a>(script: &str, sources: &[&'a str]) -> Option<&'a str> {
     let at = folders(script);
-    let project = at
+    let build = at
         .iter()
         .position(|folder| BUILD_FOLDERS.contains(folder))
-        .map(|end| &at[..end]);
+        .map(|end| (&at[..end], &at[end + 1..]));
     sources
         .iter()
         .copied()
         .filter(|source| {
             let of = folders(source);
-            of == at || project.is_some_and(|project| of.starts_with(project))
+            of == at
+                || build.is_some_and(|(project, rest)| {
+                    let without_root = project.len() + rest.len();
+                    (without_root..=without_root + 1).contains(&of.len())
+                        && of.starts_with(project)
+                        && of.ends_with(rest)
+                })
         })
         .max_by_key(|&source| {
             let of = folders(source);
@@ -166,6 +173,8 @@ mod tests {
             listed(&files),
             ["a/src/i.ts", "b/src/i.ts", "a/src/i.ts", "b/src/i.ts"]
         );
+        let files = ["src/routes/x.ts", "dist/routes/x.js"];
+        assert_eq!(listed(&files), ["src/routes/x.ts", "src/routes/x.ts"]);
         let files = ["src/server.ts", "dist/server.js"];
         assert_eq!(listed(&files), ["src/server.ts", "src/server.ts"]);
         let files = [r"a\server.ts", r"a\server.js"];
@@ -179,6 +188,9 @@ mod tests {
             ["a/src/index.ts", "b/index.js"],
             ["a/src/index.ts", "b/dist/index.js"],
             ["src/index.ts", "b/index.js"],
+            // The folders behind the build folder name another service.
+            ["api/src/index.ts", "dist/worker/index.js"],
+            ["api/src/index.ts", "dist/index.js"],
             // Another name.
             ["src/server.ts", "dist/index.js"],
             // A fixture is no source of a product script, nor the other way.
