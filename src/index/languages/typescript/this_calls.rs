@@ -129,7 +129,8 @@ impl<'c> Classes<'c> {
             root: root.id(),
             ..Self::default()
         };
-        if !["this", "super", "new"]
+        // A call on a typed parameter needs no `this` and no `new` (0847).
+        if !["this", "super", "new", "extends", "static"]
             .iter()
             .any(|word| content.contains(word))
         {

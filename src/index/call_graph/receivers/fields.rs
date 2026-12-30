@@ -387,17 +387,19 @@ pub(super) fn python_class(walk: &mut Walk<'_>, node: Node, scope: usize) {
 }
 
 fn python_type_parameters(walk: &mut Walk<'_>, node: Node) {
-    let content = walk.content;
-    let mut nodes: Vec<Node> = node
-        .child_by_field_name("type_parameters")
-        .into_iter()
-        .collect();
-    while let Some(part) = nodes.pop() {
-        if part.kind() == "identifier" {
-            let range = (node.start_byte(), node.end_byte());
-            walk.objects.types.hide(text(part, content), range);
+    let Some(list) = node.child_by_field_name("type_parameters") else {
+        return;
+    };
+    // The name comes first; a bound or a default after it hides nothing.
+    for parameter in parts(list) {
+        let mut name = Some(parameter);
+        while let Some(part) = name.filter(|part| part.kind() != "identifier") {
+            name = parts(part).first().copied();
         }
-        nodes.extend(parts(part));
+        if let Some(name) = name {
+            let range = (node.start_byte(), node.end_byte());
+            walk.objects.types.hide(text(name, walk.content), range);
+        }
     }
 }
 
@@ -1356,6 +1358,7 @@ mod tests {
             "kit: Kit = make()\n~kit.run()\n",
             "def f():\n    kit: Optional[Kit] = x.get()\n    ~kit.run()\n",
             "if TYPE_CHECKING:\n    from other import Kit\ndef f(kit: Kit):\n    ~kit.run()\n",
+            "def f[T: Kit](kit: Kit, x: T):\n    ~kit.run()\n",
         ]);
         each("a.py", "Kit?", typed);
         let not = py(&[
@@ -1366,6 +1369,7 @@ mod tests {
             "def f(kit: type[Kit]):\n    ~kit.run()\n",
             "def f[Kit](kit: Kit):\n    ~kit.run()\n",
             "class Box[Kit]:\n    def f(self, kit: Kit):\n        ~kit.run()\n",
+            "def f[T, Kit: Other](kit: Kit):\n    ~kit.run()\n",
             "def f(kit: Unknown):\n    ~kit.run()\n",
         ]);
         each("a.py", "-", not);

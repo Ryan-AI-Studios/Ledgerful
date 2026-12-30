@@ -467,7 +467,7 @@ constructor, a field value or an arrow function in them, not in a `static` membe
 - Without one, every place says the same class: `repo = new Repo()`, `this.repo = new Repo()`,
   or `this.repo = repo` with a typed parameter. `null` and `undefined` say nothing.
 - A method or accessor of the name, another value, `delete`, `++`, an augmented or
-  destructuring assignment and `this['repo'] = ..` make the field unsure.
+  destructuring assignment make the field unsure. `this['repo'] = ..` counts as `this.repo = ..`.
 
 **Base classes.** When the class binds no such field, the classes above it in the same file
 are asked, as far as they are known for [`this.name()`](#thisname-and-supername-0816) and

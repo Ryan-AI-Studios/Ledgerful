@@ -534,3 +534,44 @@ fn an_incremental_index_follows_a_type_only_import__slow() {
         assert_eq!(links(&root), expected, "full: {content}");
     }
 }
+
+/// None of these files has a `this`, a `super` or a `new`.
+#[test]
+#[allow(non_snake_case)]
+fn a_typed_parameter_reaches_the_method_of_a_class_above__slow() {
+    let local = "export class Above { run() {} }\n\
+        export class Below extends Above {}\n\
+        export function near(kit: Below) { kit.run(); }\n";
+    let taken = "import { Kit } from './kit';\n\
+        export class Under extends Kit {}\n\
+        export function far(kit: Under) { kit.run(); }\n";
+    let fixed = "export class Fixed { static run() {} }\n\
+        export function never(kit: Fixed) { kit.run(); }\n";
+    let (_tmp, root) = project(&[
+        ("kit.ts", KIT_TS),
+        ("local.ts", local),
+        ("taken.ts", taken),
+        ("fixed.ts", fixed),
+    ]);
+    assert_eq!(
+        links(&root),
+        [
+            "local.ts:near -> local.ts:Above.run",
+            "taken.ts:far -> kit.ts:Kit.run",
+        ]
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_field_of_a_plain_script_class_calls_the_method_of_its_class__slow() {
+    let app = "import { Kit } from './kit.js';\n\
+        export class Store {\n\
+        constructor() { this.kit = new Kit(); }\n\
+        go() { this.kit.run(); }\n\
+        }\n";
+    let kit = "export class Kit {\n  run() {}\n}\n";
+    let other = "export class Other {\n  run() {}\n}\n";
+    let (_tmp, root) = project(&[("kit.js", kit), ("other.js", other), ("app.js", app)]);
+    assert_eq!(links(&root), ["app.js:Store.go -> kit.js:Kit.run"]);
+}
