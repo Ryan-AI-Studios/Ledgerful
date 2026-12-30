@@ -599,7 +599,9 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
     }
 
     let result = resolve_named(&input, original);
-    if result.status == ResolutionStatus::Unresolved && input.may_be_foreign_call() {
+    if (result.status == ResolutionStatus::Unresolved && input.may_be_foreign_call())
+        || (result.status == ResolutionStatus::Resolved && input.is_c_std_method_call())
+    {
         ambiguous(original)
     } else {
         result

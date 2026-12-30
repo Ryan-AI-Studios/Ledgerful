@@ -1261,7 +1261,11 @@ goes to the definition.
   its definition when there is one.
 - **Dead code.** A declaration of a definition that is called is not listed.
 
-A plain call and `Widget::value()` are matched by the last name.
+- **What a call names.** `Status::Bad()` goes to the `Bad` of `Status` when there is one.
+  `std::move()` is never linked. A call on another object, as `list.size()`, is matched
+  by the last name, as its type is not known; a method name that the C++ standard library
+  has as well is then `AMBIGUOUS`.
+
 Not followed: overloads by parameter types, macros, function pointers, templates,
 includes of includes, and which of two platform files is meant.
 

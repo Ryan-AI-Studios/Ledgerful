@@ -71,6 +71,7 @@ fn call(text: &str, functions: &[&str], place: &str, name: &str) -> String {
             facts: &facts,
             args: None,
             method: false,
+            owner: None,
             around: &around,
             unseen: None,
             receiver: &[],

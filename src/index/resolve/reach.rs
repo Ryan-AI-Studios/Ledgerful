@@ -73,6 +73,9 @@ pub struct Reach<'a> {
     pub args: Option<usize>,
     /// Written `receiver.name(..)`, so `self` is not among the arguments.
     pub method: bool,
+    /// What a C++ call names before the function, `Status` for
+    /// `Status::ok()`, or `this` (0868). Read only for the C family.
+    pub owner: Option<&'a str>,
     /// What is around the call. Empty when no name of the file needs it.
     pub around: &'a Around,
     /// The name of the call, when no function of that name in the calling
@@ -109,11 +112,12 @@ pub struct Hidden {
 }
 
 impl<'a> Reach<'a> {
-    pub fn of(facts: &'a RustFacts, call: &CallEdge, around: &'a Around) -> Self {
+    pub fn of(facts: &'a RustFacts, call: &'a CallEdge, around: &'a Around) -> Self {
         Self {
             facts,
             args: call.args,
             method: call.call_kind == CallKind::MethodCall,
+            owner: call.self_type.as_deref(),
             around,
             unseen: None,
             receiver: &[],

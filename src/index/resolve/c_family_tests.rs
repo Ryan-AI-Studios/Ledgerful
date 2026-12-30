@@ -12,6 +12,17 @@ use std::path::{Path, PathBuf};
 /// What the plain call `name()` of `caller` gives in a project of
 /// `(path, text)`: the path of the target, or `AMBIGUOUS` or `UNRESOLVED`.
 fn call(project: &[(&str, &str)], caller: &str, name: &str) -> String {
+    call_as(project, caller, name, CallKind::Direct, None)
+}
+
+/// As [`call`], with the kind of the call and what it names before `name`.
+fn call_as(
+    project: &[(&str, &str)],
+    caller: &str,
+    name: &str,
+    call_kind: CallKind,
+    owner: Option<&str>,
+) -> String {
     let mut candidates = Vec::new();
     let mut rows: Vec<(i64, i64, String, String)> = Vec::new();
     let mut targets: HashMap<i64, String> = HashMap::new();
@@ -64,11 +75,11 @@ fn call(project: &[(&str, &str)], caller: &str, name: &str) -> String {
         caller_file: PathBuf::from(caller),
         callee_name: name.to_string(),
         callee_file: None,
-        call_kind: CallKind::Direct,
+        call_kind,
         resolution_status: ResolutionStatus::Unresolved,
         confidence: 1.0,
         evidence: String::new(),
-        self_type: None,
+        self_type: owner.map(str::to_string),
         args: None,
         at: None,
     };
@@ -193,6 +204,42 @@ fn a_header_and_an_included_source_share_their_internal_functions() {
         call(&[source, apart], "test/apart.c", "inner"),
         "UNRESOLVED"
     );
+}
+
+#[test]
+fn a_method_name_of_the_standard_library_is_not_enough() {
+    let list = (
+        "list.hpp",
+        "class List {\npublic:\n  void push_back(int a) {}\n  void Append(int a) {}\n};\n",
+    );
+    let caller = ("run.cpp", "int main() { return 0; }\n");
+    let project = [list, caller];
+    let method = |name, owner| call_as(&project, "run.cpp", name, CallKind::MethodCall, owner);
+    assert_eq!(method("push_back", None), "AMBIGUOUS");
+    // Controls: a name of the project alone, and a call on the object itself.
+    assert_eq!(method("Append", None), "list.hpp");
+    assert_eq!(method("push_back", Some("this")), "list.hpp");
+}
+
+#[test]
+fn the_class_that_a_call_names_is_meant() {
+    let status = (
+        "status.h",
+        "class Status {\npublic:\n  static int Bad() { return 1; }\n};\n",
+    );
+    let open = (
+        "open.cpp",
+        "class Reporter {\npublic:\n  void Bad() {}\n};\nint move(int a) { return a; }\n",
+    );
+    let project = [status, open];
+    let named = |name, owner| call_as(&project, "open.cpp", name, CallKind::Direct, Some(owner));
+    assert_eq!(named("Bad", "Status"), "status.h");
+    assert_eq!(named("Bad", "db.Status"), "status.h");
+    // Control: `Other` can be an alias or a class that inherits it.
+    assert_eq!(named("Bad", "Other"), "open.cpp");
+    assert_eq!(named("move", "std"), "UNRESOLVED");
+    assert_eq!(named("move", "std.ranges"), "UNRESOLVED");
+    assert_eq!(named("move", ""), "open.cpp");
 }
 
 #[test]

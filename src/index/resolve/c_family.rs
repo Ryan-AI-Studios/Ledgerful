@@ -6,6 +6,7 @@
 //! an older index.
 
 use super::{Family, ResolveCandidate, ResolveInput, file_family};
+use crate::index::std_methods::is_cpp_std_method;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
@@ -93,6 +94,7 @@ impl ResolveInput<'_> {
                 || c.file_id == self.caller_file_id
                 || self.shares_internal(c.file_id)
         });
+        self.retain_named_owner(reach.owner, matches);
         let definitions: Vec<&str> = matches
             .iter()
             .filter(|c| !facts.declarations.contains(&c.symbol_id))
@@ -113,6 +115,43 @@ impl ResolveInput<'_> {
                     .iter()
                     .any(|defined| defines(own_name(c), defined, is_namespace))
         });
+    }
+
+    /// `std::move()` is no function of the project, and `Status::ok()` is the
+    /// `ok` of `Status` when there is one. Without one, `Status` can be a
+    /// namespace, an alias or a class that inherits it.
+    fn retain_named_owner(&self, owner: Option<&str>, matches: &mut Vec<&ResolveCandidate>) {
+        let Some(owner) = owner else {
+            return;
+        };
+        if owner == "std" || owner.starts_with("std.") {
+            matches.clear();
+            return;
+        }
+        let class = owner.rsplit('.').next().unwrap_or(owner);
+        if class.is_empty() || class == "this" {
+            return;
+        }
+        let is_named = |c: &&ResolveCandidate| {
+            let around = c.qualified_name.strip_suffix(c.symbol_name.as_str());
+            around
+                .and_then(|around| around.strip_suffix('.'))
+                .is_some_and(|around| around.rsplit('.').next() == Some(class))
+        };
+        if matches.iter().any(is_named) {
+            matches.retain(is_named);
+        }
+    }
+
+    /// Whether the call is `x.size()` in C++, or of another method that the
+    /// standard library has as well. The type of `x` is not known, so the name
+    /// alone is not enough to link it.
+    pub(super) fn is_c_std_method_call(&self) -> bool {
+        self.family(self.caller_file_id) == Some(Family::C)
+            && is_cpp_std_method(self.callee_name)
+            && self
+                .reach
+                .is_some_and(|reach| reach.method && reach.owner.is_none())
     }
 
     /// Whether the calling file sees the internal functions of `file_id`: it is

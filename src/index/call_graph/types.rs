@@ -189,7 +189,8 @@ pub struct CallEdge {
     pub confidence: f64,
     pub evidence: String,
     /// `T` when a Rust call is written `self.name(..)` or `Self::name(..)` in a
-    /// method of the type or trait `T`.
+    /// method of the type or trait `T`. In C++ what the call names before the
+    /// function: `a.B` for `a::B::run()`, or `this` (0868).
     #[serde(default)]
     pub self_type: Option<String>,
     /// The number of arguments of a Rust call. It is read with the call and is
