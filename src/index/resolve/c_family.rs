@@ -114,14 +114,15 @@ impl Written<'_> {
 
 /// The full names of the functions that share a name. A declaration and its
 /// definition get the same one. A row that may lack a part takes the name of the
-/// one counterpart that it fits, when none has its very name.
+/// one counterpart that it fits, when none has its very name. A function outside
+/// any type fits no method.
 fn full_names(rows: &[Written<'_>]) -> Vec<String> {
     let names: Vec<String> = rows.iter().map(Written::full_name).collect();
-    let of = |declaration: bool| -> HashSet<&str> {
+    let of = |declaration: bool| -> HashMap<&str, bool> {
         rows.iter()
             .zip(&names)
             .filter(|(row, _)| row.declaration == declaration)
-            .map(|(_, name)| name.as_str())
+            .map(|(row, name)| (name.as_str(), row.own.contains('.')))
             .collect()
     };
     let (declared, defined) = (of(true), of(false));
@@ -129,16 +130,18 @@ fn full_names(rows: &[Written<'_>]) -> Vec<String> {
         .zip(&names)
         .map(|(row, name)| {
             let others = if row.declaration { &defined } else { &declared };
-            if !row.may_lack_scope() || others.contains(name.as_str()) {
+            if !row.may_lack_scope() || others.contains_key(name.as_str()) {
                 return name.clone();
             }
-            let mut fitting = others.iter().filter(|other| {
-                other
-                    .strip_suffix(name.as_str())
-                    .is_some_and(|around| around.ends_with('.'))
+            let qualified = row.own.contains('.');
+            let mut fitting = others.iter().filter(|(other, other_qualified)| {
+                (qualified || !**other_qualified)
+                    && other
+                        .strip_suffix(name.as_str())
+                        .is_some_and(|around| around.ends_with('.'))
             });
             match (fitting.next(), fitting.next()) {
-                (Some(only), None) => (*only).to_string(),
+                (Some((only, _)), None) => (*only).to_string(),
                 _ => name.clone(),
             }
         })

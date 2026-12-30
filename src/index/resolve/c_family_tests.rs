@@ -201,14 +201,24 @@ fn a_method_defined_after_using_a_namespace_is_the_target() {
 #[test]
 fn a_definition_whose_namespace_is_not_known_fits_one_declaration() {
     let header = ("s.h", "namespace snap {\nint pack(int a);\n}\n");
-    // Something that the parser cannot read stands before it.
-    let source = ("s.cc", "int broken( {\n}\nint pack(int a) { return a; }\n");
+    // The two branches of the `#if` open two braces, and one closes.
+    let source = (
+        "s.cc",
+        "namespace snap {\nint one() {\n#if X\n  if (b) {\n#else\n  if (c) {\n#endif\n  }\n  \
+         return 1;\n}\n}\nint pack(int a) { return a; }\n",
+    );
     let caller = ("run.cpp", "int run() { return snap::pack(1); }\n");
     let project = [header, source, caller];
     let packed = |project: &[(&str, &str)]| {
         call_as(project, "run.cpp", "pack", CallKind::Direct, Some("snap"))
     };
     assert_eq!(packed(&project), "s.cc");
+    // A method of the name is no other fit.
+    let method = (
+        "m.h",
+        "namespace snap {\nclass Box {\npublic:\n  int pack(int a);\n};\n}\n",
+    );
+    assert_eq!(packed(&[header, method, source, caller]), "s.cc");
     // Two fit: nothing says which one it defines, and the call names `snap`.
     let other = ("z.h", "namespace zip {\nint pack(int a);\n}\n");
     assert_eq!(packed(&[header, other, source, caller]), "s.h");
