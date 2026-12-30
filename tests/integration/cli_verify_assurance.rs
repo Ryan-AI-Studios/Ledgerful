@@ -1628,7 +1628,7 @@ fn cli_verify_python_with_package_json_source_fast_keeps_0687_refusal() {
     assert_eq!(value["refused"], true, "{value}");
     assert_eq!(value["scopeExecuted"], "refused", "{value}");
     let reason = value["fallbackReason"].as_str().unwrap_or("");
-    assert!(reason.contains("no Rust project"), "{value}");
+    assert!(reason.contains("this project is none of these"), "{value}");
     assert!(reason.contains("--scope full"), "{value}");
     let steps = value["steps"].as_array().expect("steps array");
     assert!(steps.is_empty(), "{value}");
@@ -2034,7 +2034,7 @@ fn cli_verify_go_lone_go_work_without_scanned_source_refuses() {
     assert_live_refusal_exact(
         root,
         "go_work_without_scanned_source",
-        "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.work; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.work; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
     );
 }
 
@@ -2069,7 +2069,7 @@ fn cli_verify_go_lone_docs_file_and_rename_into_docs_refuse() {
             root,
             case,
             &format!(
-                "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: {path}; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)"
+                "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: {path}; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite"
             ),
         );
     }
@@ -2218,7 +2218,7 @@ fn cli_verify_python_fast_no_test_refuses_and_fallback_runs_git_checks_only() {
     let value = parse_json(&refused);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
         "{value}"
     );
     assert_eq!(refused.status.code(), Some(1), "{}", stdout_text(&refused));
@@ -2242,7 +2242,7 @@ fn cli_verify_python_fast_no_test_refuses_and_fallback_runs_git_checks_only() {
     let value = parse_json(&allowed);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; running full (~5-8 min)",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full",
         "{value}"
     );
     assert_eq!(allowed.status.code(), Some(0), "{}", stdout_text(&allowed));
@@ -2290,7 +2290,7 @@ fn cli_verify_python_fast_setup_cfg_with_scanned_source_refuses_through_live_ove
     let value = parse_json(&out);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Python project: setup.cfg; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Python project: setup.cfg; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
         "{value}"
     );
     assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
@@ -2330,7 +2330,7 @@ fn cli_verify_python_fast_conftest_change_refuses() {
     let value = parse_json(&out);
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} changed Python file(s) that can affect many tests, which fast scope cannot select: tests/conftest.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} changed Python file(s) that can affect many tests, which fast scope cannot select: tests/conftest.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
         "{value}"
     );
     assert_eq!(out.status.code(), Some(1), "{}", stdout_text(&out));
@@ -2465,7 +2465,7 @@ fn cli_verify_python_full_allow_full_fallback_dry_run_plans_pytest() {
     assert_eq!(value["scopeExecuted"], "full", "{value}");
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config; running full (~5-8 min)",
+        "fast scope unavailable \u{2014} no Python test found by name convention (test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)) for: src/pkg/mod.py; run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full",
         "{value}"
     );
     let commands: Vec<&str> = value["steps"]
@@ -2563,11 +2563,11 @@ fn cli_verify_go_fast_go_mod_and_nvmrc_refuse_through_live_overlay() {
     let cases = [
         (
             "go_mod",
-            "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.mod; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+            "fast scope unavailable \u{2014} changed Go module or vendor file(s) that can affect many packages, which fast scope cannot select: go.mod; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
         ),
         (
             "nvmrc",
-            "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: .nvmrc; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+            "fast scope unavailable \u{2014} changed path(s) outside what fast scope covers on a Go project: .nvmrc; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
         ),
     ];
     for (case, expected) in cases {
@@ -2716,7 +2716,7 @@ fn cli_verify_go_full_allow_full_fallback_dry_run_plans_go_test() {
     assert_eq!(value["scopeExecuted"], "refused", "{value}");
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; refusing full suite (~5-8 min)",
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite",
         "{value}"
     );
     let steps = value["steps"].as_array().expect("steps array");
@@ -2740,7 +2740,7 @@ fn cli_verify_go_full_allow_full_fallback_dry_run_plans_go_test() {
     assert_eq!(value["scopeExecuted"], "full", "{value}");
     assert_eq!(
         value["fallbackReason"],
-        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config; running full (~5-8 min)",
+        "fast scope unavailable \u{2014} no Go test file found in package directory(ies) (a package needs a file named *_test.go): ./a; run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full",
         "{value}"
     );
     let commands: Vec<&str> = value["steps"]
@@ -2863,7 +2863,7 @@ fn cli_verify_node_live_zero_step_cases() {
 
 // ---- 0696: red probe for the Node fast planner ----
 
-const NODE_CLI_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+const NODE_CLI_REMEDY: &str = "set verify.mode = \"explicit\" and [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
 const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 
@@ -2930,7 +2930,7 @@ fn cli_verify_node_fast_jest_project_refuses_and_fallback_runs_package_scripts()
     assert_eq!(
         value["fallbackReason"],
         format!(
-            "fast scope unavailable \u{2014} {NODE_CLI_NO_RUNNER}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
+            "fast scope unavailable \u{2014} {NODE_CLI_NO_RUNNER}; {NODE_CLI_REMEDY}; refusing full suite"
         ),
         "{value}"
     );
@@ -2956,7 +2956,7 @@ fn cli_verify_node_fast_jest_project_refuses_and_fallback_runs_package_scripts()
     assert_eq!(
         value["fallbackReason"],
         format!(
-            "fast scope unavailable \u{2014} {NODE_CLI_NO_RUNNER}; {NODE_CLI_REMEDY}; running full (~5-8 min)"
+            "fast scope unavailable \u{2014} {NODE_CLI_NO_RUNNER}; {NODE_CLI_REMEDY}; running full"
         ),
         "{value}"
     );
@@ -3976,9 +3976,7 @@ fn assert_node_stop_live(root: &Path, case: &str, cause: &str) {
     assert_live_refusal_exact(
         root,
         case,
-        &format!(
-            "fast scope unavailable \u{2014} {cause}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
-        ),
+        &format!("fast scope unavailable \u{2014} {cause}; {NODE_CLI_REMEDY}; refusing full suite"),
     );
     let out = spawn_verify(root, &["verify", "--scope", "fast"], None);
     let stdout = stdout_text(&out);
@@ -4955,7 +4953,7 @@ fn cli_verify_vitest_fast_dry_run_plans_one_run_per_file() {
             repo.path(),
             "vitest_dry_run_other_host",
             &format!(
-                "fast scope unavailable \u{2014} {}; refusing full suite (~5-8 min)",
+                "fast scope unavailable \u{2014} {}; refusing full suite",
                 vt_cli_vt7()
             ),
         );
@@ -4977,7 +4975,7 @@ fn cli_verify_vitest_fast_not_installed_refuses_and_fallback_runs_package_script
     assert_live_refusal_exact(
         repo.path(),
         "vitest_not_installed",
-        &format!("fast scope unavailable \u{2014} {vt1}; refusing full suite (~5-8 min)"),
+        &format!("fast scope unavailable \u{2014} {vt1}; refusing full suite"),
     );
     let out = spawn_verify(
         repo.path(),
@@ -5117,7 +5115,7 @@ fn cli_verify_vitest_fast_nested_invocation_is_refused_alike_in_dry_run_live_and
             repo.path(),
             "vitest_root_other_host",
             &format!(
-                "fast scope unavailable \u{2014} {}; refusing full suite (~5-8 min)",
+                "fast scope unavailable \u{2014} {}; refusing full suite",
                 vt_cli_vt7()
             ),
         );
@@ -5197,26 +5195,26 @@ fn cli_verify_vitest_fast_nested_invocation_is_refused_alike_in_dry_run_live_and
 fn cli_verify_vitest_fast_replay_setting_is_declined_in_dry_run_live_and_fallback() {
     let mention = "export default { test: { mergeReports: \"blobs\" } };\n";
     let vt9 = format!(
-        "the Vitest settings file vitest.config.ts mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with your own [[verify.steps]] instead; {NODE_CLI_REMEDY}"
+        "the Vitest settings file vitest.config.ts mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with verify.mode = \"explicit\" and your own [[verify.steps]] instead; {NODE_CLI_REMEDY}"
     );
     let repo = vitest_repo("5.1.2", &[("vitest.config.ts", mention)]);
     fs::write(repo.path().join("src/a.js"), "// y\n").unwrap();
     assert_live_refusal_exact(
         repo.path(),
         "vitest_replay_mention",
-        &format!("fast scope unavailable \u{2014} {vt9}; refusing full suite (~5-8 min)"),
+        &format!("fast scope unavailable \u{2014} {vt9}; refusing full suite"),
     );
     let oversize = format!("// {}\n", "a".repeat(1_048_573));
     assert_eq!(oversize.len(), 1_048_577);
     let vt10 = format!(
-        "the Vitest settings file vitest.config.ts could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with your own [[verify.steps]] instead; {NODE_CLI_REMEDY}"
+        "the Vitest settings file vitest.config.ts could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with verify.mode = \"explicit\" and your own [[verify.steps]] instead; {NODE_CLI_REMEDY}"
     );
     let repo10 = vitest_repo("5.1.2", &[("vitest.config.ts", oversize.as_str())]);
     fs::write(repo10.path().join("src/a.js"), "// y\n").unwrap();
     assert_live_refusal_exact(
         repo10.path(),
         "vitest_replay_unreadable",
-        &format!("fast scope unavailable \u{2014} {vt10}; refusing full suite (~5-8 min)"),
+        &format!("fast scope unavailable \u{2014} {vt10}; refusing full suite"),
     );
     #[cfg(windows)]
     {
@@ -5360,7 +5358,7 @@ fn cli_verify_vitest_fast_replay_setting_is_declined_in_dry_run_live_and_fallbac
             control.path(),
             "vitest_clean_other_host",
             &format!(
-                "fast scope unavailable \u{2014} {}; refusing full suite (~5-8 min)",
+                "fast scope unavailable \u{2014} {}; refusing full suite",
                 vt_cli_vt7()
             ),
         );
@@ -7249,9 +7247,7 @@ fn cli_verify_mocha_plan_refusal_and_fallback_table() {
     );
 
     let refusal = |text: &str| {
-        format!(
-            "fast scope unavailable \u{2014} {text}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
-        )
+        format!("fast scope unavailable \u{2014} {text}; {NODE_CLI_REMEDY}; refusing full suite")
     };
     let refused = |label: &str, root: &Path, options: Option<&str>, text: &str| {
         let out = mocha_spawn(root, &dry, None, options);
@@ -7273,10 +7269,7 @@ fn cli_verify_mocha_plan_refusal_and_fallback_table() {
         let value = parse_json(&out);
         let reason = value["fallbackReason"].as_str().unwrap_or("");
         assert!(reason.contains(text), "{label}: {value}");
-        assert!(
-            reason.ends_with("; running full (~5-8 min)"),
-            "{label}: {value}"
-        );
+        assert!(reason.ends_with("; running full"), "{label}: {value}");
         for step in value["steps"].as_array().expect("steps array") {
             let command = step["command"].as_str().unwrap_or("");
             assert!(!command.contains("mocha"), "{label}: {value}");
@@ -7619,9 +7612,7 @@ fn cli_verify_jest_dry_run_plans_on_linux_and_refuses_elsewhere() {
     assert!(steps.is_empty(), "{value}");
     assert_eq!(
         value["fallbackReason"],
-        format!(
-            "fast scope unavailable \u{2014} {reason}; {NODE_CLI_REMEDY}; refusing full suite (~5-8 min)"
-        ),
+        format!("fast scope unavailable \u{2014} {reason}; {NODE_CLI_REMEDY}; refusing full suite"),
         "{value}"
     );
 }
@@ -7753,7 +7744,7 @@ fn cli_verify_jest_exit_zero_without_proof_is_not_a_pass() {
 fn cli_verify_jest_failure_keeps_the_exit_code_and_hints_at_a_missing_test() {
     let shim = tempdir().unwrap();
     write_mocha_shim(shim.path());
-    let hint = "hint: Jest found no test for this file; add one that imports it, or set [[verify.steps]] in config";
+    let hint = "hint: Jest found no test for this file; add one that imports it, or set verify.mode = \"explicit\" and [[verify.steps]] in config";
     let none =
         "No tests found, exiting with code 1\nRun with `--passWithNoTests` to exit with code 0\n";
     for (label, stderr, code, hinted) in [

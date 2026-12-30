@@ -47,7 +47,10 @@ const MANIFEST_BASE_NAMES: &[&str] = &[
 const NODE_DOC_EXTS: &[&str] = &[
     "md", "mdx", "rst", "adoc", "png", "jpg", "jpeg", "gif", "svg", "webp",
 ];
-const REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+const REMEDY: &str = concat!(
+    own_checks_remedy!(),
+    " (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)"
+);
 
 /// True when the entry exists and is not a directory, or cannot be inspected
 /// for any reason other than being absent (the fail-closed rule of 0692).

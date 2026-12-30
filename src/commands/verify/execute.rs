@@ -1529,10 +1529,15 @@ fn print_fallback_announcement(reason: &str, refused: bool) {
     if refused {
         println!(
             "{}",
-            "Next: ledgerful index --incremental\n      ledgerful verify --scope fast --auto-index\n      ledgerful verify --scope full\n      ledgerful verify --scope fast --allow-full-fallback"
-                .if_supports_color(Stream::Stdout, |s| s.yellow())
+            refusal_next_steps(reason).if_supports_color(Stream::Stdout, |s| s.yellow())
         );
     }
+}
+
+fn refusal_next_steps(reason: &str) -> &'static str {
+    crate::verify::plan::no_planner_next(reason).unwrap_or(
+        "Next: ledgerful index --incremental\n      ledgerful verify --scope fast --auto-index\n      ledgerful verify --scope full\n      ledgerful verify --scope fast --allow-full-fallback",
+    )
 }
 
 /// Overlay live ignore-filtered git paths onto a classifier packet (`--scope fast`
@@ -1784,7 +1789,7 @@ fn build_fast_scoped_from_overlay_or_fail_closed(
                             layout.root.as_std_path(),
                         );
                         plan.fallback_reason = Some(
-                            "fast scope unavailable — no impact packet for dirty tree; run `ledgerful scan --impact`; running full (~5-8 min)"
+                            "fast scope unavailable — no impact packet for dirty tree; run `ledgerful scan --impact`; running full"
                                 .to_string(),
                         );
                         plan.refused = false;
@@ -3006,5 +3011,31 @@ mod owned_repository_gate_tests {
             (WorkingTreeMaterial::Dirty, Some(RustCrates::Absent), true)
         );
         assert_eq!(calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod refusal_next_steps_tests {
+    use super::refusal_next_steps;
+    use crate::verify::plan::refuse_plan_for_trigger;
+
+    /// 0855: only the no-planner refusal has its own list. Rust and index
+    /// refusals keep the old one.
+    #[test]
+    fn rust_and_index_refusals_keep_the_index_commands() {
+        for trigger in [
+            "test_mapping is empty; run `ledgerful index --incremental` or use `--auto-index`",
+            "Rust detection inconclusive: unreadable directory",
+            "no impact packet for dirty tree; run `ledgerful scan --impact`",
+        ] {
+            let reason = refuse_plan_for_trigger(trigger)
+                .fallback_reason
+                .unwrap_or_default();
+            assert_eq!(
+                refusal_next_steps(&reason),
+                "Next: ledgerful index --incremental\n      ledgerful verify --scope fast --auto-index\n      ledgerful verify --scope full\n      ledgerful verify --scope fast --allow-full-fallback",
+                "{reason}"
+            );
+        }
     }
 }

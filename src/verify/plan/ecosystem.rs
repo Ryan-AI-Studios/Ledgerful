@@ -10,8 +10,30 @@ use crate::platform::repository::{DetectionEvidence, DetectionWarning, Repositor
 use std::path::Path;
 
 /// Trigger text for "no fast planner for this repository" (the 0687 refusal).
-/// Byte-identical to the literal that `scoped.rs` carried before this track.
-pub(super) const NO_PLANNER_TRIGGER: &str = "no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config";
+pub(super) const NO_PLANNER_TRIGGER: &str = concat!(
+    "the fast check can choose tests for a Rust project, or for a project that is only Deno, Python, Go or Node, at the repository root, and this project is none of these; run `ledgerful verify --scope full` or ",
+    own_checks_remedy!()
+);
+
+/// What to do after the no-planner refusal. Index commands are left out: the
+/// answer does not depend on the index. The indented lines are TOML that works
+/// when added as described, with a real command in place of the placeholder.
+const NO_PLANNER_NEXT: &str = r#"Next: ledgerful verify --scope full
+      Or run your own checks. In .ledgerful/config.toml, change the mode line
+      under [verify] and add the step at the end of the file:
+        [verify]
+        mode = "explicit"
+
+        [[verify.steps]]
+        description = "Run my tests"
+        command = "<your test command>""#;
+
+/// The "Next:" text for a fallback reason that carries the no-planner trigger.
+pub(super) fn no_planner_next(reason: &str) -> Option<&'static str> {
+    reason
+        .contains(NO_PLANNER_TRIGGER)
+        .then_some(NO_PLANNER_NEXT)
+}
 
 /// Which ecosystem plans a fast run on the mapped-source path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

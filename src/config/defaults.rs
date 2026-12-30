@@ -45,16 +45,15 @@ mode = "auto"
 # denied_commands = ["curl"]
 # strict = true
 # allow_shell_steps = false
-# Steps to run when `ledgerful verify` is invoked without -c.
+# Your own checks: steps to run when `ledgerful verify` is invoked without -c.
+# To use them, change mode above to "explicit", then uncomment the step below
+# and put your project's test command in it.
 # Each step has a description, command, optional timeout_secs (defaults to 300),
 # and optional shell = true (requires allow_shell_steps = true).
 # [[verify.steps]]
-# description = "Run project tests"
-# command = "cargo nextest run --workspace --all-features --profile ci"
+# description = "Run my checks"
+# command = "git diff --check"
 # timeout_secs = 300
-# [[verify.steps]]
-# description = "Check formatting"
-# command = "cargo fmt --check"
 
 [gemini]
 # Prefer GEMINI_API_KEY in the environment or local .env.

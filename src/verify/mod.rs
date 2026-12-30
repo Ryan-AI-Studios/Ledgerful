@@ -1,3 +1,12 @@
+/// The remedy wording for "use your own checks". A macro, so that `concat!` can
+/// splice it into every constant that names it. `verify.mode` is part of it,
+/// because `ledgerful init` writes `mode = "auto"`, which rejects steps.
+macro_rules! own_checks_remedy {
+    () => {
+        "set verify.mode = \"explicit\" and [[verify.steps]] in config"
+    };
+}
+
 pub mod assurance;
 pub mod auto_policy;
 pub mod ci_predictor;

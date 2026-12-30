@@ -88,9 +88,10 @@ pub fn format_fail_block_from_report(report: &VerificationReport) -> Option<Stri
             && !plan.refused
     });
     if automatic && is_jest_without_tests(&first.command, first.exit_code, &first.stderr_summary) {
-        block.push_str(
-            "\nhint: Jest found no test for this file; add one that imports it, or set [[verify.steps]] in config",
-        );
+        block.push_str(concat!(
+            "\nhint: Jest found no test for this file; add one that imports it, or ",
+            own_checks_remedy!()
+        ));
     }
     Some(block)
 }
@@ -358,7 +359,7 @@ mod tests {
 
     #[test]
     fn fail_block_names_the_missing_test_of_an_automatic_jest_step_only() {
-        const HINT: &str = "hint: Jest found no test for this file; add one that imports it, or set [[verify.steps]] in config";
+        const HINT: &str = "hint: Jest found no test for this file; add one that imports it, or set verify.mode = \"explicit\" and [[verify.steps]] in config";
         const JEST: &str = "node node_modules/jest/bin/jest.js --ci --no-watchman --passWithNoTests=false --coverage=false --lastCommit=false --listTests=false --onlyFailures=false --watchAll=false --testNamePattern= --testFailureExitCode=1 --json --outputFile=.ledgerful/tmp/runner-reports/jest-1.json --findRelatedTests src/a.js";
         const NONE: &str = "No tests found, exiting with code 1\nRun with `--passWithNoTests` to exit with code 0\n";
         let block = |source: Option<PlanSource>, command: &str, exit_code: i32, stderr: &str| {
