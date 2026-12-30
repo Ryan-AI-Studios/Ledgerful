@@ -2,7 +2,7 @@ use super::common::{
     cpp_declarator_name, enclosing_type_name, is_nested_in_function_scope, is_public_name,
     node_text,
 };
-use crate::index::resolve::{META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE};
+use crate::index::resolve::{META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE, UNKNOWN_SCOPE};
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
@@ -168,7 +168,11 @@ fn outer_scope(above: &[Node], content: &str) -> Option<String> {
     if let Some(nearest) = nearest_type {
         names.remove(nearest);
     }
-    (!names.is_empty()).then(|| names.join("."))
+    if names.is_empty() {
+        let has_unread_places = above.first().is_some_and(Node::has_error);
+        return has_unread_places.then(|| UNKNOWN_SCOPE.to_string());
+    }
+    Some(names.join("."))
 }
 
 /// `above` holds the nodes above `node`, the root first.
@@ -461,6 +465,13 @@ void use_add() {
             let scope = found.metadata.get(META_C_SCOPE).map(String::as_str);
             assert_eq!(scope, expected, "{name}");
         }
+        // The two branches of the `#if` open two braces, and one closes.
+        let unread = "namespace a {\nint one() {\n#if X\n  if (b) {\n#else\n  if (c) {\n\
+            #endif\n  }\n  return 1;\n}\n}\nint two() { return 2; }\n";
+        let symbols = extract_symbols(unread).unwrap().unwrap();
+        let two = symbols.iter().find(|s| s.name == "two").unwrap();
+        let scope = two.metadata.get(META_C_SCOPE).map(String::as_str);
+        assert_eq!(scope, Some(UNKNOWN_SCOPE), "{symbols:?}");
     }
 
     #[test]

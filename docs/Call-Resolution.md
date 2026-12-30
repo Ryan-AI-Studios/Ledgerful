@@ -1255,7 +1255,9 @@ goes to the definition.
 - **The choice.** A declaration is left out when its own definition is among the
   candidates of the name: one of the same name in the same namespaces and types. After
   `using namespace ns;`, a definition written as `Widget::value` is that of
-  `ns::Widget::value`, unless a class `Widget` outside `ns` declares it. A declaration without its definition, as of a library outside the
+  `ns::Widget::value`, unless a class `Widget` outside `ns` declares it. Where the parser loses the
+  namespace of a file, as after uneven braces in an `#if`, the only declaration that fits
+  counts. A declaration without its definition, as of a library outside the
   project, stays. Then one candidate is the target, one in the calling file
   wins, and several are `AMBIGUOUS`. Declarations alone are matched as before.
 - **A changed declaration.** `scan --impact` and `change-context` show the callers of

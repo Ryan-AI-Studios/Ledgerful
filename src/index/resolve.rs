@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 mod c_family;
 pub(crate) use c_family::{
     C_FACTS, C_FACTS_KEY, INCLUDES_BINDING, META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE,
-    c_definitions,
+    UNKNOWN_SCOPE, c_definitions,
 };
 mod go;
 mod imports;

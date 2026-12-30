@@ -199,6 +199,40 @@ fn a_method_defined_after_using_a_namespace_is_the_target() {
 }
 
 #[test]
+fn a_definition_whose_namespace_is_not_known_fits_one_declaration() {
+    let header = ("s.h", "namespace snap {\nint pack(int a);\n}\n");
+    // Something that the parser cannot read stands before it.
+    let source = ("s.cc", "int broken( {\n}\nint pack(int a) { return a; }\n");
+    let caller = ("run.cpp", "int run() { return snap::pack(1); }\n");
+    let project = [header, source, caller];
+    let packed = |project: &[(&str, &str)]| {
+        call_as(project, "run.cpp", "pack", CallKind::Direct, Some("snap"))
+    };
+    assert_eq!(packed(&project), "s.cc");
+    // Two fit: nothing says which one it defines, and the call names `snap`.
+    let other = ("z.h", "namespace zip {\nint pack(int a);\n}\n");
+    assert_eq!(packed(&[header, other, source, caller]), "s.h");
+}
+
+#[test]
+fn template_arguments_are_no_part_of_the_name() {
+    let list = (
+        "list.hpp",
+        "namespace ns {\ntemplate <class K>\nclass List {\npublic:\n  class Iterator {\n  public:\n    \
+         int Valid();\n  };\n};\ntemplate <class K>\nint List<K>::Iterator::Valid() { return 1; }\n}\n",
+    );
+    let caller = ("run.cpp", "int run() { return 0; }\n");
+    let valid = call_as(
+        &[list, caller],
+        "run.cpp",
+        "Valid",
+        CallKind::MethodCall,
+        None,
+    );
+    assert_eq!(valid, "list.hpp");
+}
+
+#[test]
 fn two_definitions_stay_ambiguous() {
     let second = ("add_win.c", "int add(int a) { return a; }\n");
     assert_eq!(
