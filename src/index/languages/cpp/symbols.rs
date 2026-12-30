@@ -5,6 +5,7 @@ use super::common::{
 use crate::index::resolve::{META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE, UNKNOWN_SCOPE};
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
+use std::collections::HashMap;
 use tree_sitter::{Node, Parser};
 
 pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
@@ -15,8 +16,13 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
     let mut symbols = Vec::new();
-    collect_cpp_symbols(tree.root_node(), &mut Vec::new(), content, &mut symbols);
+    let walk = Walk {
+        content,
+        lost_from: namespace_lost_from(tree.root_node(), content),
+    };
+    collect_cpp_symbols(tree.root_node(), &mut Vec::new(), walk, &mut symbols);
 
+    share_marks(&mut symbols);
     // Deterministic order for stable index output
     symbols.sort_by(|a, b| {
         a.name
@@ -28,44 +34,98 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
                     .unwrap_or("")
                     .cmp(b.qualified_name.as_deref().unwrap_or("")),
             )
-            // The rows of one function in a file become one, and the last one
-            // wins: the definition.
+            // The rows of one name in a file become one, and the last one wins:
+            // the definition, and of two the one that other files can call.
             .then(is_declaration(b).cmp(&is_declaration(a)))
+            .then(is_internal(b).cmp(&is_internal(a)))
     });
-    share_marks(&mut symbols);
 
     Ok(Some(symbols))
+}
+
+/// What the walk through a file needs beside the nodes.
+#[derive(Clone, Copy)]
+struct Walk<'c> {
+    content: &'c str,
+    lost_from: Option<usize>,
+}
+
+/// Where the parser can have lost the namespace of what follows: behind the
+/// first place that it cannot read, in a file that opened a namespace before.
+/// The two branches of an `#if` that open one brace each are such a place.
+fn namespace_lost_from(root: Node, content: &str) -> Option<usize> {
+    if !root.has_error() {
+        return None;
+    }
+    let mut offset = 0;
+    let mut opened = None;
+    for line in content.split_inclusive('\n') {
+        let text = line.trim_start();
+        let text = text.strip_prefix("inline ").unwrap_or(text);
+        if let Some(name) = text.strip_prefix("namespace ")
+            && !name.trim_start().starts_with('{')
+            && !name.contains('=')
+        {
+            opened = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let mut unread = root;
+    while !unread.is_error() && !unread.is_missing() {
+        let mut cursor = unread.walk();
+        let inner = unread
+            .children(&mut cursor)
+            .find(|child| child.has_error() || child.is_missing());
+        let Some(inner) = inner else {
+            break;
+        };
+        unread = inner;
+    }
+    Some(opened?.max(unread.start_byte()))
 }
 
 fn is_declaration(symbol: &Symbol) -> bool {
     symbol.metadata.contains_key(META_C_DECLARATION)
 }
 
+fn is_internal(symbol: &Symbol) -> bool {
+    symbol.metadata.contains_key(META_C_INTERNAL)
+}
+
 /// What the rows of one function of a file say together (0868): it is only
 /// declared when none of them has a body, and it is internal when one of them is,
-/// as after a `static` prototype.
+/// as after a `static` prototype. Functions of two namespaces are two.
 fn share_marks(symbols: &mut [Symbol]) {
-    let same = |a: &Symbol, b: &Symbol| {
-        a.name == b.name && a.kind == b.kind && a.qualified_name == b.qualified_name
+    let key = |symbol: &Symbol| {
+        let scope = symbol.metadata.get(META_C_SCOPE);
+        (
+            symbol.name.clone(),
+            symbol.kind.as_str().to_string(),
+            symbol.qualified_name.clone(),
+            scope.filter(|scope| *scope != UNKNOWN_SCOPE).cloned(),
+        )
     };
-    // Sorted, so the rows of one function stand together.
-    for group in symbols.chunk_by_mut(same) {
-        if !matches!(group[0].kind, SymbolKind::Function | SymbolKind::Method) {
+    let is_function =
+        |symbol: &Symbol| matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method);
+    // Whether all of them only declare it, and whether one is internal.
+    let mut together = HashMap::new();
+    for symbol in symbols.iter().filter(|symbol| is_function(symbol)) {
+        let (declared, internal) = together.entry(key(symbol)).or_insert((true, false));
+        *declared &= is_declaration(symbol);
+        *internal |= is_internal(symbol);
+    }
+    for symbol in symbols.iter_mut().filter(|symbol| is_function(symbol)) {
+        let Some((declared, internal)) = together.get(&key(symbol)) else {
             continue;
+        };
+        if !declared {
+            symbol.metadata.remove(META_C_DECLARATION);
         }
-        let declared = group.iter().all(is_declaration);
-        let internal = group
-            .iter()
-            .any(|symbol| symbol.metadata.contains_key(META_C_INTERNAL));
-        for symbol in group {
-            if !declared {
-                symbol.metadata.remove(META_C_DECLARATION);
-            }
-            if internal {
-                symbol
-                    .metadata
-                    .insert(META_C_INTERNAL.to_string(), "true".to_string());
-            }
+        if *internal {
+            symbol
+                .metadata
+                .insert(META_C_INTERNAL.to_string(), "true".to_string());
         }
     }
 }
@@ -139,7 +199,7 @@ fn has_internal_linkage(node: Node, above: &[Node], content: &str) -> bool {
 
 /// The named namespaces and types around a function, as `ns.Outer`, without the
 /// nearest type: the qualified name has that one.
-fn outer_scope(above: &[Node], content: &str) -> Option<String> {
+fn outer_scope(node: Node, above: &[Node], walk: Walk) -> Option<String> {
     let mut names = Vec::new();
     let mut nearest_type = None;
     for outer in above {
@@ -153,7 +213,7 @@ fn outer_scope(above: &[Node], content: &str) -> Option<String> {
         let Some(name) = outer.child_by_field_name("name") else {
             continue;
         };
-        let name: String = node_text(name, content)
+        let name: String = node_text(name, walk.content)
             .replace("::", ".")
             .split_whitespace()
             .collect();
@@ -169,8 +229,8 @@ fn outer_scope(above: &[Node], content: &str) -> Option<String> {
         names.remove(nearest);
     }
     if names.is_empty() {
-        let has_unread_places = above.first().is_some_and(Node::has_error);
-        return has_unread_places.then(|| UNKNOWN_SCOPE.to_string());
+        let is_lost = walk.lost_from.is_some_and(|from| node.start_byte() > from);
+        return is_lost.then(|| UNKNOWN_SCOPE.to_string());
     }
     Some(names.join("."))
 }
@@ -179,13 +239,14 @@ fn outer_scope(above: &[Node], content: &str) -> Option<String> {
 fn collect_cpp_symbols<'t>(
     node: Node<'t>,
     above: &mut Vec<Node<'t>>,
-    content: &str,
+    walk: Walk,
     symbols: &mut Vec<Symbol>,
 ) {
+    let content = walk.content;
     match node.kind() {
         "function_definition" => {
             push_function_like(
-                node, above, content, symbols, /*prefer_method_if_type*/ true,
+                node, above, walk, symbols, /*prefer_method_if_type*/ true,
             );
         }
         // In-class method prototypes (no body) are declaration / field_declaration,
@@ -195,7 +256,7 @@ fn collect_cpp_symbols<'t>(
                 && is_function_like_declarator(decl)
             {
                 push_function_like(
-                    node, above, content, symbols, /*prefer_method_if_type*/ true,
+                    node, above, walk, symbols, /*prefer_method_if_type*/ true,
                 );
             }
         }
@@ -278,7 +339,7 @@ fn collect_cpp_symbols<'t>(
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_cpp_symbols(child, above, content, symbols);
+        collect_cpp_symbols(child, above, walk, symbols);
     }
     above.pop();
 }
@@ -286,10 +347,11 @@ fn collect_cpp_symbols<'t>(
 fn push_function_like(
     node: Node,
     above: &[Node],
-    content: &str,
+    walk: Walk,
     symbols: &mut Vec<Symbol>,
     prefer_method_if_type: bool,
 ) {
+    let content = walk.content;
     let Some(decl) = node.child_by_field_name("declarator") else {
         return;
     };
@@ -323,7 +385,7 @@ fn push_function_like(
     if has_internal_linkage(node, above, content) {
         metadata.insert(META_C_INTERNAL.to_string(), "true".to_string());
     }
-    if let Some(scope) = outer_scope(above, content) {
+    if let Some(scope) = outer_scope(node, above, walk) {
         metadata.insert(META_C_SCOPE.to_string(), scope);
     }
 
@@ -472,6 +534,28 @@ void use_add() {
         let two = symbols.iter().find(|s| s.name == "two").unwrap();
         let scope = two.metadata.get(META_C_SCOPE).map(String::as_str);
         assert_eq!(scope, Some(UNKNOWN_SCOPE), "{symbols:?}");
+        // Controls: without a namespace nothing is lost, nor before the `#if`.
+        let plain = unread.replace("namespace a {", "struct a {");
+        for (text, name) in [(plain.as_str(), "two"), (unread, "first")] {
+            let text = format!("int first() {{ return 0; }}\n{text}");
+            let symbols = extract_symbols(&text).unwrap().unwrap();
+            let found = symbols.iter().find(|s| s.name == name).unwrap();
+            assert_eq!(found.metadata.get(META_C_SCOPE), None, "{symbols:?}");
+        }
+    }
+
+    #[test]
+    fn functions_of_two_namespaces_share_no_marks() {
+        let hidden = "namespace {\nint parse() { return 0; }\n}\n";
+        let open = "namespace util {\nint parse() { return 1; }\n}\n";
+        for source in [format!("{hidden}{open}"), format!("{open}{hidden}")] {
+            let symbols = extract_symbols(&source).unwrap().unwrap();
+            // The index keeps the last row of a name.
+            let kept = symbols.iter().rfind(|s| s.name == "parse").unwrap();
+            assert!(!is_internal(kept), "{symbols:?}");
+            let scope = kept.metadata.get(META_C_SCOPE).map(String::as_str);
+            assert_eq!(scope, Some("util"), "{symbols:?}");
+        }
     }
 
     #[test]

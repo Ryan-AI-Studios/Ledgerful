@@ -1248,16 +1248,18 @@ goes to the definition.
 - **Declaration.** A function or method without a body: a prototype, an `extern` or a
   forward `static` one, a method declared in its class, `= 0` and `= delete`.
   `= default` and a body inside a class are definitions. A declaration and a definition
-  of one function in the same file are one row, a definition.
+  of one function in the same file are one row, a definition, when both are written in
+  the same way (`int f();` in `namespace ns` and `int ns::f() {}` are two).
 - **Internal linkage.** `static` outside a class, or in an unnamed namespace. Such a
   function of another file is no target, unless that file is a header or the calling file
   includes it as a source file (`#include "impl.c"`).
 - **The choice.** A declaration is left out when its own definition is among the
   candidates of the name: one of the same name in the same namespaces and types. After
   `using namespace ns;`, a definition written as `Widget::value` is that of
-  `ns::Widget::value`, unless a class `Widget` outside `ns` declares it. Where the parser loses the
-  namespace of a file, as after uneven braces in an `#if`, the only declaration that fits
-  counts. A declaration without its definition, as of a library outside the
+  `ns::Widget::value`, unless a class `Widget` outside `ns` declares it. Behind a place
+  that the parser cannot read, as uneven braces in an `#if`, the namespace of a function
+  can be lost. When the file opened a namespace before that place, the only function that
+  fits counts. A declaration without its definition, as of a library outside the
   project, stays. Then one candidate is the target, one in the calling file
   wins, and several are `AMBIGUOUS`. Declarations alone are matched as before.
 - **A changed declaration.** `scan --impact` and `change-context` show the callers of
