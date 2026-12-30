@@ -84,6 +84,9 @@ struct Search<'s, 'a> {
     /// Whether [`Self::method_of`] has found the class, with the method or not,
     /// or was led out of the project (0818).
     settled: bool,
+    /// Whether a class was found that surely does not declare the method itself:
+    /// one above it can have it (0850).
+    lacks: bool,
     /// The method is a constructor: only a class that surely declares it has it
     /// (0822).
     constructs: bool,
@@ -350,7 +353,10 @@ impl<'a> Search<'_, 'a> {
         let mut found = named.map(|all| input.callable(all)).unwrap_or_default();
         found.retain(|c| c.file_id == file_id);
         match found.as_slice() {
-            [] => Answer::Nothing,
+            [] => {
+                self.lacks = true;
+                Answer::Nothing
+            }
             [one] => Answer::One(one),
             _ => Answer::Doubt,
         }
@@ -464,6 +470,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         python,
         asked: HashSet::new(),
         settled: false,
+        lacks: false,
         constructs: false,
         written: made.typed,
         object: true,
@@ -478,6 +485,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         }
     }
     if matches!(answer, Answer::Nothing) {
+        search.lacks = false;
         for of in &made.from {
             search.asked.clear();
             let given = match made.within.as_deref() {
@@ -488,6 +496,10 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
                 None => search.method_of(caller, of, &made.method),
             };
             answer = answer.and(given);
+        }
+        // The other class that the name can be takes the method from above.
+        if search.lacks {
+            return None;
         }
     }
     match answer {
@@ -532,6 +544,7 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
         python: false,
         asked: HashSet::new(),
         settled: false,
+        lacks: false,
         constructs: false,
         written: false,
         object: false,
@@ -578,6 +591,7 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         python,
         asked: HashSet::new(),
         settled: false,
+        lacks: false,
         constructs: false,
         written: false,
         object: false,
@@ -619,6 +633,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         python: false,
         asked: HashSet::new(),
         settled: false,
+        lacks: false,
         constructs: false,
         written: false,
         object: false,
@@ -660,6 +675,7 @@ pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<Re
         python,
         asked: HashSet::new(),
         settled: false,
+        lacks: false,
         constructs: false,
         written: false,
         object: false,
@@ -690,6 +706,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         python: false,
         asked: HashSet::new(),
         settled: false,
+        lacks: false,
         constructs: false,
         written: false,
         object: false,
@@ -767,6 +784,7 @@ pub(crate) fn resolve_constructor(
         python,
         asked: HashSet::new(),
         settled: false,
+        lacks: false,
         constructs: true,
         written: false,
         object: false,

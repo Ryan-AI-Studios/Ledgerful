@@ -1228,6 +1228,20 @@ impl Scopes<'_> {
         false
     }
 
+    /// Whether the file gives a name behind the first dot of `callee` another
+    /// value, as `Kit.create = other` does for `kit.Kit.create()`. The name
+    /// before it can be any, as a class can have more than one in a file. A
+    /// method that sets it on its own object says nothing of the class (0850).
+    fn gives_a_part_of(&self, callee: &str) -> bool {
+        let mut parts = callee.split('.').skip(1);
+        parts.any(|part| {
+            self.objects
+                .patched
+                .iter()
+                .any(|&(object, name)| name == part && !matches!(object, "self" | "cls"))
+        })
+    }
+
     /// Whether the one binding of `name` is the class that starts at `start`,
     /// and the code at `at` does not run before that class is bound (0850).
     fn bound_class(&self, name: &str, start: usize, at: usize) -> bool {
@@ -1269,6 +1283,7 @@ impl<'c> Receivers<'c> {
         if scopes.objects.dropped.contains(root)
             || scopes.objects.types.hides(root, at)
             || scopes.also_other(root, at)
+            || scopes.gives_a_part_of(callee)
         {
             return None;
         }
@@ -1284,12 +1299,6 @@ impl<'c> Receivers<'c> {
             made.on_class = true;
             return Some(made);
         };
-        // The file gives the class or the method another value.
-        if scopes.objects.patched.contains(&(module, class))
-            || scopes.objects.patched.contains(&(path, method))
-        {
-            return None;
-        }
         let from = scopes.find(module, at);
         (!from.is_empty()).then(|| Made {
             method: method.to_string(),
@@ -1543,6 +1552,7 @@ mod tests {
                 "from pkg import kit\n~kit.Kit.create()",
                 "import pkg.kit as k\n~k.Kit.create()",
                 "import pkg.kit\n~pkg.kit.Kit.create()",
+                "from kit import Kit\nclass A:\n    def f(self):\n        self.create = 1\n        ~Kit.create()",
                 // As for `Kit()`.
                 "if TYPE_CHECKING:\n    from kit import Kit\n~Kit.create()",
             ],
@@ -1573,6 +1583,9 @@ mod tests {
                 "from pkg import kit\nkit.Kit = other\n~kit.Kit.create()",
                 "from pkg import kit\nkit.Kit.create = other\n~kit.Kit.create()",
                 "import pkg\ndef f(pkg):\n    ~pkg.Kit.create()",
+                "from pkg import kit\nfrom pkg.kit import Kit\nKit.create = other\n~kit.Kit.create()",
+                "from pkg import kit\nfrom pkg.kit import Kit\nkit.Kit.create = other\n~Kit.create()",
+                "import pkg.kit\npkg.kit = other\n~pkg.kit.Kit.create()",
             ],
         );
     }

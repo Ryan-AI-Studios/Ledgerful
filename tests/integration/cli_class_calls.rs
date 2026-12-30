@@ -178,6 +178,29 @@ def aliased():
 const REPLACED: &str = "from pkg.kit import Kit\n\nKit.create = print\n\n\n\
     def replaced():\n    Kit.create()\n";
 
+/// One of the two classes has the method from the class above it only.
+const EITHER: &str = r#"try:
+    from pkg.kit import Kit
+except ImportError:
+    from pkg.heir import Kit
+
+
+def either():
+    Kit.create()
+
+
+def either_object():
+    Kit().create()
+
+
+def either_variable():
+    made = Kit()
+    made.create()
+"#;
+
+const HEIR: &str = "class Above:\n    def create(self):\n        pass\n\n\n\
+    class Kit(Above):\n    def other(self):\n        pass\n";
+
 const ALIASED: &str = "class Aliased:\n    create = other.create\n";
 
 #[test]
@@ -193,6 +216,8 @@ fn a_call_on_a_class_links_its_method__slow() {
         ("app.py", APP),
         ("not_sure.py", NOT_SURE),
         ("replaced.py", REPLACED),
+        ("either.py", EITHER),
+        ("pkg/heir.py", HEIR),
     ]);
     assert_eq!(
         links(&root),

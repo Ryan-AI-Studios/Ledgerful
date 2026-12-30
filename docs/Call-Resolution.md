@@ -153,8 +153,8 @@ closure, a macro or a symbol outside the index.
      class, see [a method called on a variable](#a-method-called-on-a-variable-0845), and a
      name whose class a field or a written type gives, see
      [a method called on a field or a typed name](#a-method-called-on-a-field-or-a-typed-name-0847).
-     A Python [call on a class](#a-method-called-on-a-class-in-python-0850) can also replace
-     the `AMBIGUOUS` of two or more matches.
+     A Python [call on a class](#a-method-called-on-a-class-in-python-0850) is one too, and
+     can also replace the `AMBIGUOUS` of two or more matches.
    Type arguments are ignored (0740): `x.get::<T>()` is read as the method call
    `x.get()`, and `size_of::<T>()`, `a::b::<T>()` or `Type::<T>::new()` as
    `DIRECT` calls of `size_of`, `a.b` and `Type.new`.
@@ -558,8 +558,11 @@ to the only method of the name.
   `nonlocal` or `del`;
 - code that runs before the class of the calling file is bound: above the class, in its body,
   and in a default value or decorator inside it. A call in a method of the class is linked;
-- `Kit.create()` when the calling file assigns `Kit.create`, and `kit.Kit.create()` when it
-  assigns `kit.Kit` or `kit.Kit.create`;
+- a call when the calling file assigns `create` on anything but `self` and `cls`, as in
+  `Kit.create = other` or `kit.Kit.create = other`, and `kit.Kit.create()` also when it
+  assigns `Kit` so (`kit.Kit = other`);
+- a name that two imports give, in the branches of `try` or `if`, when one of the two classes
+  does not have the method itself. This holds for a call on an object of it too;
 - a name that the class body gives a value (`create = other.create`), a property, a nested
   class, and a name that the file of the class assigns as `Kit.create`. So is a name that a
   method assigns to its own object (`self.create = ..`), although `Kit.create` is then still
