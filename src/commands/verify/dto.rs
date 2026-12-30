@@ -299,7 +299,7 @@ mod verify_cli_json_tests {
     fn fallback_sets_scope_executed_full() {
         let report = sample_report(
             vec![sample_result("cargo test", 0)],
-            Some("fast scope unavailable — empty test_mapping; running full (~5-8 min)"),
+            Some("fast scope unavailable — empty test_mapping; running full"),
         );
         let payload = VerifyCliJson::from_report(
             &report,
@@ -316,9 +316,7 @@ mod verify_cli_json_tests {
     fn refused_sets_scope_executed_refused_ok_false_empty_steps() {
         let report = sample_report_with_refused(
             vec![],
-            Some(
-                "fast scope unavailable — test_mapping is stale or empty; refusing full suite (~5-8 min)",
-            ),
+            Some("fast scope unavailable — test_mapping is stale or empty; refusing full suite"),
             true,
         );
         // Vacuous overall_pass on empty results would be true without the force.
@@ -349,7 +347,7 @@ mod verify_cli_json_tests {
             source: Some(PlanSource::AutoPolicy),
             steps: vec![],
             fallback_reason: Some(
-                "fast scope unavailable — no mappings; refusing full suite (~5-8 min)".into(),
+                "fast scope unavailable — no mappings; refusing full suite".into(),
             ),
             refused: true,
         };

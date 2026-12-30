@@ -419,6 +419,23 @@ impl Commands {
         #[cfg(not(feature = "mcp"))]
         false
     }
+
+    /// Commands that go on running, or start one that does. Their log needs
+    /// the time of each line.
+    pub fn is_long_running(&self) -> bool {
+        match self {
+            Self::Watch(_) => true,
+            #[cfg(feature = "daemon")]
+            Self::Daemon { .. } => true,
+            #[cfg(feature = "viz-server")]
+            Self::VizServer { .. } => true,
+            #[cfg(feature = "web")]
+            Self::Web { .. } => true,
+            #[cfg(feature = "mcp")]
+            Self::Mcp { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 fn parse_evidence_baseline_name(raw: &str) -> Result<String, &'static str> {

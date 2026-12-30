@@ -609,6 +609,8 @@ pub fn execute_impact_human(
     use crate::output::diagnostics::success_marker;
     use owo_colors::{OwoColorize, Stream};
 
+    crate::impact::enrichment::coupling::print_short_history_note(&packet.analysis_warnings);
+
     if packet.tree_clean && packet.changes.is_empty() {
         if base_ref_mode {
             println!("\n{} No changes detected vs base ref.", success_marker());
@@ -875,6 +877,9 @@ fn emit_impact_output(
                 )
             })?;
             if !json {
+                crate::impact::enrichment::coupling::print_short_history_note(
+                    &packet.analysis_warnings,
+                );
                 println!(
                     "Wrote impact report to {}",
                     path.display()
@@ -889,6 +894,7 @@ fn emit_impact_output(
     }
 
     let skipped_ro = matches!(write_outcome, Some(ImpactReportWriteOutcome::Skipped));
+    crate::impact::enrichment::coupling::print_short_history_note(&packet.analysis_warnings);
 
     if packet.tree_clean && packet.changes.is_empty() {
         if packet.analysis_mode == "prospective" && !wrote_report {

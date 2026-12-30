@@ -1290,3 +1290,18 @@ fn baseline_help_states_immutability_limits_and_exit_contract() {
         );
     }
 }
+
+/// 0854: the log of a command that goes on running keeps the time.
+#[test]
+fn servers_and_watch_are_long_running() {
+    let is_long_running = |args: &[&str]| parse(args).is_long_running();
+    assert!(is_long_running(&["watch"]));
+    #[cfg(feature = "mcp")]
+    assert!(is_long_running(&["mcp"]));
+    #[cfg(feature = "web")]
+    assert!(is_long_running(&["web", "start"]));
+    #[cfg(feature = "viz-server")]
+    assert!(is_long_running(&["viz-server"]));
+    assert!(!is_long_running(&["impact"]));
+    assert!(!is_long_running(&["change-context"]));
+}

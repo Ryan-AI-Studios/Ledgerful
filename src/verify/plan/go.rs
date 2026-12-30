@@ -34,7 +34,10 @@ const MODULE_FILES: &[&str] = &["go.mod", "go.sum", "go.work", "go.work.sum"];
 const GO_DOC_EXTS: &[&str] = &[
     "md", "mdx", "rst", "adoc", "png", "jpg", "jpeg", "gif", "svg", "webp",
 ];
-const REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config";
+const REMEDY: &str = concat!(
+    "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or ",
+    own_checks_remedy!()
+);
 
 /// True when the entry exists and is not a directory, or cannot be inspected
 /// for any reason other than being absent (the fail-closed rule of 0692).

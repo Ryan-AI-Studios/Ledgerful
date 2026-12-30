@@ -420,7 +420,7 @@ No migration: an older record has no marker and reads as a pass, and an older bi
 | A lone `NOTICE` change exited 0 and printed the bare `Verification passed` (measured by probe B16) | it exits 0 as a documents-only change and prints its `No checks ran:` line; the other root project documents (`AUTHORS.md`, `CODE_OF_CONDUCT.md`) are treated the same way (old exit code not measured) |
 | `fastCheck.language` was `deno`, `python` or `go` | `fastCheck.language` gains the value `node`; a Node run that checked nothing is saved with the 0699 "no checks ran" marker (`noChecks` / `no_checks`) |
 
-There is no struct change (`FastLanguage` is `pub(crate)`). Because the pre-push hook runs `ledgerful verify --scope fast`, an untracked, non-ignored `.DS_Store`, `.editorconfig`, `.env` or `.idea/workspace.xml` on a Node project now blocks a push until it is committed or git-ignored; the other remedies are `ledgerful verify --scope fast --allow-full-fallback` and setting `[[verify.steps]]` in the project config. Exit codes of runs that passed by running a check are unchanged, and `--scope full` on a Node project is unchanged.
+There is no struct change (`FastLanguage` is `pub(crate)`). Because the pre-push hook runs `ledgerful verify --scope fast`, an untracked, non-ignored `.DS_Store`, `.editorconfig`, `.env` or `.idea/workspace.xml` on a Node project now blocks a push until it is committed or git-ignored; the other remedies are `ledgerful verify --scope fast --allow-full-fallback` and setting `verify.mode = "explicit"` and `[[verify.steps]]` in the project config. Exit codes of runs that passed by running a check are unchanged, and `--scope full` on a Node project is unchanged.
 
 ### Verify execution assurance (0555)
 

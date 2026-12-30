@@ -1423,7 +1423,7 @@ fn test_build_plan_scoped_fast_with_mappings_non_rust_refuses_without_cargo() {
     assert!(plan.refused, "{:?}", plan.steps);
     assert!(plan.steps.is_empty(), "{:?}", plan.steps);
     let reason = plan.fallback_reason.as_deref().unwrap_or("");
-    assert!(reason.contains("no Rust project"), "{reason}");
+    assert!(reason.contains("this project is none of these"), "{reason}");
     assert!(reason.contains("--scope full"), "{reason}");
     assert!(reason.contains("refusing full suite"), "{reason}");
     assert!(!reason.contains("test_mapping"), "{reason}");
@@ -1581,7 +1581,7 @@ fn test_build_plan_scoped_fast_nested_crates_unprobed_memo_refuses_without_cargo
     assert!(plan.refused, "{:?}", plan.steps);
     assert!(plan.steps.is_empty(), "{:?}", plan.steps);
     let reason = plan.fallback_reason.as_deref().unwrap_or("");
-    assert!(reason.contains("no Rust project"), "{reason}");
+    assert!(reason.contains("this project is none of these"), "{reason}");
 }
 
 #[test]
@@ -1608,12 +1608,12 @@ fn test_classify_fast_plan_prefix_no_rust_guard_follows_refusal_only_and_allow()
         let actual = match &prefix {
             FastPlanPrefix::Terminal(plan) if plan.refused => {
                 let reason = plan.fallback_reason.as_deref().unwrap_or("");
-                assert!(reason.contains("no Rust project"), "{reason}");
+                assert!(reason.contains("this project is none of these"), "{reason}");
                 "refused"
             }
             FastPlanPrefix::Terminal(plan) => {
                 let reason = plan.fallback_reason.as_deref().unwrap_or("");
-                assert!(reason.contains("no Rust project"), "{reason}");
+                assert!(reason.contains("this project is none of these"), "{reason}");
                 "full"
             }
             FastPlanPrefix::Deferred => "deferred",
@@ -5638,9 +5638,9 @@ fn customized_legacy_override_keeps_its_command() {
 
 // ---- 0691: pin today's fast-scope behaviour before the ecosystem seam ----
 
-const NO_PLANNER_REFUSED: &str = "fast scope unavailable \u{2014} no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config; refusing full suite (~5-8 min)";
+const NO_PLANNER_REFUSED: &str = "fast scope unavailable \u{2014} the fast check can choose tests for a Rust project, or for a project that is only Deno, Python, Go or Node, at the repository root, and this project is none of these; run `ledgerful verify --scope full` or set verify.mode = \"explicit\" and [[verify.steps]] in config; refusing full suite";
 
-const NO_PLANNER_FULL: &str = "fast scope unavailable \u{2014} no Rust project at the repository root, so fast scope has no Cargo plan; run `ledgerful verify --scope full` or set [[verify.steps]] in config; running full (~5-8 min)";
+const NO_PLANNER_FULL: &str = "fast scope unavailable \u{2014} the fast check can choose tests for a Rust project, or for a project that is only Deno, Python, Go or Node, at the repository root, and this project is none of these; run `ledgerful verify --scope full` or set verify.mode = \"explicit\" and [[verify.steps]] in config; running full";
 
 fn deno_profile(tasks: &[&str], workspace: bool) -> crate::platform::repository::RepositoryProfile {
     crate::platform::repository::RepositoryProfile {
@@ -5943,18 +5943,18 @@ fn test_fast_ecosystem_selection_matches_the_0687_guard() {
 
 // ---- 0691: red probe for the Deno fast planner ----
 
-const DENO_REMEDY: &str = "run `ledgerful verify --scope full` or set [[verify.steps]] in config";
+const DENO_REMEDY: &str = "run `ledgerful verify --scope full` or set verify.mode = \"explicit\" and [[verify.steps]] in config";
 
 fn with_remedy(trigger: &str) -> String {
     format!("{trigger}; {DENO_REMEDY}")
 }
 
 fn pinned_refusal(trigger: &str) -> String {
-    format!("fast scope unavailable \u{2014} {trigger}; refusing full suite (~5-8 min)")
+    format!("fast scope unavailable \u{2014} {trigger}; refusing full suite")
 }
 
 fn pinned_running_full(trigger: &str) -> String {
-    format!("fast scope unavailable \u{2014} {trigger}; running full (~5-8 min)")
+    format!("fast scope unavailable \u{2014} {trigger}; running full")
 }
 
 fn deno_changes(paths: &[&str]) -> Vec<ChangedFile> {
@@ -7564,16 +7564,13 @@ fn python_fast_pin_nested_rust_memo_with_python_markers_cargo_selected_as_withou
             false,
         );
         assert_eq!(with, without, "{memo:?}");
-        assert!(
-            !with.contains("no Rust project at the repository root"),
-            "{with}"
-        );
+        assert!(!with.contains("this project is none of these"), "{with}");
     }
 }
 
 // ---- 0692: red probe for the Python fast planner (briefs 2A and 2B) ----
 
-const PY_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config";
+const PY_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config";
 
 const PY_CONVENTION: &str = "test_<name>.py or <name>_test.py beside the file, in a tests/ or test/ folder inside its folder, or at the same folder path under a root tests/ or test/ (a leading src/ is dropped)";
 
@@ -8333,10 +8330,7 @@ fn python_fast_unusual_paths_refuse() {
         reason.starts_with("fast scope unavailable \u{2014} "),
         "{reason}"
     );
-    assert!(
-        reason.ends_with("; refusing full suite (~5-8 min)"),
-        "{reason}"
-    );
+    assert!(reason.ends_with("; refusing full suite"), "{reason}");
 }
 
 #[test]
@@ -9768,7 +9762,7 @@ fn python_full_gate_names_and_skipped_directories_table() {
     }
 }
 
-const PY_NEW_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set [[verify.steps]] in config";
+const PY_NEW_REMEDY: &str = "run `ledgerful verify --scope full` (runs pytest only when test_*.py or *_test.py files exist) or set verify.mode = \"explicit\" and [[verify.steps]] in config";
 
 #[test]
 fn python_full_allow_full_fallback_runs_whole_pytest() {
@@ -10302,7 +10296,7 @@ fn go_fast_pin_embedded_read_refuses_before_planner() {
 
 // ---- 0694: red probe for the Go fast planner ----
 
-const GO_REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config";
+const GO_REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config";
 
 fn go_refusal(trigger: &str) -> String {
     pinned_refusal(&format!("{trigger}; {GO_REMEDY}"))
@@ -11532,7 +11526,7 @@ fn go_full_gate_names_and_skipped_directories_table() {
     );
 }
 
-const GO_NEW_REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set [[verify.steps]] in config";
+const GO_NEW_REMEDY: &str = "run `ledgerful verify --scope full` (plans `go test ./...` only if it finds a qualifying .go file in the root module) or set verify.mode = \"explicit\" and [[verify.steps]] in config";
 
 #[test]
 fn go_full_allow_full_fallback_and_shared_infra_run_go_test() {
@@ -12183,7 +12177,7 @@ fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
 
 // ---- 0696: red probe for the Node fast planner ----
 
-const NODE_REMEDY: &str = "set [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+const NODE_REMEDY: &str = "set verify.mode = \"explicit\" and [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
 
 const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 
@@ -12205,7 +12199,7 @@ fn node_running_full(trigger: &str) -> String {
 
 fn node_no_test_trigger(list: &str) -> String {
     format!(
-        "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder or in the matching folder under test/, where <name>.spec.js and <name>.js count too): {list}"
+        "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder, in its __tests__ folder, or in the matching folder under test/ or tests/; under test/, <name>.spec.js and <name>.js count too): {list}"
     )
 }
 
@@ -13585,13 +13579,13 @@ fn vt8(root: &Path, cwd: &Path) -> String {
 
 fn vt9(file: &str) -> String {
     format!(
-        "the Vitest settings file {file} mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with your own [[verify.steps]] instead; {NODE_REMEDY}"
+        "the Vitest settings file {file} mentions `mergeReports`, a setting that makes Vitest replay saved results instead of running tests, so fast scope cannot show that any test ran; use the full check with verify.mode = \"explicit\" and your own [[verify.steps]] instead; {NODE_REMEDY}"
     )
 }
 
 fn vt10(file: &str) -> String {
     format!(
-        "the Vitest settings file {file} could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with your own [[verify.steps]] instead; {NODE_REMEDY}"
+        "the Vitest settings file {file} could not be read as UTF-8 text of at most 1 MiB, so fast scope cannot tell whether it makes Vitest replay saved results instead of running tests; use the full check with verify.mode = \"explicit\" and your own [[verify.steps]] instead; {NODE_REMEDY}"
     )
 }
 

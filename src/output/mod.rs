@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod empty;
 pub mod human;
 pub mod json;
+pub mod log_format;
 #[cfg(feature = "daemon")]
 pub mod lsp;
 pub mod requested_exit;

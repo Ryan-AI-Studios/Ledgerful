@@ -51,7 +51,10 @@ pub(crate) fn resolve_entity(cozo: &CozoStorage, entity: &str) -> Result<Option<
 
 /// The message for a name that nothing in the graph has.
 pub(crate) fn not_in_graph(cozo: &CozoStorage, entity: &str) -> String {
-    match cozo.graph_refresh_notice() {
+    let notice = cozo
+        .graph_refresh_notice()
+        .or_else(|| cozo.graph_not_built_notice());
+    match notice {
         Some(notice) => format!("entity not in graph: {entity}\n{notice}"),
         None => format!("entity not in graph: {entity}"),
     }
