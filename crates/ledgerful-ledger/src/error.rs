@@ -13,7 +13,9 @@ pub enum LedgerError {
     #[error("Entity '{0}' already has a PENDING transaction")]
     #[diagnostic(
         code(ledger::conflict),
-        help("Commit or rollback the existing transaction first, or use --force if you are sure.")
+        help(
+            "Commit or roll back the existing transaction first: `ledgerful ledger commit` or `ledgerful ledger rollback`."
+        )
     )]
     Conflict(String),
 

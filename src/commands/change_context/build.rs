@@ -7,7 +7,7 @@ use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
 use crate::impact::analysis::gone_imports::{GONE_IMPORT_KIND, GONE_NAME_KIND};
 use crate::impact::budget::is_overall_stop;
-use crate::impact::enrichment::blast::SeedLookup;
+use crate::impact::enrichment::blast::{JAVA_CALLERS_UNKNOWN_NOTE, SeedLookup};
 use crate::impact::enrichment::change_hints::LinkCount;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
 use crate::impact::packet::{ImpactPacket, RiskLevel, RiskReason, SymbolChange, primary_changes};
@@ -71,6 +71,7 @@ pub fn build_change_context(
                 NotReadyErrorClass::Other,
             );
             packet.analysis_warnings.extend(ledger_warnings);
+            advise_on_damage(&mut packet, &e, layout);
             return Ok(packet);
         }
     };
@@ -342,6 +343,21 @@ pub(crate) fn not_ready_packet(
         impact_schema_version: None,
         completeness: None,
         scope_note: None,
+    }
+}
+
+/// A damaged database or graph store has its own advice (0851). `init` and
+/// `index --incremental` fail on it.
+pub(crate) fn advise_on_damage(
+    packet: &mut ChangeContextPacket,
+    error: &miette::Report,
+    layout: &Layout,
+) {
+    let state = layout.state_subdir();
+    if let Some(help) =
+        crate::state::damaged_database::damaged_database_help_in(error, state.as_std_path())
+    {
+        packet.next_actions = vec![help];
     }
 }
 
@@ -1006,8 +1022,14 @@ pub(crate) fn compose_summary(
             }
             if call_graph_missing(impact) {
                 s.push_str(" Callers are unknown: the index has no call graph.");
-            } else if call_graph_incomplete(impact) {
-                s.push_str(" Callers may be missing: the call graph is incomplete.");
+            } else {
+                if call_graph_incomplete(impact) {
+                    s.push_str(" Callers may be missing: the call graph is incomplete.");
+                }
+                if has_blast_note(impact, JAVA_CALLERS_UNKNOWN_NOTE) {
+                    s.push(' ');
+                    s.push_str(JAVA_CALLERS_UNKNOWN_NOTE);
+                }
             }
             s
         }
@@ -1470,7 +1492,7 @@ pub fn build_change_context_from_cwd(opts: &ChangeContextOpts) -> Result<ChangeC
     let storage = match open_storage_for_change_context(&layout) {
         Ok(s) => s,
         Err((e, class)) => {
-            return Ok(not_ready_packet(
+            let mut packet = not_ready_packet(
                 storage_unavailable_reason(&e, class),
                 opts.base_ref.clone(),
                 read_doctor_section(&layout),
@@ -1479,7 +1501,9 @@ pub fn build_change_context_from_cwd(opts: &ChangeContextOpts) -> Result<ChangeC
                     active_tx: vec![],
                 },
                 class,
-            ));
+            );
+            advise_on_damage(&mut packet, &e, &layout);
+            return Ok(packet);
         }
     };
     let packet = build_change_context(opts, &layout, &storage, &config)?;

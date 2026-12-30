@@ -5,7 +5,8 @@ use crate::impact::enrichment::affected_flows::{
 };
 use crate::impact::enrichment::blast::{
     BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_with_removed,
-    derive_structural_couplings, file_use_couplings, resolve_seeds, unwired_honesty_notes,
+    derive_structural_couplings, file_use_couplings, push_unknown_callers, resolve_seeds,
+    unwired_honesty_notes,
 };
 use crate::impact::enrichment::test_callers::mark_test_callers;
 use crate::impact::enrichment::test_gaps::{TestGapsOpts, populate_test_coverage_and_gaps};
@@ -128,11 +129,16 @@ impl CouplingProvider {
                     CallGraphState::Incomplete => INCOMPLETE_CALL_GRAPH_NOTE,
                     CallGraphState::NeverBuilt => NO_CALL_GRAPH_NOTE,
                 };
+                let mut honesty_notes = vec![note.to_string()];
+                // Without any call graph, all callers are already called unknown.
+                if graph_state != CallGraphState::NeverBuilt {
+                    push_unknown_callers(&packet.changes, &mut honesty_notes);
+                }
                 let blast = crate::impact::packet::BlastRadius {
                     depth_requested: context.config.impact.blast_depth.max(1),
                     depth_applied: context.config.impact.blast_depth.max(1),
                     test_hints,
-                    honesty_notes: vec![note.to_string()],
+                    honesty_notes,
                     ..Default::default()
                 };
                 if !blast.is_empty_for_serde() {
@@ -184,6 +190,7 @@ impl CouplingProvider {
                     blast.honesty_notes.sort_unstable();
                     blast.honesty_notes.dedup();
                 }
+                push_unknown_callers(&packet.changes, &mut blast.honesty_notes);
                 blast.test_hints = test_hints;
                 if incomplete {
                     // "No reverse callers found" would state what is not known.

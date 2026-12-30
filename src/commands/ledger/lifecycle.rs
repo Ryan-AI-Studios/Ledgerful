@@ -134,9 +134,20 @@ fn refuse_overlapping_start(
         return Ok(());
     }
 
+    // `--force` passes this check, but one entity has one open transaction.
+    let same_entity = tx_mgr
+        .entity_normalized(new_entity)
+        .is_ok_and(|new| pending.iter().any(|tx| tx.entity_normalized == new));
+    let help = if same_entity {
+        "One entity can have one open transaction, and --force does not change that. Finish the open one first with `ledgerful ledger commit <tx-id> --summary '...' --reason '...'` or `ledgerful ledger rollback <tx-id> --reason '...'`."
+    } else {
+        "Finish the open transaction first with `ledgerful ledger commit <tx-id> --summary '...' --reason '...'` or `ledgerful ledger rollback <tx-id> --reason '...'`, or pass --force on `ledger start` to open this one beside it."
+    };
+
     crate::output::requested_exit::request_exit(2);
     Err(crate::ledger::PendingEntityCollision {
         message: crate::ledger::format_collision_report(&hits),
+        help: help.to_string(),
     }
     .into())
 }

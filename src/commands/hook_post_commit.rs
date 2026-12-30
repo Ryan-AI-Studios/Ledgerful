@@ -77,15 +77,29 @@ fn run_hook(layout: &crate::state::layout::Layout, mode: HookMode) -> Result<()>
     // pending transactions are committed immediately. Git must never be blocked
     // (always return Ok). Under enforce, promote failures retain PENDING+sidecar
     // with promote_failed and emit CRITICAL (not debug-only).
-    let promoted = promote_pending_ledger_tx(layout, mode).unwrap_or_else(|e| {
-        let msg = format!(
-            "[Ledgerful] CRITICAL: post-commit promote failed (trail retained): {}. Recover with: {}",
-            e, RECOVER_HINT
-        );
-        // Single emission via cli_summary (0093 DoD-9); error! → stderr via level-split.
-        tracing::error!(target: "cli_summary", "{msg}");
-        false
-    });
+    let promoted = match promote_pending_ledger_tx(layout, mode) {
+        Ok(promoted) => promoted,
+        // With a sidecar there is an entry to recover.
+        Err(e) if layout.state_subdir().join("pending_hook_tx").exists() => {
+            let msg = format!(
+                "[Ledgerful] CRITICAL: post-commit promote failed (trail retained): {}. Recover with: {}",
+                e, RECOVER_HINT
+            );
+            // Single emission via cli_summary (0093 DoD-9); error! → stderr via level-split.
+            tracing::error!(target: "cli_summary", "{msg}");
+            false
+        }
+        Err(e) => {
+            let why = e.to_string();
+            let why: Vec<&str> = why.lines().map(str::trim).collect();
+            tracing::warn!(
+                target: "cli_summary",
+                "[Ledgerful] Post-commit hook skipped: {}",
+                why.join(" ")
+            );
+            return Ok(());
+        }
+    };
     // After a merge, sample and index only for a commit that was recorded: a
     // fast-forward also runs `post-merge`.
     if mode == HookMode::Merge && !promoted {
