@@ -272,6 +272,7 @@ mod no_network_egress;
 
 #[cfg(feature = "daemon")]
 mod cli_daemon_help;
+mod cli_damaged_database;
 mod cli_tests_command;
 #[cfg(feature = "web")]
 mod cli_web_status;

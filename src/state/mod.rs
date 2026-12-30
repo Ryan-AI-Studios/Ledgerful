@@ -1,5 +1,6 @@
 pub mod cli_session;
 pub mod cozo;
+pub mod damaged_database;
 pub mod delta;
 pub mod graph_kinds;
 pub mod graph_traversal;

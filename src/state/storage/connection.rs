@@ -125,7 +125,10 @@ impl StorageManager {
         // (Track TA31 R3 footgun #1 — a fresh DB starting at version 0 is
         // normal first-time init, not a migration the user needs telling
         // about).
-        let db_existed_before_open = db_path.exists();
+        // An existing empty file is reported as such and holds nothing to
+        // upgrade (0851).
+        let emptied = crate::state::migration_prompt::emptied_database_notice(db_path);
+        let db_existed_before_open = db_path.exists() && emptied.is_none();
         let mut conn = Connection::open(db_path).into_diagnostic()?;
 
         conn.execute_batch(
@@ -156,6 +159,10 @@ impl StorageManager {
                 }
             })?;
 
+        if let Some(notice) = emptied {
+            eprintln!("{notice}");
+        }
+
         let cozo_path = db_path
             .parent()
             .map(|p| p.join("ledger.cozo"))
@@ -182,6 +189,8 @@ impl StorageManager {
     pub fn upgrade_older_database(layout: &Layout) -> Result<()> {
         let db_path = layout.state_subdir().join("ledger.db");
         let db_path = db_path.as_std_path();
+        // Read before anything opens the file.
+        let emptied = crate::state::migration_prompt::emptied_database_notice(db_path);
         let is_older = db_path.exists()
             && Self::open_sqlite_read_only(db_path, 5000)
                 .into_diagnostic()
@@ -193,7 +202,11 @@ impl StorageManager {
         let Ok(mut conn) = Connection::open(db_path) else {
             return Ok(());
         };
-        let notice = crate::state::migration_prompt::ask_or_note_migration(&conn)?;
+        // An empty file has nothing to ask about: it only gets the notice.
+        let notice = match emptied {
+            Some(notice) => Some(notice),
+            None => crate::state::migration_prompt::ask_or_note_migration(&conn)?,
+        };
         let upgraded = conn
             .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
             .into_diagnostic()

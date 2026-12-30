@@ -5,6 +5,7 @@ use crate::commands::hook_sidecar::{
 };
 use crate::ledger::*;
 use crate::state::StateError;
+use crate::state::damaged_database::damaged_database_help;
 use crate::state::storage::StorageManager;
 use crate::util::clock::{Clock, SystemClock};
 use chrono::{DateTime, Utc};
@@ -226,10 +227,14 @@ pub fn execute_ledger_status(opts: LedgerStatusOpts) -> Result<()> {
     let gate = opts.exit_code;
     let result = ledger_status(opts);
     // The hooks that call this print advice on pending work and drift after a
-    // failure; it does not fit a database that this release cannot read (0849).
+    // failure; it does not fit a database that this release cannot read (0849)
+    // or that is damaged (0851).
     if gate
         && let Err(error) = &result
-        && let Some(StateError::SchemaTooNew { .. }) = error.downcast_ref::<StateError>()
+        && (matches!(
+            error.downcast_ref::<StateError>(),
+            Some(StateError::SchemaTooNew { .. })
+        ) || damaged_database_help(error).is_some())
     {
         eprintln!(
             "[Ledgerful] The ledger could not be read, so pending transactions and drift were not checked."

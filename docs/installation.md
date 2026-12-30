@@ -645,6 +645,17 @@ processes for that installation. Check that the path printed by the error is
 the installation's `.ledgerful.exe.update.lock` before removing that file and
 retrying the update.
 
+## A damaged database
+
+A computer crash can blank or cut short `.ledgerful/state/ledger.db`. When a command fails for this reason (`file is not a database` or `database disk image is malformed`), Ledgerful checks the file. If it is damaged, a line `help: ..` names it. Ledgerful does not repair, move or delete it. If `change-context` answers `not_ready` for this reason, run `ledgerful doctor` to see that line.
+
+1. Stop other Ledgerful processes that use the project, such as the web dashboard or the MCP server.
+2. Move `ledger.db` out of its folder and keep it, together with `ledger.db-wal` and `ledger.db-shm` if they exist. Do not leave the `-wal` file beside a restored copy.
+3. If you have a backup, copy it to that folder as `ledger.db`. A file such as `ledger.db.<number>.bak` beside the database is a backup that Ledgerful made. It does not contain what was recorded after it was made.
+4. If you have no backup, run `ledgerful index`. This makes a new database. The transactions recorded in the old one are not in it.
+
+In a linked worktree, the database is in the `.ledgerful` folder of the main checkout. An empty (0 byte) `ledger.db` is treated as a new database, with a warning that earlier records are not in it.
+
 ## Release Assets
 
 Tagged releases publish these binary assets:

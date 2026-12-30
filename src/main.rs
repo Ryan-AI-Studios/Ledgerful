@@ -351,7 +351,12 @@ fn main() {
     if let Err(e) = result {
         eprintln!("{}", e);
         // What to do about it, where the error says so (0849).
-        if let Some(help) = e.help() {
+        // A damaged project database has advice of its own (0851).
+        let help = e
+            .help()
+            .map(|help| help.to_string())
+            .or_else(|| ledgerful::state::damaged_database::damaged_database_help(&e));
+        if let Some(help) = help {
             eprintln!("help: {help}");
         }
         // 0072: signature verify may request distinct exit codes (e.g. UNSIGNED=3).
