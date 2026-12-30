@@ -16,6 +16,7 @@ use crate::index::durable_tables::{
     MIXED_TABLES, SchemaInventory, history_file_map, inventory, quote_ident, same_ident,
 };
 use crate::index::orchestrator::lifecycle::CLEARED_BY_FULL_INDEX;
+pub(crate) use crate::state::damaged_database::sqlite_file_uri;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use camino::Utf8Path;
@@ -110,31 +111,6 @@ pub(crate) fn open_live_writer(db: &Path, busy_timeout: Duration) -> Result<Conn
     conn.execute_batch("PRAGMA foreign_keys = ON;")
         .into_diagnostic()?;
     Ok(conn)
-}
-
-/// `file:` URI for an absolute path, percent-encoding everything but
-/// unreserved characters and separators.
-pub(crate) fn sqlite_file_uri(path: &Path) -> Result<String> {
-    use std::fmt::Write as _;
-    let text = path
-        .to_str()
-        .ok_or_else(|| miette!("Database path {} is not valid UTF-8", path.display()))?;
-    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
-    let mut uri = String::from(if text.starts_with('/') {
-        "file://"
-    } else {
-        "file:///"
-    });
-    for byte in text.bytes() {
-        match byte {
-            b'\\' | b'/' => uri.push('/'),
-            b if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':') => {
-                uri.push(char::from(b))
-            }
-            b => write!(&mut uri, "%{b:02X}").into_diagnostic()?,
-        }
-    }
-    Ok(uri)
 }
 
 fn wal_path(db: &Path) -> PathBuf {
