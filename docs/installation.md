@@ -656,6 +656,17 @@ A computer crash can blank or cut short `.ledgerful/state/ledger.db`. When a com
 
 In a linked worktree, the database is in the `.ledgerful` folder of the main checkout. An empty (0 byte) `ledger.db` is treated as a new database, with a warning that earlier records are not in it.
 
+## A damaged graph store
+
+The code graph is kept in `.ledgerful/state/ledger.cozo`, apart from the recorded transactions, which are in `ledger.db`. If the graph store is damaged and `ledger.db` is sound, the `help:` line names the graph store.
+
+1. Stop other Ledgerful processes that use the project.
+2. Move the files whose names start with `ledger.cozo` out of the folder and keep them.
+3. Run `ledgerful index --analyze-graph`. Plain `ledgerful index` does not build the graph again.
+4. If you used semantic search, run `ledgerful index --semantic`.
+
+Not everything comes back this way. Graph nodes added by `ledger commit` and imported advisory data do not. Neither do edges from `--semantic` graph analysis or SCIP unless you run those again.
+
 ## Release Assets
 
 Tagged releases publish these binary assets:

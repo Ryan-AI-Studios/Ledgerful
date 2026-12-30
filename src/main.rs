@@ -351,7 +351,7 @@ fn main() {
     if let Err(e) = result {
         eprintln!("{}", e);
         // What to do about it, where the error says so (0849).
-        // A damaged project database has advice of its own (0851).
+        // A damaged database or graph store of the project has its own advice (0851).
         let help = e
             .help()
             .map(|help| help.to_string())
