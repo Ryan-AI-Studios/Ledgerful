@@ -2550,9 +2550,10 @@ to = "ui"
                 || text.contains("Failed to discover git repository"),
             "Expected 'Failed to get layout' or 'Failed to discover git repository' in error message"
         );
+        assert!(text.contains("within a git repository"), "{text}");
         assert!(
-            text.contains("run: ledgerful init"),
-            "Expected hint in error message"
+            !text.contains("ledgerful init"),
+            "init does not help outside a repository: {text}"
         );
     }
 

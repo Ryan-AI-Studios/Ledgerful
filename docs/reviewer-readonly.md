@@ -145,7 +145,7 @@ When storage/layout open fails, `change-context --json` emits
 | Class | nextActions shape |
 |---|---|
 | **PermissionDenied / RO** | Populated `LEDGERFUL_STATE_DIR` if override wrong; re-run outside pure RO (`--sandbox workspace-write`); continue git-only. **No** `doctor` / `init` / `index` |
-| **MissingDb** | Writable-env `init` / `scan` / `index` once (implementer), then retry |
+| **MissingDb** | Writable-env `ledgerful init` once (implementer), then retry |
 | **SchemaStale** | Migrate/upgrade in writable env, then retry |
 | **LayoutUnavailable** | Fix cwd / repo discover; git-only fallback |
 

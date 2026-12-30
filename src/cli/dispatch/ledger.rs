@@ -300,8 +300,9 @@ pub(super) fn dispatch_ledger_export_public(
 pub(super) fn validate_export_public_path(
     path: &std::path::Path,
 ) -> miette::Result<std::path::PathBuf> {
-    let repo_root = crate::commands::helpers::get_repo_root()
-        .map_err(|e| miette::miette!("failed to determine repository root: {e}"))?;
+    let repo_root = crate::commands::helpers::get_repo_root().map_err(|e| {
+        crate::commands::helpers::with_context_and_help("failed to determine repository root", &e)
+    })?;
 
     let absolute = std::env::current_dir()
         .map(|cwd| cwd.join(path))
@@ -369,8 +370,9 @@ pub(super) fn validate_export_path(
     path: &std::path::Path,
     force: bool,
 ) -> miette::Result<std::path::PathBuf> {
-    let repo_root = crate::commands::helpers::get_repo_root()
-        .map_err(|e| miette::miette!("failed to determine repository root: {e}"))?;
+    let repo_root = crate::commands::helpers::get_repo_root().map_err(|e| {
+        crate::commands::helpers::with_context_and_help("failed to determine repository root", &e)
+    })?;
 
     let absolute = std::env::current_dir()
         .map(|cwd| cwd.join(path))

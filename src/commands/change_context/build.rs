@@ -584,9 +584,7 @@ pub(crate) fn next_actions_for_class(class: NotReadyErrorClass) -> Vec<String> {
             "Continue git-only review (ledgerful grounding unavailable under pure RO)".to_string(),
         ],
         NotReadyErrorClass::MissingDb => vec![
-            "In a writable environment: ledgerful init (if needed)".to_string(),
-            "In a writable environment: ledgerful scan or ledgerful index --incremental"
-                .to_string(),
+            "In a writable environment: ledgerful init".to_string(),
             "Then re-run ledgerful change-context --json".to_string(),
         ],
         NotReadyErrorClass::SchemaStale => vec![
@@ -595,7 +593,8 @@ pub(crate) fn next_actions_for_class(class: NotReadyErrorClass) -> Vec<String> {
             "Then re-run ledgerful change-context --json".to_string(),
         ],
         NotReadyErrorClass::LayoutUnavailable => vec![
-            "Fix cwd / ensure a git repository is discoverable".to_string(),
+            "Fix cwd / ensure a git repository is discoverable (`git init` in a new project)"
+                .to_string(),
             "Continue git-only review if layout cannot be resolved".to_string(),
         ],
         NotReadyErrorClass::Other => vec![
