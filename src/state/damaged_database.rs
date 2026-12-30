@@ -11,7 +11,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The two texts by which SQLite reports a damaged file.
 const DAMAGE_TEXTS: [&str; 2] = ["file is not a database", "database disk image is malformed"];
@@ -25,7 +25,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(200);
 enum Health {
     Sound,
     Damaged,
-    /// Missing, empty, not a file, locked, or not to be read without writing.
+    /// Missing, empty, not a file, locked, being written, or not to be read
+    /// without writing.
     Unjudged,
 }
 
@@ -34,7 +35,11 @@ enum Health {
 /// graph store only when `ledger.db` is sound. Any other error costs a look at
 /// its text and nothing else.
 pub fn damaged_database_help(error: &miette::Report) -> Option<String> {
-    let state = state_of_damage(error)?;
+    advice(&state_of_damage(error)?)
+}
+
+/// What the files in the state folder call for.
+fn advice(state: &Path) -> Option<String> {
     let db = state.join("ledger.db");
     match health(&db) {
         Health::Damaged => {
@@ -145,6 +150,29 @@ fn has_bytes(path: &Path) -> bool {
 
 /// `Damaged` only when the file is shown to be damaged.
 fn health(db: &Path) -> Health {
+    unless_changed(db, || examine(db))
+}
+
+/// The check of a file that is read alone takes no lock, so a writer that
+/// starts meanwhile can make a sound database look damaged. Such a verdict
+/// holds only when nothing was written during the check.
+fn unless_changed(db: &Path, check: impl FnOnce() -> Health) -> Health {
+    let before = stamps(db);
+    match check() {
+        Health::Damaged if stamps(db) != before => Health::Unjudged,
+        health => health,
+    }
+}
+
+/// Size and time of the database and of the files that hold unfinished writes.
+fn stamps(db: &Path) -> [Option<(u64, Option<SystemTime>)>; 3] {
+    ["", "-wal", "-journal"].map(|suffix| {
+        let meta = std::fs::metadata(companion(db, suffix)).ok()?;
+        Some((meta.len(), meta.modified().ok()))
+    })
+}
+
+fn examine(db: &Path) -> Health {
     let Ok(meta) = std::fs::metadata(db) else {
         return Health::Unjudged;
     };
@@ -309,6 +337,61 @@ mod tests {
         let holder = Connection::open(&db).expect("holder");
         holder.execute_batch(hold).expect("hold");
         assert_ne!(health(&db), Health::Damaged);
+    }
+
+    #[test]
+    fn a_database_written_during_the_check_is_not_called_damaged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = database(tmp.path());
+        assert_eq!(unless_changed(&db, || Health::Damaged), Health::Damaged);
+
+        let writer = Connection::open(&db).expect("writer");
+        let while_writing = unless_changed(&db, || {
+            writer
+                .execute_batch("INSERT INTO t VALUES ('a');")
+                .expect("write");
+            Health::Damaged
+        });
+        assert_eq!(while_writing, Health::Unjudged);
+
+        let while_checkpointing = unless_changed(&db, || {
+            writer
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .expect("checkpoint");
+            Health::Damaged
+        });
+        assert_eq!(while_checkpointing, Health::Unjudged);
+    }
+
+    #[test]
+    fn a_blanked_wal_beside_a_sound_database_is_not_damage() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let live = database(tmp.path());
+        let holder = Connection::open(&live).expect("holder");
+        holder
+            .execute_batch("INSERT INTO t VALUES ('a');")
+            .expect("write");
+        // The three files as a crash leaves them, with the `-wal` blanked.
+        let crashed = tempfile::tempdir().expect("tempdir");
+        let db = crashed.path().join("ledger.db");
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::copy(companion(&live, suffix), companion(&db, suffix)).expect("copy");
+        }
+        let wal = companion(&db, "-wal");
+        let len = std::fs::read(&wal).expect("wal").len();
+        std::fs::write(&wal, vec![0; len]).expect("blank");
+        assert_eq!(verdict(&db), Health::Sound);
+    }
+
+    #[test]
+    fn damage_named_by_another_file_gives_no_advice_on_sound_ones() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = database(tmp.path());
+        let graph = tmp.path().join("ledger.cozo");
+        std::fs::copy(&db, &graph).expect("graph");
+        assert_eq!(advice(tmp.path()), None);
+        std::fs::write(&graph, [0; 8192]).expect("damage");
+        assert!(advice(tmp.path()).is_some_and(|text| text.contains("graph store")));
     }
 
     #[test]

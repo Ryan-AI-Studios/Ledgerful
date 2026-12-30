@@ -237,7 +237,7 @@ pub fn execute_ledger_status(opts: LedgerStatusOpts) -> Result<()> {
         ) || damaged_database_help(error).is_some())
     {
         eprintln!(
-            "[Ledgerful] The ledger could not be read, so pending transactions and drift were not checked."
+            "[Ledgerful] The project data could not be read, so pending transactions and drift were not checked."
         );
     }
     result
