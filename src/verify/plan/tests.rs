@@ -12199,7 +12199,7 @@ fn node_running_full(trigger: &str) -> String {
 
 fn node_no_test_trigger(list: &str) -> String {
     format!(
-        "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder or in the matching folder under test/, where <name>.spec.js and <name>.js count too): {list}"
+        "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder, in its __tests__ folder, or in the matching folder under test/ or tests/; under test/, <name>.spec.js and <name>.js count too): {list}"
     )
 }
 

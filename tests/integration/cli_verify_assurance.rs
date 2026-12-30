@@ -4300,7 +4300,7 @@ fn cli_verify_node_pin_already_stopping_path_rows_refuse_with_exit_1() {
         "source_without_test",
         &[("package.json", NODE_CLI_PACKAGE), ("src/b.js", "// x\n")],
         &edit_b,
-        "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder or in the matching folder under test/, where <name>.spec.js and <name>.js count too): src/b.js",
+        "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder, in its __tests__ folder, or in the matching folder under test/ or tests/; under test/, <name>.spec.js and <name>.js count too): src/b.js",
     );
 
     let edit_pkg_a = |root: &Path| {

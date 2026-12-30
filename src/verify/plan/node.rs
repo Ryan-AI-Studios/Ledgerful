@@ -1,8 +1,8 @@
 //! Node fast planner (0696): `node --test` on the test files of the changed
 //! `.js`, `.cjs` and `.mjs` files. Selection is by file name from the changed
-//! paths and the files on disk, beside a source file and in the matching folder
-//! under `test/` (0846). It reads `package.json` once, to prove the
-//! project's `test` script is exactly `node --test`; it never reads any other
+//! paths and the files on disk: beside a source file, in the matching folder
+//! under `test/` (0846) or `tests/`, and in `__tests__` beside it (0856). It reads
+//! `package.json` once, to prove the project's `test` script is exactly `node --test`; it never reads any other
 //! file's content, never runs a package manager and never uses the test index.
 //! CI proves the planned commands and refusals, never node's execution. A
 //! project whose script is Vitest, Mocha or Jest has its own rules (0700, 0701,
@@ -358,16 +358,43 @@ fn folder_arg(dir: &str) -> String {
 
 /// `test/<dir>`, with one leading `src` or `lib` folder left out.
 fn mirror_directory(dir: &str) -> String {
+    mirror_under("test", dir)
+}
+
+/// `<base>/<dir>`, with one leading `src` or `lib` folder left out.
+fn mirror_under(base: &str, dir: &str) -> String {
     let rest = match dir.split_once('/') {
         Some(("src" | "lib", rest)) => rest,
         None if matches!(dir, "src" | "lib") => "",
         _ => dir,
     };
     if rest.is_empty() {
-        "test".to_string()
+        base.to_string()
     } else {
-        format!("test/{rest}")
+        format!("{base}/{rest}")
     }
+}
+
+/// The further folders where `node --test` takes the names it accepts beside a
+/// source (0856): the matching folder under `tests/` and `__tests__` beside the
+/// source. A source below the root `tests` folder gets no mirror in it, and one
+/// in a `__tests__` folder gets no further `__tests__`.
+fn extra_test_folders(dir: &str) -> Vec<String> {
+    let mut folders = Vec::new();
+    if dir.split('/').next() != Some("tests") {
+        folders.push(mirror_under("tests", dir));
+    }
+    if file_name(dir) != "__tests__" {
+        folders.push(join_dir(dir, "__tests__"));
+    }
+    folders
+}
+
+/// Every folder outside the source's own that `node --test` planning lists.
+fn node_mirror_folders(dir: &str) -> Vec<String> {
+    let mut folders = vec![mirror_directory(dir)];
+    folders.extend(extra_test_folders(dir));
+    folders
 }
 
 /// The files of a mirror folder whose every segment is spelled as on disk: a
@@ -394,15 +421,24 @@ fn mirror_files(root: &Path, dir: &str) -> Option<BTreeSet<String>> {
 
 const UNLISTABLE_MIRRORS: &str = "matching test folder(s) that could not be listed";
 
-/// The files of the folders of changed sources and of their mirror folders under
-/// `test/`, by folder. A mirror folder in a nested package is not listed.
+/// The files of the folders of changed sources and of their other test folders,
+/// by folder. Such a folder in a nested package is not listed.
 struct Listings {
     folders: BTreeMap<String, BTreeSet<String>>,
     unreadable: BTreeSet<String>,
     unreadable_mirrors: BTreeSet<String>,
 }
 
+/// The source folders and their mirror folders under `test/`.
 fn list_sources_and_mirrors(root: &Path, sources: &BTreeSet<String>) -> Listings {
+    list_folders(root, sources, |dir| vec![mirror_directory(dir)])
+}
+
+fn list_folders(
+    root: &Path,
+    sources: &BTreeSet<String>,
+    mirrors_of: fn(&str) -> Vec<String>,
+) -> Listings {
     let mut listings = Listings {
         folders: BTreeMap::new(),
         unreadable: BTreeSet::new(),
@@ -418,18 +454,19 @@ fn list_sources_and_mirrors(root: &Path, sources: &BTreeSet<String>) -> Listings
                 listings.unreadable.insert(folder_arg(dir));
             }
         }
-        let mirror = mirror_directory(dir);
-        if listings.folders.contains_key(&mirror) {
-            continue;
-        }
-        match mirror_files(root, &mirror) {
-            Some(names) => {
-                if !in_nested_package(root, &mirror) {
-                    listings.folders.insert(mirror, names);
-                }
+        for mirror in mirrors_of(dir) {
+            if listings.folders.contains_key(&mirror) {
+                continue;
             }
-            None => {
-                listings.unreadable_mirrors.insert(folder_arg(&mirror));
+            match mirror_files(root, &mirror) {
+                Some(names) => {
+                    if !in_nested_package(root, &mirror) {
+                        listings.folders.insert(mirror, names);
+                    }
+                }
+                None => {
+                    listings.unreadable_mirrors.insert(folder_arg(&mirror));
+                }
             }
         }
     }
@@ -601,7 +638,7 @@ pub(super) fn plan_fast_steps_for_host(
         folders: listings,
         unreadable,
         unreadable_mirrors,
-    } = list_sources_and_mirrors(repo_root, &collected.sources);
+    } = list_folders(repo_root, &collected.sources, node_mirror_folders);
     if !unreadable.is_empty() {
         let list = listed(&unreadable);
         return Err(format!(
@@ -627,10 +664,16 @@ pub(super) fn plan_fast_steps_for_host(
             continue;
         };
         let mut found = false;
-        for (folder, candidates) in [
+        let mut places = vec![
             (dir.to_string(), sibling_names(stem)),
             (mirror_directory(dir), mirror_names(stem)),
-        ] {
+        ];
+        places.extend(
+            extra_test_folders(dir)
+                .into_iter()
+                .map(|folder| (folder, sibling_names(stem))),
+        );
+        for (folder, candidates) in places {
             let Some(names) = listings.get(&folder) else {
                 continue;
             };
@@ -646,7 +689,7 @@ pub(super) fn plan_fast_steps_for_host(
     if !without_tests.is_empty() {
         let list = listed(&without_tests);
         return Err(format!(
-            "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder or in the matching folder under test/, where <name>.spec.js and <name>.js count too): {list}; {REMEDY}"
+            "no test file found for changed Node source file(s) (a test file is named <name>.test.js, <name>-test.js, <name>_test.js or test-<name>.js, or the same with .cjs or .mjs, in the same folder, in its __tests__ folder, or in the matching folder under test/ or tests/; under test/, <name>.spec.js and <name>.js count too): {list}; {REMEDY}"
         ));
     }
     let args: Vec<&str> = selected.iter().map(String::as_str).collect();
