@@ -1263,8 +1263,9 @@ goes to the definition.
 
 - **What a call names.** `Status::Bad()` goes to the `Bad` of `Status` when there is one.
   `std::move()` is never linked. A call on another object, as `list.size()`, is matched
-  by the last name, as its type is not known; a method name that the C++ standard library
-  has as well is then `AMBIGUOUS`.
+  by the last name, as its type is not known. With several methods of that name it is
+  `AMBIGUOUS`, also when one is in the calling file. A method name that the C++ standard library
+  has as well is `AMBIGUOUS`.
 
 Not followed: overloads by parameter types, macros, function pointers, templates,
 includes of includes, and which of two platform files is meant.

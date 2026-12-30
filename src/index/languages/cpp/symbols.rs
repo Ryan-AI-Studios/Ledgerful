@@ -330,12 +330,13 @@ fn is_function_like_declarator(node: Node) -> bool {
 }
 
 /// The `A::name` that a declarator gives as the name of its function. One in a
-/// parameter, as `std::string`, is no part of the name.
+/// parameter, as `std::string`, is no part of the name. Nor is a macro:
+/// `void API run(void)` is read as `API::run` with the `::` missing.
 fn qualified_name_node(declarator: Node) -> Option<Node> {
     let mut next = Some(declarator);
     while let Some(node) = next {
         if node.kind() == "qualified_identifier" {
-            return Some(node);
+            return (!node.has_error()).then_some(node);
         }
         next = inner_declarator(node);
     }
@@ -477,7 +478,8 @@ public:
         let source = "void log(const std::string& text) {}\n\
             std::string* join(std::string a) { return nullptr; }\n\
             std::string& Widget::name(std::string a) { return a_; }\n\
-            Widget::operator bool() const { return true; }\n";
+            Widget::operator bool() const { return true; }\n\
+            void API run(void) { }\n";
         let symbols = extract_symbols(source).unwrap().unwrap();
         let found: Vec<_> = symbols
             .iter()
@@ -491,6 +493,7 @@ public:
             .collect();
         assert!(found.contains(&("log", "Function", None)), "{found:?}");
         assert!(found.contains(&("join", "Function", None)), "{found:?}");
+        assert!(found.contains(&("run", "Function", None)), "{found:?}");
         assert!(
             found.contains(&("name", "Method", Some("Widget.name"))),
             "{found:?}"

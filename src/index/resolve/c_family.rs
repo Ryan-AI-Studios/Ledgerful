@@ -147,8 +147,14 @@ impl ResolveInput<'_> {
     /// standard library has as well. The type of `x` is not known, so the name
     /// alone is not enough to link it.
     pub(super) fn is_c_std_method_call(&self) -> bool {
+        is_cpp_std_method(self.callee_name) && self.is_c_call_on_unknown_object()
+    }
+
+    /// Whether the call is `x.name()` or `x->name()` in C or C++. A method of
+    /// the calling file is then no better than one of another file: `insert` of
+    /// a class often calls `cache->insert()` of another.
+    pub(super) fn is_c_call_on_unknown_object(&self) -> bool {
         self.family(self.caller_file_id) == Some(Family::C)
-            && is_cpp_std_method(self.callee_name)
             && self
                 .reach
                 .is_some_and(|reach| reach.method && reach.owner.is_none())

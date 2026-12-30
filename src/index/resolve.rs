@@ -867,7 +867,7 @@ fn pick_by_name(
                 .into_iter()
                 .filter(|c| c.file_id == input.caller_file_id)
                 .collect();
-            if same_file.len() == 1 {
+            if same_file.len() == 1 && !input.is_c_call_on_unknown_object() {
                 imports::settled(input, same_file[0])
             } else {
                 ambiguous(original)

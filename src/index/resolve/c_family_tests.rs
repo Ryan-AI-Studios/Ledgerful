@@ -222,6 +222,25 @@ fn a_method_name_of_the_standard_library_is_not_enough() {
 }
 
 #[test]
+fn a_call_on_another_object_does_not_prefer_its_own_file() {
+    let lru = (
+        "lru.hpp",
+        "class Lru {\npublic:\n  int Insert(int a) { return a; }\n};\n",
+    );
+    let outer = (
+        "outer.cpp",
+        "class Outer {\npublic:\n  int Insert(int a) { return cache_->Insert(a); }\n};\n",
+    );
+    let insert = |project: &[(&str, &str)], owner| {
+        call_as(project, "outer.cpp", "Insert", CallKind::MethodCall, owner)
+    };
+    assert_eq!(insert(&[lru, outer], None), "AMBIGUOUS");
+    // Controls: on the object itself, and when there is one method only.
+    assert_eq!(insert(&[lru, outer], Some("this")), "outer.cpp");
+    assert_eq!(insert(&[outer], None), "outer.cpp");
+}
+
+#[test]
 fn the_class_that_a_call_names_is_meant() {
     let status = (
         "status.h",
