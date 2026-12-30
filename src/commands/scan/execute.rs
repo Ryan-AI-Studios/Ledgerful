@@ -196,7 +196,7 @@ fn emit_scan_impact_in_memory(
     full: bool,
     prospective: bool,
 ) -> Result<()> {
-    if !write_impact_json {
+    if !write_impact_json || out.is_some() {
         crate::impact::enrichment::coupling::print_short_history_note(
             &impact_packet.analysis_warnings,
         );
@@ -740,6 +740,11 @@ pub fn execute_scan_with_save(
         );
         let _ = storage.shutdown();
         if write_impact_json {
+            if out.is_some() {
+                crate::impact::enrichment::coupling::print_short_history_note(
+                    &impact_packet.analysis_warnings,
+                );
+            }
             crate::output::json::emit_to(&impact_packet, out.as_deref())?;
         } else {
             crate::commands::impact::execute_impact_human(

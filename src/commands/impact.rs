@@ -867,6 +867,9 @@ fn emit_impact_output(
                 )
             })?;
             if !json {
+                crate::impact::enrichment::coupling::print_short_history_note(
+                    &packet.analysis_warnings,
+                );
                 println!(
                     "Wrote impact report to {}",
                     path.display()

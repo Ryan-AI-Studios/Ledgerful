@@ -85,9 +85,17 @@ fn assert_said_once(stderr: &str) {
 fn short_history_is_said_once_and_is_not_a_log_warning() {
     let project = Project::new();
 
-    for args in [&["change-context"][..], &["impact"]] {
+    for args in [
+        &["change-context"][..],
+        &["impact"],
+        &["impact", "--out", "impact.json"],
+        &["scan", "--impact"],
+        &["scan", "--impact", "--out", "scan.json"],
+    ] {
         assert_said_once(&project.ok(args).stderr);
     }
+    let verbose = project.ok(&["--verbose", "change-context"]).stderr;
+    assert_eq!(verbose.matches(SHORT_HISTORY).count(), 1, "{verbose}");
     let json = project.ok(&["change-context", "--json"]);
     assert!(json.stdout.contains(SHORT_HISTORY), "{}", json.stdout);
     assert!(!json.stderr.contains(SHORT_HISTORY), "{}", json.stderr);
@@ -110,7 +118,13 @@ fn log_lines_are_short_unless_detail_is_asked_for() {
 
     let plain = project.run(&["ask", "what changed"]).stderr;
     let short = format!("WARN {message}");
-    assert!(plain.contains(&short), "{plain}");
+    // Nothing stands before the level, so no time either.
+    assert!(
+        plain
+            .lines()
+            .any(|line| line.trim_start().starts_with(&short)),
+        "{plain}"
+    );
     assert!(!plain.contains("ledgerful::"), "{plain}");
     assert!(!plain.contains('\x1b'), "{plain}");
 

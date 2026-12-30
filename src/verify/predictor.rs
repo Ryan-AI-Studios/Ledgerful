@@ -306,9 +306,7 @@ impl OutcomePredictor {
             // A young project, not a failure. The note replaces the general
             // "temporal data is missing" warning, which would say it again.
             Err(crate::git::GitError::InsufficientHistory { found, required }) => {
-                let note = short_history_note(found, required);
-                debug!("{note}");
-                warnings.push(note);
+                warnings.push(short_history_note(found, required));
                 true
             }
             Err(err) => {

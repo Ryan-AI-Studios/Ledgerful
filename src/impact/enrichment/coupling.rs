@@ -302,9 +302,7 @@ impl CouplingProvider {
             }
             // A young project, not a failure.
             Err(GitError::InsufficientHistory { found, required }) => {
-                let note = short_history_note(found, required);
-                debug!("{note}");
-                context.add_warning(note);
+                context.add_warning(short_history_note(found, required));
             }
             Err(e) => {
                 warn!("Temporal analysis failed: {e}");
