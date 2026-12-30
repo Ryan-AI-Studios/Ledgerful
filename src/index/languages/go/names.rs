@@ -1,0 +1,312 @@
+//! What a name means in a Go file (0863): the imports, and the places where a
+//! parameter, a variable, a constant or a type of a function has the name.
+
+use super::common::node_text;
+use miette::{IntoDiagnostic, Result};
+use std::collections::HashMap;
+use tree_sitter::{Node, Parser};
+
+/// One `import` of a file. Blank imports are left out: they bring no name in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoImport {
+    /// The written alias, `.` for a dot import; `None` when the package's own
+    /// name is used.
+    pub(crate) alias: Option<String>,
+    pub(crate) path: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GoNames {
+    /// In the order of their paths.
+    imports: Vec<GoImport>,
+    /// Name -> the byte ranges where it is a local name, sorted and apart.
+    local: HashMap<String, Vec<(usize, usize)>>,
+}
+
+impl GoNames {
+    pub(crate) fn read(content: &str) -> Result<Self> {
+        let mut parser = Parser::new();
+        let language = tree_sitter_go::LANGUAGE;
+        parser.set_language(&language.into()).into_diagnostic()?;
+        let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
+        Ok(Self::of(tree.root_node(), content))
+    }
+
+    pub(crate) fn of(root: Node, content: &str) -> Self {
+        let mut names = Self::default();
+        let mut cursor = root.walk();
+        // Without recursion. With each node, where the block around it ends;
+        // `None` outside every function.
+        let mut nodes = vec![(root, None::<usize>)];
+        while let Some((node, end)) = nodes.pop() {
+            names.take(node, end, content);
+            let inner = if opens_scope(node.kind()) {
+                Some(node.end_byte())
+            } else {
+                end
+            };
+            nodes.extend(node.children(&mut cursor).map(|child| (child, inner)));
+        }
+        names
+            .imports
+            .sort_by(|a, b| a.path.cmp(&b.path).then(a.alias.cmp(&b.alias)));
+        for ranges in names.local.values_mut() {
+            ranges.sort_unstable();
+            ranges.dedup_by(|next, kept| {
+                let joins = next.0 <= kept.1;
+                if joins {
+                    kept.1 = kept.1.max(next.1);
+                }
+                joins
+            });
+        }
+        names
+    }
+
+    fn take(&mut self, node: Node, end: Option<usize>, content: &str) {
+        match node.kind() {
+            "import_spec" => self.import(node, content),
+            "function_declaration" | "method_declaration" | "func_literal" => {
+                self.parameters(node, content);
+            }
+            _ => {}
+        }
+        // A name of the package is no local one.
+        let Some(end) = end else {
+            return;
+        };
+        match node.kind() {
+            // From the end of the statement: `x := x.New()` reads the import.
+            "short_var_declaration" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.listed(left, (node.end_byte(), end), content);
+                }
+            }
+            "range_clause" | "receive_statement" if declares(node) => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    self.listed(left, (node.end_byte(), end), content);
+                }
+            }
+            "var_spec" | "const_spec" => self.named(node, (node.end_byte(), end), content),
+            "type_spec" | "type_alias" => self.named(node, (node.start_byte(), end), content),
+            "type_switch_statement" => {
+                let alias = node.child_by_field_name("alias");
+                let value = node.child_by_field_name("value");
+                if let (Some(alias), Some(value)) = (alias, value) {
+                    self.listed(alias, (value.end_byte(), node.end_byte()), content);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn import(&mut self, node: Node, content: &str) {
+        let Some(path) = node.child_by_field_name("path") else {
+            return;
+        };
+        let path = node_text(path, content);
+        let path = path.trim_matches(['"', '`']).to_string();
+        let name = node.child_by_field_name("name");
+        if path.is_empty() || name.is_some_and(|name| name.kind() == "blank_identifier") {
+            return;
+        }
+        let alias = name.map(|name| node_text(name, content));
+        self.imports.push(GoImport { alias, path });
+    }
+
+    /// The receiver, the parameters, the named results and the type
+    /// parameters count in the body.
+    fn parameters(&mut self, function: Node, content: &str) {
+        let Some(body) = function.child_by_field_name("body") else {
+            return;
+        };
+        let range = (body.start_byte(), body.end_byte());
+        let mut cursor = function.walk();
+        for field in ["type_parameters", "receiver", "parameters", "result"] {
+            let Some(list) = function.child_by_field_name(field) else {
+                continue;
+            };
+            for declaration in list.named_children(&mut cursor) {
+                self.named(declaration, range, content);
+            }
+        }
+    }
+
+    /// The names in the `name` field of a declaration.
+    fn named(&mut self, node: Node, range: (usize, usize), content: &str) {
+        let mut cursor = node.walk();
+        for name in node.children_by_field_name("name", &mut cursor) {
+            if name.is_named() {
+                self.add(node_text(name, content), range);
+            }
+        }
+    }
+
+    /// The names of the list in front of `:=`.
+    fn listed(&mut self, list: Node, range: (usize, usize), content: &str) {
+        let mut cursor = list.walk();
+        for name in list.named_children(&mut cursor) {
+            if name.kind() == "identifier" {
+                self.add(node_text(name, content), range);
+            }
+        }
+    }
+
+    fn add(&mut self, name: String, range: (usize, usize)) {
+        self.local.entry(name).or_default().push(range);
+    }
+
+    /// Whether `name` is a local one at the byte `at`.
+    pub(crate) fn is_local(&self, name: &str, at: usize) -> bool {
+        self.local.get(name).is_some_and(|ranges| {
+            let after = ranges.partition_point(|range| range.0 <= at);
+            ranges[..after].last().is_some_and(|range| at < range.1)
+        })
+    }
+
+    /// The imports that the name `x` can be at the byte `at`: the one with that
+    /// alias, else every one without an alias, as only the package says its name.
+    pub(crate) fn imports_of(&self, x: &str, at: usize) -> Vec<&GoImport> {
+        if self.is_local(x, at) || x == "." {
+            return Vec::new();
+        }
+        let aliased = |import: &&GoImport| import.alias.as_deref() == Some(x);
+        let found: Vec<&GoImport> = self.imports.iter().filter(aliased).collect();
+        if !found.is_empty() {
+            return found;
+        }
+        let plain = |import: &&GoImport| import.alias.is_none();
+        self.imports.iter().filter(plain).collect()
+    }
+
+    /// The paths of the dot imports.
+    pub(crate) fn dot_imports(&self) -> impl Iterator<Item = &str> {
+        let dot = |import: &&GoImport| import.alias.as_deref() == Some(".");
+        let paths = self.imports.iter().filter(dot);
+        paths.map(|import| import.path.as_str())
+    }
+}
+
+fn opens_scope(kind: &str) -> bool {
+    matches!(
+        kind,
+        "block"
+            | "expression_case"
+            | "default_case"
+            | "type_case"
+            | "communication_case"
+            | "if_statement"
+            | "for_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement"
+            | "func_literal"
+            | "function_declaration"
+            | "method_declaration"
+    )
+}
+
+/// Whether a `range` or a receive makes new names with `:=`.
+fn declares(node: Node) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| child.kind() == ":=")
+}
+
+/// The name that a path suggests for its package: the last part, without a
+/// major version as in `yaml.v3` or `redis/v8`.
+pub(crate) fn default_package_name(path: &str) -> &str {
+    let version = |part: &str| {
+        part.strip_prefix('v')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut parts = path.rsplit('/');
+    let mut last = parts.next().unwrap_or(path);
+    if version(last) {
+        last = parts.next().unwrap_or(last);
+    }
+    match last.rsplit_once('.') {
+        Some((name, end)) if version(end) => name,
+        _ => last,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `x` is local at each `@` of `code`.
+    fn local_at(code: &str) -> Vec<bool> {
+        let mut content = String::from("package p\n");
+        let mut marks = Vec::new();
+        for (i, part) in code.split('@').enumerate() {
+            if i > 0 {
+                marks.push(content.len());
+            }
+            content.push_str(part);
+        }
+        let names = GoNames::read(&content).unwrap();
+        marks.iter().map(|&at| names.is_local("x", at)).collect()
+    }
+
+    #[test]
+    fn a_local_name_counts_after_its_statement_until_its_block_ends() {
+        assert_eq!(
+            local_at("func f() { @a(); x := @x.New(); @b() }\nfunc g() { @c() }"),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            local_at("func f() { { var x = @x.New(); @a() }; @b() }"),
+            [false, true, false]
+        );
+        assert_eq!(
+            local_at("func f() { if x := @x.New(); @ok {} else { @b() }; @c() }"),
+            [false, true, true, false]
+        );
+        assert_eq!(
+            local_at("func f() { for _, x := range @x.All() { @a() }; @b() }"),
+            [false, true, false]
+        );
+        assert_eq!(
+            local_at("func f(v any) { switch x := @x.Of(v).(type) { case int: @a() }; @b() }"),
+            [false, true, false]
+        );
+        assert_eq!(
+            local_at("func f(c chan int) { select { case x := <-c: @a(); default: @b() } }"),
+            [true, false]
+        );
+        assert_eq!(local_at("func f() { const x = 1; @a() }"), [true]);
+    }
+
+    #[test]
+    fn parameters_hide_in_their_function_only() {
+        assert_eq!(local_at("func f(x int) { @a() }"), [true]);
+        assert_eq!(local_at("func f(n ...int) (x error) { @a() }"), [true]);
+        assert_eq!(local_at("func (x *T) f() { @a() }"), [true]);
+        assert_eq!(
+            local_at("func f() { _ = func(x int) { @a() }; @b() }"),
+            [true, false]
+        );
+        // The names of a function type and of the package hide nothing.
+        assert_eq!(local_at("func f() { var cb func(x int); @a() }"), [false]);
+        assert_eq!(local_at("var x = 1\nfunc f() { @a() }"), [false]);
+    }
+
+    #[test]
+    fn imports_of_a_name() {
+        let names = GoNames::read(
+            "package p\nimport (\n a \"m/one\"\n \"m/two\"\n _ \"m/three\"\n . \"m/four\"\n)\n",
+        )
+        .unwrap();
+        let paths = |x: &str| -> Vec<&str> {
+            let found = names.imports_of(x, 0);
+            found.iter().map(|import| import.path.as_str()).collect()
+        };
+        assert_eq!(paths("a"), ["m/one"]);
+        assert_eq!(paths("other"), ["m/two"]);
+        assert!(paths(".").is_empty());
+        assert_eq!(names.dot_imports().collect::<Vec<_>>(), ["m/four"]);
+        assert_eq!(default_package_name("g.in/yaml.v3"), "yaml");
+        assert_eq!(default_package_name("g.com/redis/v8"), "redis");
+        assert_eq!(default_package_name("fmt"), "fmt");
+    }
+}

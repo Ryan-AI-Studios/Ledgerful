@@ -24,9 +24,9 @@ pub(crate) use state::{
     invalidate as invalidate_call_graph, post_commit_claim, set_build_ms,
 };
 pub(crate) use types::{
-    ABOVE_EVIDENCE, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ITSELF_EVIDENCE, InitMark, LOADED_CALL,
-    NEW_EVIDENCE, OWN_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE, ThisMark, VALUE_EVIDENCE, init_mark,
-    stored_evidence, this_mark,
+    ABOVE_EVIDENCE, GO_EVIDENCE, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ITSELF_EVIDENCE, InitMark,
+    LOADED_CALL, NEW_EVIDENCE, OWN_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE, ThisMark,
+    VALUE_EVIDENCE, init_mark, stored_evidence, this_mark,
 };
 pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
 

@@ -9,7 +9,7 @@ use crate::index::resolve::{
     Around, Family, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput,
     ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
     is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
-    resolve_constructor, resolve_given, resolve_itself, resolve_loaded, resolve_made,
+    resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_loaded, resolve_made,
     resolve_member, resolve_module_call, resolve_own_name, resolve_required, resolve_script_method,
     resolve_tag, resolve_this, resolve_value, rust_method_call, unlinked_call,
 };
@@ -546,6 +546,10 @@ fn resolve_by_evidence(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResul
 /// function that the file declares or imports, or that of `ns.Row()` for
 /// `<ns.Row />`, and for `x().name()` in a script only a method.
 fn resolve_written(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    // Go has its own rules (0863).
+    if let Some(found) = resolve_go(&input, call, true) {
+        return found;
+    }
     // What an import gives goes before what the name says (0817).
     if let Some(found) = resolve_given(&input) {
         return found;

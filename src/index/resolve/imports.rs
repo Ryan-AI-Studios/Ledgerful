@@ -5,6 +5,7 @@
 //! When the index cannot tell, [`resolve_import`] gives no answer and the
 //! lookup by name stays.
 
+use super::go::GoProject;
 use super::{Family, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, inline, is_default_export, resolved, unresolved};
 use crate::index::bindings::{BindingInfo, is_use};
@@ -86,6 +87,8 @@ const NODE_MODULES: [&str; 51] = [
 /// Where each indexed file stands, for imports.
 #[derive(Debug, Clone, Default)]
 pub struct ImportIndex {
+    /// The Go modules and packages (0863).
+    go: GoProject,
     paths: HashMap<i64, String>,
     ids: HashMap<String, i64>,
     rust: HashMap<i64, Location>,
@@ -166,7 +169,9 @@ struct Found<'a> {
 
 impl ImportIndex {
     /// `files` are all indexed files. The `Cargo.toml` files above the Rust
-    /// ones, and the project files above the scripts, are read from `repo_root`.
+    /// ones, the project files above the scripts, the `go.mod` files above the
+    /// Go ones and the `package` line of each Go folder are read from
+    /// `repo_root`.
     pub fn new<'a>(repo_root: &Path, files: impl IntoIterator<Item = (i64, &'a str)>) -> Self {
         Self::with_manifests(files, |path| {
             std::fs::read_to_string(repo_root.join(path)).ok()
@@ -223,6 +228,15 @@ impl ImportIndex {
                 Some((folder, table))
             })
             .collect();
+        let go_files = index
+            .paths
+            .iter()
+            .filter(|(_, path)| super::file_family(path) == Some(Family::Go));
+        index.go = GoProject::new(
+            go_files.map(|(id, path)| (*id, path.as_str())),
+            folders_above(Family::Go),
+            &read,
+        );
         index.script_projects = script_projects;
         index.script_packages = script_packages;
         index.packages = packages(&manifests);
@@ -258,6 +272,14 @@ impl ImportIndex {
             files.sort_unstable();
         }
         index
+    }
+
+    pub(super) fn go(&self) -> &GoProject {
+        &self.go
+    }
+
+    pub(super) fn path_of(&self, file_id: i64) -> Option<&str> {
+        self.paths.get(&file_id).map(String::as_str)
     }
 
     /// Fill the names that an import of another source folder can use.

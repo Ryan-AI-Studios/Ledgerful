@@ -1,11 +1,13 @@
 mod calls;
 mod common;
 mod models;
+mod names;
 mod observability;
 mod routes;
 mod symbols;
 pub use calls::extract_calls;
 pub use models::extract_data_models;
+pub(crate) use names::{GoNames, default_package_name};
 pub use observability::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
 };

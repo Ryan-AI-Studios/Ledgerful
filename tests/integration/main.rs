@@ -62,6 +62,7 @@ mod cli_file_uses;
 mod cli_function_forms;
 mod cli_gate;
 mod cli_gate_names_blockers;
+mod cli_go_calls;
 mod cli_gone_imports;
 mod cli_graph_export;
 mod cli_graph_path;

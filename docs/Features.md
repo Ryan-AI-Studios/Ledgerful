@@ -168,6 +168,9 @@ Compiler-grade search and conceptual discovery.
     against its exact registered digest. Toolchain candidates report root markers and setup hints
     without running executables. Stored SCIP references have no individual artifact attribution.
     See the [packet contract](agent-output-contract.md#index---check---dependency-evidence---json-schema).
+*   **Go calls (0863)**: `package.Function()` is linked to the function of that package, found
+    through `go.mod` and the `package` line; a plain call stays in its folder. See
+    `docs/Call-Resolution.md`, "Go calls".
 *   **SCIP augment (optional)**: `index --auto-scip` / `index --scip <path>` run **after** the native
     call graph and add precise cross-file **reference edges** onto native `project_symbols` ids
     (`structural_edges` with `evidence=scip:ref`). SCIP does **not** write symbols, does not replace
