@@ -196,6 +196,11 @@ fn emit_scan_impact_in_memory(
     full: bool,
     prospective: bool,
 ) -> Result<()> {
+    if !write_impact_json {
+        crate::impact::enrichment::coupling::print_short_history_note(
+            &impact_packet.analysis_warnings,
+        );
+    }
     if write_impact_json {
         crate::output::json::emit_to(impact_packet, out.as_deref())?;
     } else if summary {
