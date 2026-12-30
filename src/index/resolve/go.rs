@@ -10,7 +10,7 @@ use super::{
     unlinked_call, unresolved,
 };
 use crate::index::call_graph::{CallEdge, CallKind, GO_EVIDENCE};
-use crate::index::languages::go::default_package_name;
+use crate::index::languages::go::{default_package_name, top_words};
 use std::collections::{HashMap, HashSet};
 
 /// The `go.mod` files and the packages of the project.
@@ -18,9 +18,17 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct GoProject {
     /// (folder of a `go.mod`, its module path).
     modules: Vec<(String, String)>,
-    /// The folders with indexed Go files, and the name of the package of each
-    /// when a file says it.
-    packages: HashMap<String, Option<String>>,
+    /// The folders with indexed Go files.
+    packages: HashMap<String, Package>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Package {
+    /// When a file says it.
+    name: Option<String>,
+    /// Holds every name that a file of the folder declares for its package,
+    /// see [`top_words`]; `None` when a file cannot be read.
+    words: Option<HashSet<String>>,
 }
 
 impl GoProject {
@@ -43,18 +51,22 @@ impl GoProject {
                 paths.sort_unstable();
                 // A `main` can be a generator beside the package, and no
                 // import gives it.
-                let mut name = None;
-                for path in paths.iter().filter(|path| !path.ends_with("_test.go")) {
-                    let found = read(path).as_deref().and_then(package_clause);
-                    let other = found.as_deref() != Some("main");
-                    if found.is_some() {
-                        name = found;
-                        if other {
-                            break;
-                        }
+                let mut name: Option<String> = None;
+                let mut words = Some(HashSet::new());
+                for path in paths {
+                    let Some(text) = read(path) else {
+                        words = None;
+                        continue;
+                    };
+                    if let Some(words) = words.as_mut() {
+                        top_words(&text, words);
+                    }
+                    let settled = name.as_deref().is_some_and(|name| name != "main");
+                    if !settled && !path.ends_with("_test.go") {
+                        name = package_clause(&text).or(name);
                     }
                 }
-                (folder, name)
+                (folder, Package { name, words })
             })
             .collect();
         let mut modules: Vec<(String, String)> = above
@@ -118,8 +130,38 @@ impl GoProject {
             .filter(|folder| self.packages.contains_key(folder));
         let name = folder
             .as_ref()
-            .and_then(|folder| self.packages.get(folder)?.as_deref());
+            .and_then(|folder| self.packages.get(folder)?.name.as_deref());
         (name.unwrap_or_else(|| default_package_name(path)), folder)
+    }
+
+    /// Whether `x`, which is no local name in the file `caller` and no import of
+    /// it by name, can only be one of `paths` (0865): the folder declares no
+    /// `x`, and one of them is from outside, so its package name is not known.
+    /// A `.` among them means that this cannot be told.
+    fn only_outside<'p>(
+        &self,
+        caller: &str,
+        x: &str,
+        mut paths: impl Iterator<Item = &'p str> + Clone,
+    ) -> bool {
+        let declared = self
+            .packages
+            .get(folder_of(caller))
+            .and_then(|package| package.words.as_ref())
+            .is_none_or(|words| words.contains(x));
+        // `error.Error(err)` names a type that no file declares.
+        if declared || x == "error" || paths.clone().any(|path| path == ".") {
+            return false;
+        }
+        // A path of the standard library has no `.` in its first part.
+        paths.any(|path| {
+            !path.starts_with('=')
+                && path
+                    .split('/')
+                    .next()
+                    .is_some_and(|host| host.contains('.'))
+                && self.package(caller, path).1.is_none()
+        })
     }
 }
 
@@ -224,6 +266,7 @@ pub(crate) fn resolve_go(
     }
 
     // `x.name` of an import, when only one can be `x`.
+    let paths = words.clone();
     let mut found = words.filter_map(|word| match word.strip_prefix('=') {
         Some(path) => Some((path, index.go().package(caller, path).1)),
         None => {
@@ -246,6 +289,7 @@ pub(crate) fn resolve_go(
         (Some(_), _) => unresolved(&written),
         (None, _) if evidence.starts_with("generic_call:") => unresolved(&written),
         (None, _) if !methods => unlinked_call(name),
+        (None, _) if index.go().only_outside(caller, x, paths) => unresolved(&written),
         (None, _) => method(input, index, caller, name),
     })
 }

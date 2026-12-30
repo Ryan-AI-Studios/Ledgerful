@@ -179,7 +179,7 @@ pub enum McpLauncher {
 #[cfg(feature = "sync")]
 #[derive(Subcommand, Debug)]
 pub enum SyncSubcommands {
-    /// Initialize team sync for this device [Available — opt-in shared-folder v1]
+    /// Initialize team sync for this device [Beta — opt-in shared-folder v1]
     Init {
         /// Force re-initialization (overwrites key material + device_id SoT)
         #[arg(short, long)]
@@ -188,7 +188,7 @@ pub enum SyncSubcommands {
         #[arg(long, hide = true)]
         with_secret: Option<String>,
     },
-    /// Generate or accept a pairing invite, list/revoke peers [Available]
+    /// Generate or accept a pairing invite, list/revoke peers [Beta]
     ///
     /// Without an invite: print a self-contained `LF-PAIR-1…` invite (requires
     /// `LEDGERFUL_SYNC_SECRET` and prior `sync init`). Accept with
@@ -208,13 +208,13 @@ pub enum SyncSubcommands {
         #[arg(long)]
         force: bool,
     },
-    /// Run one sync cycle [Available — opt-in; never default-on]
+    /// Run one sync cycle [Beta — opt-in; never default-on]
     Run {
         /// Accepted and unused; the engine is already one cycle
         #[arg(long)]
         once: bool,
     },
-    /// Readiness checklist and gated enable [Available]
+    /// Readiness checklist and gated enable [Beta]
     ///
     /// Default: print checklist + next command (never enables, never prompts
     /// for secret). `--enable` sets `[sync].enabled=true` only when init +
@@ -228,13 +228,13 @@ pub enum SyncSubcommands {
         #[arg(long)]
         json: bool,
     },
-    /// Show team sync status + readiness next-action [Available]
+    /// Show team sync status + readiness next-action [Beta]
     Status {
         /// Emit pure camelCase status/readiness JSON on stdout (`schemaVersion: 1`)
         #[arg(long)]
         json: bool,
     },
-    /// Verify the integrity of sync bundles [Available]
+    /// Verify the integrity of sync bundles [Beta]
     Verify {
         /// Path to the bundle file
         path: String,
@@ -242,7 +242,7 @@ pub enum SyncSubcommands {
         #[arg(long)]
         json: bool,
     },
-    /// Manage sync cursors [Available]
+    /// Manage sync cursors [Beta]
     Cursor {
         /// Set a specific cursor HLC
         #[arg(long, conflicts_with = "json")]
@@ -251,7 +251,7 @@ pub enum SyncSubcommands {
         #[arg(long)]
         json: bool,
     },
-    /// Show sync logs [Available]
+    /// Show sync logs [Beta]
     Log {
         /// Number of lines to tail
         #[arg(long, short)]

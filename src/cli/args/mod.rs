@@ -275,7 +275,7 @@ Tips:
     Update(UpdateArgs),
     /// Watch repository for changes and run incremental graph sync
     Watch(WatchArgs),
-    /// Team ledger synchronization [Available — opt-in shared-folder v1]
+    /// Team ledger synchronization [Beta — opt-in shared-folder v1]
     ///
     /// Opt-in forever (`[sync].enabled = false` by default). Pairing, secure
     /// transport/apply, setup checklist, and status next-action are real.

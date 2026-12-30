@@ -180,7 +180,7 @@ Default-features `--help` names, in clap order. Hidden variants (`bridge`, `sear
 | `graph` | Export the Cozo knowledge graph (GraphML / Cypher), or the directed fewest-hop path between two nodes |
 | `update` | Update the Ledgerful binary or migrate repository state |
 | `watch` | Watch repository for changes and run incremental graph sync |
-| `sync` | Team ledger synchronization [Available — opt-in shared-folder v1] |
+| `sync` | Team ledger synchronization [Beta — opt-in shared-folder v1] |
 | `schedule` | Schedule nightly indexing and graph analysis tasks |
 | `viz-server` | Knowledge graph visualization server |
 | `export` | Export evidence artifacts (SOC2, etc.) |

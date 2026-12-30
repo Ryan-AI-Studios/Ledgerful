@@ -77,7 +77,7 @@ pub fn handle(json: bool) -> Result<()> {
         report.target.clone()
     };
 
-    println!("Team Sync Status [Available — opt-in shared-folder v1]");
+    println!("Team Sync Status [Beta — opt-in shared-folder v1]");
     println!("  Enabled:        {}", report.enabled);
     println!(
         "  Initialized:    {} (device.key + device.pub + SoT device_id)",

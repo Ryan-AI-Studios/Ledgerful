@@ -149,7 +149,7 @@ pub fn handle(force: bool, with_secret: Option<String>) -> Result<()> {
         ));
     }
 
-    println!("Team sync initialized for this device [Available — opt-in shared-folder v1].");
+    println!("Team sync initialized for this device [Beta — opt-in shared-folder v1].");
     println!("  Device ID (SoT): {device_id}");
     println!("  Keys:            {key_path}");
     println!("  Config mirror:   sync.device_id (enabled stays false)");

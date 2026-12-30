@@ -1,6 +1,6 @@
-# Team Sync (Available — opt-in shared-folder v1)
+# Team Sync (Beta — opt-in shared-folder v1)
 
-**Status:** **Available** for the **opt-in shared-folder v1** topology only.
+**Status:** **Beta** for the **opt-in shared-folder v1** topology only.
 Tracks **0110–0113** are complete. Not default-on, not cloud SaaS, not multi-master
 CRDT, not auto-sync on `git push`.
 
@@ -10,7 +10,7 @@ device keys in Git.
 
 Git **never** consolidates `.ledgerful/` — only opt-in team sync can.
 
-## Honesty ceiling (Available)
+## Honesty ceiling (Beta)
 
 | Promise | Reality |
 |---|---|
@@ -338,7 +338,7 @@ Doctor: if `enabled=true` without init, empty target, or **zero peers** → **wa
 and points at `ledgerful sync setup`. Mere “sync disabled” never sole-sets
 `readyForPublish=false`.
 
-## Threat sketch (Available shared-folder v1)
+## Threat sketch (shared-folder v1)
 
 - **No silent merge:** default `enabled=false`; disabled `run` does not write outbox; **pair and plain setup never enable**.
 - **Invite proves shared secret + (device_id, pubkey) binding** — not interactive liveness or MitM resistance if the secret already leaked.
