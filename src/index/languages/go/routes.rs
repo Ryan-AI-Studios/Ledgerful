@@ -10,9 +10,6 @@ use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
-const HTTP_VERBS: &[&str] = &[
-    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
-];
 /// Gin's calls, exactly as they are written.
 const GIN_METHODS: &[&str] = &[
     "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "Any",
@@ -148,6 +145,9 @@ struct File<'c, 't> {
     fields: HashMap<(&'c str, &'c str), Type<'c>>,
     /// Functions with the parameters of an HTTP handler.
     handlers: HashSet<&'c str>,
+    /// What a function of the file gives back: its one result, or the first of
+    /// `(T, error)`.
+    results: HashMap<&'c str, Type<'c>>,
     /// Functions with a parameter that gets its prefix from their calls.
     taking: HashSet<&'c str>,
     /// Those of `taking` that are also used other than by a call.
@@ -296,22 +296,16 @@ fn package_name(path: &str) -> &str {
     }
 }
 
-/// Parse Go 1.22 ServeMux patterns: `[METHOD ][HOST]/[PATH]`.
-///
-/// - If first token is an HTTP verb → method + rest as path (may include host).
-/// - Else no method restriction (legacy `Handle`/`HandleFunc` match all methods) →
-///   method `ANY` and path is the full pattern (may be host-only).
+/// A pattern of `ServeMux`, `[METHOD ][HOST]/[PATH]`. As in Go, everything
+/// before the first space or tab is the method, any name, kept as written.
+/// Without one the route is for all methods, `ANY`. The path can hold a host.
 fn parse_nethttp_pattern(pattern: &str) -> (String, String) {
-    let pattern = pattern.trim();
-    if let Some((first, rest)) = pattern.split_once(' ') {
-        let first_upper = first.to_ascii_uppercase();
-        if HTTP_VERBS.contains(&first_upper.as_str()) {
-            let path = rest.trim();
-            // Host-only or host+path after method is fine as path_pattern
-            return (first_upper, path.to_string());
-        }
+    if let Some((method, path)) = pattern.split_once([' ', '\t'])
+        && !method.is_empty()
+        && !method.contains('/')
+    {
+        return (method.to_string(), path.trim_start().to_string());
     }
-    // No method token — all methods (pre-1.22 / methodless patterns).
     ("ANY".to_string(), pattern.to_string())
 }
 
@@ -355,6 +349,7 @@ impl<'c, 't> File<'c, 't> {
             other_router: false,
             fields: HashMap::new(),
             handlers: HashSet::new(),
+            results: HashMap::new(),
             taking: HashSet::new(),
             passed_on: HashSet::new(),
             calls: HashMap::new(),
@@ -473,6 +468,27 @@ impl<'c, 't> File<'c, 't> {
             return;
         };
         let name = text(name, self.content);
+        if let Some(result) = function.child_by_field_name("result")
+            && function.child_by_field_name("type_parameters").is_none()
+        {
+            let written = if result.kind() == "parameter_list" {
+                let types: Vec<Node> = parts(result)
+                    .into_iter()
+                    .filter_map(|result| result.child_by_field_name("type"))
+                    .collect();
+                match types[..] {
+                    [only] => Some(only),
+                    [first, last] if text(last, self.content) == "error" => Some(first),
+                    _ => None,
+                }
+            } else {
+                Some(result)
+            };
+            if let Some(written) = written {
+                let given = self.type_of(written);
+                self.results.insert(name, given);
+            }
+        }
         let types: Vec<&str> = parts(list)
             .into_iter()
             .filter_map(|parameter| parameter.child_by_field_name("type"))
@@ -867,7 +883,7 @@ impl<'c, 't> File<'c, 't> {
                 {
                     Source::Other
                 }
-                _ => Source::Unknown,
+                _ => self.given_by(node),
             },
             "composite_literal" => match node.child_by_field_name("type") {
                 Some(written) => match self.type_of(written) {
@@ -886,6 +902,32 @@ impl<'c, 't> File<'c, 't> {
             | "interpreted_string_literal"
             | "raw_string_literal" => Source::Other,
             _ => Source::Unknown,
+        }
+    }
+
+    /// What `new(T)` or a call of a function of this file gives.
+    fn given_by(&self, call: Node<'t>) -> Source<'c> {
+        let Some(function) = call
+            .child_by_field_name("function")
+            .filter(|function| function.kind() == "identifier")
+        else {
+            return Source::Unknown;
+        };
+        let name = text(function, self.content);
+        if self.lookup(name).is_some() {
+            return Source::Unknown;
+        }
+        let given = match self.results.get(name) {
+            Some(given) => *given,
+            None if name == "new" => match call_arguments(call)[..] {
+                [written] => self.type_of(written),
+                _ => return Source::Unknown,
+            },
+            None => return Source::Unknown,
+        };
+        match given {
+            Type::Local(local) => Source::Composite(local),
+            _ => Source::Field(given),
         }
     }
 
@@ -1189,13 +1231,15 @@ impl<'c, 't> File<'c, 't> {
         let Some(path) = literal(arguments[at], self.content) else {
             return;
         };
-        let prefix = self
-            .prefix(candidate.object, memo, 0)
-            .filter(|prefix| !prefix.is_empty());
+        let prefix = self.prefix(candidate.object, memo, 0);
+        // On the engine itself `""` and `x` are the routes `/` and `/x`.
+        let slash = prefix.as_deref() == Some("") && !path.starts_with('/');
+        let stored = format!("{}{path}", if slash { "/" } else { "" });
+        let prefix = prefix.filter(|prefix| !prefix.is_empty());
         for method in methods {
             routes.push(row(
                 method.to_string(),
-                path.to_string(),
+                stored.clone(),
                 "gin",
                 handler,
                 prefix.clone(),
@@ -1432,6 +1476,65 @@ func main() {
 }
 "#;
         assert_eq!(rows(other_router), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_a_call_of_this_file_gives_is_its_type() {
+        let content = r#"
+package main
+
+import (
+    "net/http"
+
+    "github.com/gin-gonic/gin"
+)
+
+type Client struct{ mux *http.ServeMux }
+
+func NewClient() *Client { return nil }
+func open() (*Client, error) { return nil, nil }
+func newMux() *http.ServeMux { return nil }
+func newEngine() *gin.Engine { return nil }
+
+func main() {
+    a := new(Client)
+    a.Handle("/no", h)
+    b := NewClient()
+    b.Handle("/no", h)
+    b.mux.HandleFunc("/field", h)
+    r, err := open()
+    r.GET("/no", h)
+    m := new(http.ServeMux)
+    m.Handle("/new", h)
+    n := newMux()
+    n.HandleFunc("PROPFIND /dav/{p}", h)
+    e := newEngine()
+    e.GET("", h)
+    e.GET("bare", h)
+    e.Group("").GET("", h)
+    v1 := e.Group("/v1")
+    v1.GET("bare", h)
+    register(e.Group("/reg"))
+    s.register()
+}
+
+func (s *Server) register() {}
+
+func register(rg *gin.RouterGroup) { rg.GET("/x", h) }
+"#;
+        assert_eq!(
+            rows(content),
+            sorted(&[
+                "ANY /field h nethttp",
+                "ANY /new h nethttp",
+                "PROPFIND /dav/{p} h nethttp",
+                "GET / h gin",
+                "GET / h gin",
+                "GET /bare h gin",
+                "GET bare h gin @/v1",
+                "GET /x h gin @/reg",
+            ])
+        );
     }
 
     #[test]
