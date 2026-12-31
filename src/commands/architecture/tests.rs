@@ -328,9 +328,9 @@ fn architecture_human_summary_never_prints_pass_words() {
 
 #[test]
 fn architecture_human_summary_names_each_violation() {
-    let text = render_human(&envelope(edge_set(&[FORWARD]), None));
-    assert!(text.contains("Violations 1\n  "), "{text}");
-    assert!(text.contains(": src/a/x.rs -> src/b/x.rs\n"), "{text}");
+    let text = render_human(&envelope(edge_set(&[FORWARD, REVERSE]), None));
+    let line = "Violations 1\n  b-to-a: src/b/x.rs -> src/a/x.rs\n";
+    assert!(text.contains(line), "{text}");
 }
 
 #[test]

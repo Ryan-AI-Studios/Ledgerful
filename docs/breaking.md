@@ -26,6 +26,7 @@ This document tracks dependency and project-level compatibility concerns for the
 - `verify --signatures --chain` and `--against-export --signatures` print the `Signature verification summary` line. `--against-export` adds a line `Compared with export ...`.
 - `hotspots explain` lists one coupling for each other file, also in `--json` (`couplings`, `couplingsAudit`).
 - The hotspots line of `session` reads `N files in the last 30 days (tests excluded)`.
+- `ledger search`, `ledger status` and `audit` print `+`, `~`, `*`, `!` or no icon in the UTF-8 table style, where they printed characters of a "Nerd Font". Set `LEDGERFUL_NERD_FONT=1` for those characters. The ASCII style is unchanged.
 - `architecture check` as text names the first ten violations below `Violations N`.
 
 ### A Go function written once for each system is linked (0880)

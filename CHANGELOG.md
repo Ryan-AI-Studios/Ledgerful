@@ -14,6 +14,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Change evidence works in a repository whose own `.git/config` holds a `[user]` name and email or `commit.gpgsign`. Before, `attest-baseline` answered `scope-unavailable` there (0888).
 
+**Breaking:** on Linux and Mac, `ledger search`, `ledger status` and `audit` no longer print the icons of a "Nerd Font", which are empty boxes without that font. `LEDGERFUL_NERD_FONT=1` brings them back (0888).
+
 ## [0.2.28] - 2026-12-31
 
 **Breaking:** a Go function that is written once for each system, such as `Open` in `open_unix.go` and `open_windows.go`, now has a link from each caller in another file to each version. Before, such a call was `AMBIGUOUS`, so a changed version named no caller. More callers can raise `riskLevel`. The next `ledgerful index` rebuilds the call graph. Details in `docs/breaking.md` (0880).

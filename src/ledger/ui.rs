@@ -1,5 +1,5 @@
 use crate::ledger::types::{Category, ChangeType};
-use crate::output::table::icons_use_nerd_glyphs;
+use crate::output::table::{human_unicode_ok, icons_use_nerd_glyphs};
 use owo_colors::{OwoColorize, Stream};
 
 #[derive(Debug, Clone, Copy)]
@@ -144,9 +144,8 @@ fn colorize_change(change_type: &ChangeType, raw: String) -> String {
 }
 
 pub fn get_status_icon(status: LedgerStatus) -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = status_icon_raw(status, use_nerd);
-    if use_nerd {
+    let raw = status_icon_raw(status, icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         colorize_status(status, raw)
     } else {
         raw
@@ -154,9 +153,8 @@ pub fn get_status_icon(status: LedgerStatus) -> String {
 }
 
 pub fn get_category_icon(category: &Category) -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = category_icon_raw(category, use_nerd);
-    if use_nerd {
+    let raw = category_icon_raw(category, icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         colorize_category(category, raw)
     } else {
         raw
@@ -164,9 +162,8 @@ pub fn get_category_icon(category: &Category) -> String {
 }
 
 pub fn get_change_type_icon(change_type: &ChangeType) -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = change_type_icon_raw(change_type, use_nerd);
-    if use_nerd {
+    let raw = change_type_icon_raw(change_type, icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         colorize_change(change_type, raw)
     } else {
         raw
@@ -174,9 +171,8 @@ pub fn get_change_type_icon(change_type: &ChangeType) -> String {
 }
 
 pub fn breaking_icon() -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = breaking_icon_raw(use_nerd);
-    if use_nerd {
+    let raw = breaking_icon_raw(icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         raw.if_supports_color(Stream::Stdout, |s| s.red())
             .to_string()
     } else {

@@ -98,13 +98,14 @@ pub fn resolve_table_style() -> TableStyleKind {
 
 /// Whether human icons should use Nerd Font private-use glyphs.
 ///
-/// False under Ascii table style so consoles without PUA fonts do not show tofu.
+/// Only when the user says that such a font is there (0888): without it they are
+/// empty boxes. False under Ascii table style.
 pub fn icons_use_nerd_glyphs() -> bool {
-    resolve_table_style() == TableStyleKind::Utf8
+    human_unicode_ok() && env_truthy("LEDGERFUL_NERD_FONT")
 }
 
-/// Thin alias of [`resolve_table_style`] `== Utf8` (same predicate as
-/// [`icons_use_nerd_glyphs`]). Residual human chrome uses this switch.
+/// Thin alias of [`resolve_table_style`] `== Utf8`. Residual human chrome uses
+/// this switch.
 pub fn human_unicode_ok() -> bool {
     resolve_table_style() == TableStyleKind::Utf8
 }
@@ -609,8 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn human_unicode_ok_matches_icons_predicate() {
-        assert_eq!(human_unicode_ok(), icons_use_nerd_glyphs());
+    fn human_unicode_ok_is_the_utf8_style() {
         assert_eq!(
             human_unicode_ok(),
             resolve_table_style() == TableStyleKind::Utf8
