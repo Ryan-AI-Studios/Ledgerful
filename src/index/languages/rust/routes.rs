@@ -1,14 +1,12 @@
+use super::route_mounts::Mounts;
 use crate::index::routes::ExtractedRoute;
 use crate::index::symbols::Symbol;
 use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
-use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
-struct PendingRoute {
-    route: ExtractedRoute,
-    builder: Option<String>,
-}
+/// A route, and for a builder route the `.route(..)` call that registers it.
+type Found<'t> = (Option<Node<'t>>, ExtractedRoute);
 
 pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<ExtractedRoute>> {
     let mut parser = Parser::new();
@@ -20,27 +18,28 @@ pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<Extracte
     let root = tree.root_node();
 
     let handler_info = collect_handler_info(root, content);
-    let mut pending = Vec::new();
+    let around = Surroundings::of(root);
+    let mut found = Vec::new();
 
     collect_rust_routes(
         root,
         &mut Vec::new(),
-        &Surroundings::of(root),
+        &around,
         content,
-        &mut pending,
+        &mut found,
         &handler_info,
     );
 
-    let nest_map = collect_nest_prefixes(root, content);
-    let mut routes: Vec<ExtractedRoute> = pending
+    let mut mounts = None;
+    let mut routes: Vec<ExtractedRoute> = found
         .into_iter()
-        .map(|mut p| {
-            if let Some(ident) = p.builder.as_deref()
-                && let Some(prefix) = nest_map.get(ident)
-            {
-                p.route.mount_prefix = Some(prefix.clone());
+        .map(|(call, mut route)| {
+            if let Some(call) = call {
+                route.mount_prefix = mounts
+                    .get_or_insert_with(|| Mounts::new(root, &around, content))
+                    .prefix(call);
             }
-            p.route
+            route
         })
         .collect();
 
@@ -124,7 +123,7 @@ fn collect_rust_routes<'t>(
     above: &mut Vec<Node<'t>>,
     around: &Surroundings<'_>,
     content: &str,
-    routes: &mut Vec<PendingRoute>,
+    routes: &mut Vec<Found<'t>>,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
 ) {
     if node.kind() == "call_expression" {
@@ -145,16 +144,15 @@ fn collect_rust_routes<'t>(
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == "attribute_item"
-                && let Some(pending) = extract_decorator_route(
+                && let Some(route) = extract_decorator_route(
                     child.utf8_text(content.as_bytes()).unwrap_or(""),
                     &node,
-                    above,
                     around,
                     content,
                     handler_info,
                 )
             {
-                routes.push(pending);
+                routes.push((None, route));
             }
         }
 
@@ -163,15 +161,14 @@ fn collect_rust_routes<'t>(
         while let Some(p) = prev {
             if p.kind() == "attribute_item" {
                 // The route can stand above other attributes.
-                if let Some(pending) = extract_decorator_route(
+                if let Some(route) = extract_decorator_route(
                     p.utf8_text(content.as_bytes()).unwrap_or(""),
                     &node,
-                    above,
                     around,
                     content,
                     handler_info,
                 ) {
-                    routes.push(pending);
+                    routes.push((None, route));
                 }
             } else if p.kind() == "line_comment" || p.kind() == "block_comment" {
                 // skip
@@ -205,33 +202,6 @@ fn call_callee_name(node: Node, content: &str) -> String {
     func.utf8_text(content.as_bytes()).unwrap_or("").to_string()
 }
 
-fn enclosing_let_ident(_node: Node, above: &[Node], content: &str) -> Option<String> {
-    for n in above.iter().rev() {
-        if n.kind() == "let_declaration"
-            && let Some(pattern) = n.child_by_field_name("pattern")
-        {
-            return first_identifier(pattern, content);
-        }
-    }
-    None
-}
-
-fn first_identifier(node: Node, content: &str) -> Option<String> {
-    if node.kind() == "identifier" {
-        let text = node.utf8_text(content.as_bytes()).unwrap_or("");
-        if !text.is_empty() {
-            return Some(text.to_string());
-        }
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = first_identifier(child, content) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 fn enclosing_function_is_test(
     node: Node,
     above: &[Node],
@@ -244,7 +214,11 @@ fn enclosing_function_is_test(
         .is_some_and(|n| function_has_test_attrs(*n, around, content))
 }
 
-fn function_has_test_attrs(fn_node: Node, around: &Surroundings<'_>, content: &str) -> bool {
+pub(super) fn function_has_test_attrs(
+    fn_node: Node,
+    around: &Surroundings<'_>,
+    content: &str,
+) -> bool {
     let mut cursor = fn_node.walk();
     for child in fn_node.children(&mut cursor) {
         if child.kind() == "attribute_item"
@@ -270,82 +244,6 @@ fn function_has_test_attrs(fn_node: Node, around: &Surroundings<'_>, content: &s
 fn is_test_fn_attr(text: &str) -> bool {
     let compact = text.replace(' ', "");
     compact.contains("#[test]") || compact.contains("#[test,") || compact.contains("tokio::test")
-}
-
-fn collect_nest_prefixes(root: Node, content: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "call_expression"
-            && call_callee_name(node, content) == "nest"
-            && let Some((prefix, idents)) = nest_prefix_and_idents(node, content)
-        {
-            for ident in idents {
-                map.insert(ident, prefix.clone());
-            }
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
-    }
-    map
-}
-
-fn nest_prefix_and_idents(call: Node, content: &str) -> Option<(String, HashSet<String>)> {
-    let args = call.child_by_field_name("arguments")?;
-    let mut prefix = None;
-    let mut router_expr = None;
-    let mut cursor = args.walk();
-    for child in args.children(&mut cursor) {
-        if child.kind() == "(" || child.kind() == ")" || child.kind() == "," {
-            continue;
-        }
-        if prefix.is_none()
-            && (child.kind() == "string_literal" || child.kind() == "raw_string_literal")
-        {
-            let text = child.utf8_text(content.as_bytes()).unwrap_or("");
-            prefix = Some(text.trim_matches(|c| c == '"' || c == '#').to_string());
-            continue;
-        }
-        if prefix.is_some() && router_expr.is_none() {
-            router_expr = Some(child);
-        }
-    }
-    let prefix = prefix?;
-    let expr = router_expr?;
-    let mut idents = HashSet::new();
-    collect_router_idents(expr, content, &mut idents);
-    Some((prefix, idents))
-}
-
-fn collect_router_idents(node: Node, content: &str, out: &mut HashSet<String>) {
-    const SKIP: &[&str] = &[
-        "Router",
-        "new",
-        "merge",
-        "route",
-        "layer",
-        "route_layer",
-        "nest",
-        "nest_service",
-        "get",
-        "post",
-        "put",
-        "delete",
-        "patch",
-    ];
-    if node.kind() == "identifier" {
-        let text = node.utf8_text(content.as_bytes()).unwrap_or("");
-        if !text.is_empty() && !SKIP.contains(&text) {
-            out.insert(text.to_string());
-        }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_router_idents(child, content, out);
-    }
 }
 
 fn builder_layer_is_secured(route_node: Node, above: &[Node], content: &str) -> bool {
@@ -464,120 +362,302 @@ const HTTP_METHODS: &[&str] = &[
     "get", "post", "put", "delete", "patch", "options", "head", "trace",
 ];
 
-fn extract_axum_route(
-    call_node: &Node,
-    above: &[Node],
+/// The paths under which Axum's routing functions are written (0881).
+const AXUM_PATHS: &[&str] = &["", "routing", "axum::routing", "::axum::routing"];
+const ACTIX_PATHS: &[&str] = &["", "web", "actix_web::web", "::actix_web::web"];
+
+/// The text of a node.
+pub(super) fn text_of<'a>(node: Node, content: &'a str) -> &'a str {
+    node.utf8_text(content.as_bytes()).unwrap_or("")
+}
+
+/// The arguments of a call, without comments.
+pub(super) fn call_arguments(call: Node<'_>) -> Vec<Node<'_>> {
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut cursor = arguments.walk();
+    arguments
+        .named_children(&mut cursor)
+        .filter(|n| !matches!(n.kind(), "line_comment" | "block_comment"))
+        .collect()
+}
+
+/// What a string literal says. `None` for anything else, also for a literal
+/// with an escape: its text is not its value.
+pub(super) fn literal_text(node: Node, content: &str) -> Option<String> {
+    let text = text_of(node, content);
+    let quoted = match node.kind() {
+        "string_literal" if !text.contains('\\') => text,
+        "raw_string_literal" => text.strip_prefix('r')?.trim_matches('#'),
+        _ => return None,
+    };
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+/// `x::<T>` without its type arguments.
+fn without_type_arguments(node: Node<'_>) -> Node<'_> {
+    if node.kind() == "generic_function"
+        && let Some(function) = node.child_by_field_name("function")
+    {
+        return function;
+    }
+    node
+}
+
+/// One call of a method router.
+struct RouterCall<'t, 'c> {
+    name: &'c str,
+    node: Node<'t>,
+}
+
+impl RouterCall<'_, '_> {
+    /// The call without the chain in front of it.
+    fn own_text(&self, content: &str) -> String {
+        let arguments = self
+            .node
+            .child_by_field_name("arguments")
+            .map_or("", |a| text_of(a, content));
+        format!("{}{arguments}", self.name)
+    }
+}
+
+/// The calls of the chain `expression`, the start first, and the path in front
+/// of the name of the start. A loop: a chain can be long.
+fn router_chain<'t, 'c>(
+    expression: Node<'t>,
+    content: &'c str,
+) -> Option<(String, Vec<RouterCall<'t, 'c>>)> {
+    let mut calls = Vec::new();
+    let mut current = expression;
+    loop {
+        if current.kind() != "call_expression" {
+            return None;
+        }
+        let function = without_type_arguments(current.child_by_field_name("function")?);
+        if function.kind() == "field_expression" {
+            calls.push(RouterCall {
+                name: text_of(function.child_by_field_name("field")?, content),
+                node: current,
+            });
+            current = function.child_by_field_name("value")?;
+            continue;
+        }
+        let (path, name) = match function.kind() {
+            "identifier" => (String::new(), text_of(function, content)),
+            "scoped_identifier" => (
+                function
+                    .child_by_field_name("path")
+                    .map_or("", |p| text_of(p, content))
+                    .split_whitespace()
+                    .collect(),
+                text_of(function.child_by_field_name("name")?, content),
+            ),
+            _ => return None,
+        };
+        calls.push(RouterCall {
+            name,
+            node: current,
+        });
+        calls.reverse();
+        return Some((path, calls));
+    }
+}
+
+/// The method and the place of the handler among the arguments that a call of
+/// an Axum method router registers. `None` for a call that adds no route.
+fn axum_route_of(call: &RouterCall, content: &str) -> Option<(String, Option<usize>)> {
+    let is_method = |name: &str| HTTP_METHODS.contains(&name) || name == "any";
+    if is_method(call.name) {
+        return Some((call.name.to_uppercase(), Some(0)));
+    }
+    if let Some(method) = call.name.strip_suffix("_service")
+        && is_method(method)
+    {
+        return Some((method.to_uppercase(), None));
+    }
+    if call.name != "on" {
+        return None;
+    }
+    // Only one constant: `MethodFilter::GET`.
+    let filter = *call_arguments(call.node).first()?;
+    if filter.kind() != "scoped_identifier" {
+        return None;
+    }
+    let path = text_of(filter.child_by_field_name("path")?, content);
+    let method = text_of(filter.child_by_field_name("name")?, content);
+    (path.rsplit("::").next().map(str::trim) == Some("MethodFilter")
+        && HTTP_METHODS.iter().any(|m| m.to_uppercase() == method))
+    .then(|| (method.to_string(), Some(1)))
+}
+
+/// The name of a handler, if it has one, and how the evidence shows it.
+fn handler_of(argument: Option<Node>, content: &str) -> (Option<String>, String) {
+    let Some(argument) = argument else {
+        return (None, " -> unknown".to_string());
+    };
+    let argument = without_type_arguments(argument);
+    let name = match argument.kind() {
+        "identifier" => Some(text_of(argument, content)),
+        "scoped_identifier" => argument
+            .child_by_field_name("name")
+            .map(|n| text_of(n, content)),
+        "closure_expression" => return (None, " -> <closure>".to_string()),
+        _ => None,
+    };
+    match name {
+        Some(name) => (Some(name.to_string()), format!(" -> {name}")),
+        None => (None, " -> <not_identifier>".to_string()),
+    }
+}
+
+/// One row of a `.route(..)` call, before its mount prefix.
+struct MethodRoute {
+    method: String,
+    label: String,
+    handler: Option<String>,
+    suffix: String,
+    framework: &'static str,
+    arguments: Vec<String>,
+}
+
+/// The routes that the method router `expression` registers (0881). Nothing
+/// for an expression that does not start with a routing function: `.get(..)`
+/// of any other value is no route.
+fn method_routes(expression: Node, content: &str) -> Vec<MethodRoute> {
+    let Some((path, calls)) = router_chain(expression, content) else {
+        return Vec::new();
+    };
+    let Some(start) = calls.first() else {
+        return Vec::new();
+    };
+
+    // Actix: `web::get().to(handler)`. Axum's `get` always has an argument.
+    if HTTP_METHODS.contains(&start.name)
+        && ACTIX_PATHS.contains(&path.as_str())
+        && call_arguments(start.node).is_empty()
+    {
+        let Some(to) = calls.iter().find(|call| call.name == "to") else {
+            return Vec::new();
+        };
+        let (handler, suffix) = handler_of(call_arguments(to.node).first().copied(), content);
+        return vec![MethodRoute {
+            method: start.name.to_uppercase(),
+            label: start.name.to_string(),
+            handler,
+            suffix,
+            framework: "Actix",
+            arguments: vec![text_of(expression, content).to_string()],
+        }];
+    }
+
+    let base = start.name.strip_suffix("_service").unwrap_or(start.name);
+    if !AXUM_PATHS.contains(&path.as_str())
+        || !(HTTP_METHODS.contains(&base) || base == "any" || base == "on")
+    {
+        return Vec::new();
+    }
+
+    // From the outside in: a layer counts for the routes in front of it.
+    let mut after = Vec::new();
+    let mut routes = Vec::new();
+    for (index, call) in calls.iter().enumerate().rev() {
+        let own = if index == 0 {
+            text_of(call.node, content).to_string()
+        } else {
+            call.own_text(content)
+        };
+        let Some((method, place)) = axum_route_of(call, content) else {
+            after.push(own);
+            continue;
+        };
+        let (handler, suffix) = match place {
+            Some(place) => handler_of(call_arguments(call.node).get(place).copied(), content),
+            None => (None, " -> unknown".to_string()),
+        };
+        let mut arguments = vec![own];
+        arguments.extend(after.iter().rev().cloned());
+        routes.push(MethodRoute {
+            method,
+            label: call.name.to_string(),
+            handler,
+            suffix,
+            framework: "Axum",
+            arguments,
+        });
+    }
+    routes
+}
+
+fn extract_axum_route<'t>(
+    call_node: &Node<'t>,
+    above: &[Node<'t>],
     around: &Surroundings<'_>,
     content: &str,
-    routes: &mut Vec<PendingRoute>,
+    routes: &mut Vec<Found<'t>>,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
 ) {
-    let args_node = match call_node.child_by_field_name("arguments") {
-        Some(node) => node,
-        None => return,
+    let is_route_method = call_node
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "field_expression")
+        .and_then(|f| f.child_by_field_name("field"))
+        .is_some_and(|field| text_of(field, content) == "route");
+    let arguments = call_arguments(*call_node);
+    let [path, method_router] = arguments[..] else {
+        return;
     };
-    let mut arg_cursor = args_node.walk();
-    let args: Vec<Node> = args_node.children(&mut arg_cursor).collect();
-
-    if args.len() < 2 {
+    let Some(path) = literal_text(path, content).filter(|_| is_route_method) else {
+        return;
+    };
+    let found = method_routes(method_router, content);
+    if found.is_empty() {
         return;
     }
 
-    let path = match args.get(1) {
-        Some(t) => {
-            let t = t.utf8_text(content.as_bytes()).unwrap_or("");
-            t.trim_matches('"').to_string()
-        }
-        None => return,
-    };
-
-    let builder = enclosing_let_ident(*call_node, above, content);
     let router_has_auth = builder_layer_is_secured(*call_node, above, content);
     let route_source = if enclosing_function_is_test(*call_node, above, around, content) {
         "TEST"
     } else {
         "BUILDER"
     };
+    let router_calls = router_calls(*call_node, above, content);
 
-    for arg in args {
-        if arg.kind() == "call_expression" {
-            let text = arg.utf8_text(content.as_bytes()).unwrap_or("");
-            for &method in HTTP_METHODS {
-                if text.starts_with(method) || text.contains(&format!("::{}", method)) {
-                    let (handler, evidence_suffix) = find_axum_handler_kind(&arg, content);
-                    let info = handler_info.get(&handler);
+    for row in found {
+        let info = row.handler.as_ref().and_then(|h| handler_info.get(h));
+        let auth_reqs = (router_has_auth || info.is_some_and(|i| i.is_secured))
+            .then(|| vec!["secured".to_string()]);
 
-                    let mut auth = Vec::new();
-                    if router_has_auth {
-                        auth.push("secured".to_string());
-                    }
-                    if let Some(i) = info
-                        && i.is_secured
-                        && !auth.contains(&"secured".to_string())
-                    {
-                        auth.push("secured".to_string());
-                    }
-                    let auth_reqs = if auth.is_empty() { None } else { Some(auth) };
-                    let schemas = info.map(|i| i.schemas.clone());
-
-                    routes.push(PendingRoute {
-                        route: ExtractedRoute {
-                            method: method.to_uppercase(),
-                            path_pattern: path.clone(),
-                            handler_name: handler.clone(),
-                            framework: "Axum".to_string(),
-                            route_source: route_source.to_string(),
-                            mount_prefix: None,
-                            is_dynamic: path.contains(':') || path.contains('*'),
-                            route_confidence: 0.9,
-                            evidence: format!("{}({}){}", method, path, evidence_suffix),
-                            auth_requirements: auth_reqs,
-                            schema_refs: schemas,
-                            owning_service: None,
-                            consumers: None,
-                            arguments: vec![text.to_string()],
-                            router_calls: router_calls(*call_node, above, content),
-                        },
-                        builder: builder.clone(),
-                    });
-                }
-            }
-        }
+        routes.push((
+            Some(*call_node),
+            ExtractedRoute {
+                method: row.method,
+                path_pattern: path.clone(),
+                handler_name: row.handler.unwrap_or_else(|| "unknown".to_string()),
+                framework: row.framework.to_string(),
+                route_source: route_source.to_string(),
+                mount_prefix: None,
+                is_dynamic: path.contains([':', '*', '{']),
+                route_confidence: 0.9,
+                evidence: format!("{}({}){}", row.label, path, row.suffix),
+                auth_requirements: auth_reqs,
+                schema_refs: info.map(|i| i.schemas.clone()),
+                owning_service: None,
+                consumers: None,
+                arguments: row.arguments,
+                router_calls: router_calls.clone(),
+            },
+        ));
     }
-}
-
-fn find_axum_handler_kind(node: &Node, content: &str) -> (String, String) {
-    if let Some(args_node) = node.child_by_field_name("arguments") {
-        let mut arg_cursor = args_node.walk();
-        for arg in args_node.children(&mut arg_cursor) {
-            if arg.kind() == "(" || arg.kind() == ")" || arg.kind() == "," {
-                continue;
-            }
-            if arg.kind() == "closure_expression" {
-                return ("unknown".to_string(), " -> <closure>".to_string());
-            }
-            if arg.kind() == "identifier" || arg.kind() == "scoped_identifier" {
-                let text = arg.utf8_text(content.as_bytes()).unwrap_or("");
-                // Final segment only — collect_handler_info keys by bare name.
-                let name = text.split("::").last().unwrap_or(text).to_string();
-                return (name.clone(), format!(" -> {name}"));
-            }
-            if arg.kind() != "line_comment" && arg.kind() != "block_comment" {
-                return ("unknown".to_string(), " -> <not_identifier>".to_string());
-            }
-        }
-    }
-    ("unknown".to_string(), " -> unknown".to_string())
 }
 
 fn extract_decorator_route(
     attr_text: &str,
     fn_node: &Node,
-    above: &[Node],
     around: &Surroundings<'_>,
     content: &str,
     handler_info: &std::collections::HashMap<String, HandlerInfo>,
-) -> Option<PendingRoute> {
+) -> Option<ExtractedRoute> {
     let text = attr_text.to_lowercase();
     // `#[get("/x")]` or `#[actix_web::get("/x")]`; `#[trace]` is no route.
     let (name, _) = text.split_once('(')?;
@@ -621,25 +701,22 @@ fn extract_decorator_route(
                 "DECORATOR"
             };
 
-            return Some(PendingRoute {
-                route: ExtractedRoute {
-                    method: method.to_uppercase(),
-                    path_pattern: path.clone(),
-                    handler_name: handler,
-                    framework: framework.to_string(),
-                    route_source: route_source.to_string(),
-                    mount_prefix: None,
-                    is_dynamic: path.contains('{') || path.contains('<') || path.contains(':'),
-                    route_confidence: 0.95,
-                    evidence: attr_text.to_string(),
-                    auth_requirements: auth,
-                    schema_refs: schemas,
-                    owning_service: None,
-                    consumers: None,
-                    arguments: attribute_texts(*fn_node, around, content),
-                    router_calls: Vec::new(),
-                },
-                builder: enclosing_let_ident(*fn_node, above, content),
+            return Some(ExtractedRoute {
+                method: method.to_uppercase(),
+                path_pattern: path.clone(),
+                handler_name: handler,
+                framework: framework.to_string(),
+                route_source: route_source.to_string(),
+                mount_prefix: None,
+                is_dynamic: path.contains('{') || path.contains('<') || path.contains(':'),
+                route_confidence: 0.95,
+                evidence: attr_text.to_string(),
+                auth_requirements: auth,
+                schema_refs: schemas,
+                owning_service: None,
+                consumers: None,
+                arguments: attribute_texts(*fn_node, around, content),
+                router_calls: Vec::new(),
             });
         }
     }
@@ -883,6 +960,312 @@ mod routes_unwrap_tests {
             later.auth_requirements, None,
             "route registered after route_layer must not inherit it: {:?}",
             later.auth_requirements
+        );
+    }
+
+    /// Method, path with prefix, handler and framework of each row.
+    fn rows(content: &str) -> Vec<String> {
+        extract_routes(content, &[])
+            .expect("extract")
+            .iter()
+            .map(|r| {
+                let prefix = r
+                    .mount_prefix
+                    .as_deref()
+                    .map(|p| format!("{p} + "))
+                    .unwrap_or_default();
+                format!(
+                    "{} {prefix}{} {} {}",
+                    r.method, r.path_pattern, r.handler_name, r.framework
+                )
+            })
+            .collect()
+    }
+
+    fn app(route: &str) -> String {
+        format!("fn app() -> Router {{\n    Router::new(){route}\n}}\n")
+    }
+
+    #[test]
+    fn each_listed_form_of_a_method_router_is_read() {
+        let cases: &[(&str, &[&str])] = &[
+            (r#".route("/x", get(list))"#, &["GET /x list Axum"]),
+            (
+                r#".route("/x", get(list).post(create).delete(handlers::delete_user))"#,
+                &[
+                    "DELETE /x delete_user Axum",
+                    "GET /x list Axum",
+                    "POST /x create Axum",
+                ],
+            ),
+            (
+                r#".route("/x", post(handlers::delete_user))"#,
+                &["POST /x delete_user Axum"],
+            ),
+            (r#".route("/x", routing::put(a))"#, &["PUT /x a Axum"]),
+            (
+                r#".route("/x", axum::routing::patch(a).head(b).options(c).trace(d))"#,
+                &[
+                    "HEAD /x b Axum",
+                    "OPTIONS /x c Axum",
+                    "PATCH /x a Axum",
+                    "TRACE /x d Axum",
+                ],
+            ),
+            (r#".route("/x", any(list::<S>))"#, &["ANY /x list Axum"]),
+            (
+                r#".route("/x", get(list).with_state(1))"#,
+                &["GET /x list Axum"],
+            ),
+            (
+                r#".route("/x", post(create).layer::<L>(x).fallback(other))"#,
+                &["POST /x create Axum"],
+            ),
+            (
+                r#".route("/x", get(|| async { "x" }).post(create))"#,
+                &["GET /x unknown Axum", "POST /x create Axum"],
+            ),
+            (
+                r#".route("/x", get_service(files).post_service(other))"#,
+                &["GET /x unknown Axum", "POST /x unknown Axum"],
+            ),
+            (
+                r#".route("/x", on(MethodFilter::GET, a).on(routing::MethodFilter::PUT, b))"#,
+                &["GET /x a Axum", "PUT /x b Axum"],
+            ),
+            (r##".route(r#"/x"#, /* why */ get(a))"##, &["GET /x a Axum"]),
+            (r#".route("/x", web::get().to(h))"#, &["GET /x h Actix"]),
+        ];
+        for (route, expected) in cases {
+            assert_eq!(rows(&app(route)), *expected, "{route}");
+        }
+        let routes = extract_routes(&app(r#".route("/x", get(a).post(b))"#), &[]).expect("extract");
+        assert_eq!(routes[0].evidence, "get(/x) -> a");
+        assert_eq!(routes[1].evidence, "post(/x) -> b");
+    }
+
+    #[test]
+    fn a_form_that_is_not_listed_gives_no_row_or_no_name() {
+        for route in [
+            r#".route(PATH, get(a))"#,
+            r#".route(&format!("/{x}"), get(a))"#,
+            r#".route("/a\n", get(a))"#,
+            r#".route("/x", method_router)"#,
+            r#".route("/x", method_router.post(a))"#,
+            r#".route("/x", handlers.get("name"))"#,
+            r#".route("/x", handlers::get())"#,
+            r#".route("/x", build().post(a))"#,
+            r#".route("/x", on(filter, a))"#,
+            r#".route("/x", on(MethodFilter::GET.or(MethodFilter::POST), a))"#,
+            r#".route("/x", web::get())"#,
+        ] {
+            assert_eq!(rows(&app(route)), Vec::<String>::new(), "{route}");
+        }
+        assert_eq!(
+            rows(&app(r#".route("/x", get(state.handler()))"#)),
+            ["GET /x unknown Axum"]
+        );
+    }
+
+    #[test]
+    fn a_prefix_is_set_only_when_the_file_says_it() {
+        let inner = r#"Router::new().route("/c", get(h))"#;
+        let cases: &[(String, &str)] = &[
+            (
+                format!("fn app() -> Router {{ let a = {inner}; Router::new().nest(\"/v1\", a) }}"),
+                "/v1 + /c",
+            ),
+            (
+                format!(
+                    "fn app() -> Router {{ let a = {inner}; let a = a.layer(x); \
+                     let mut r = Router::new().nest(\"/v1\", a); r = r.layer(y); r }}"
+                ),
+                "/v1 + /c",
+            ),
+            (
+                format!("fn app() -> Router {{ Router::new().nest(\"/v1\", {inner}) }}"),
+                "/v1 + /c",
+            ),
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/v1\", sub()) }}\n\
+                     fn sub() -> Router {{ {inner} }}"
+                ),
+                "/v1 + /c",
+            ),
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/a\", mid()) }}\n\
+                     fn mid() -> Router {{ Router::new().nest(\"/b\", sub()) }}\n\
+                     fn sub() -> Router {{ {inner} }}"
+                ),
+                "/a/b + /c",
+            ),
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/a\", \
+                     Router::new().nest(\"/b\", {inner})) }}"
+                ),
+                "/a/b + /c",
+            ),
+            (
+                format!(
+                    "async fn main() {{ let a = {inner}; \
+                     let app = Router::new().nest(\"/v1\", a); \
+                     axum::serve(listener, app).await.unwrap(); }}"
+                ),
+                "/v1 + /c",
+            ),
+            // A later variable of the name is another one.
+            (
+                format!(
+                    "fn app() -> Router {{ let a = {inner}; \
+                     let a = Router::new().nest(\"/v1\", a); a.layer(x) }}"
+                ),
+                "/v1 + /c",
+            ),
+            (
+                format!(
+                    "fn app() -> Router {{ let a = {inner}; \
+                     let b = {{ let a = other(); Router::new().nest(\"/v1\", a) }}; \
+                     Router::new().merge(b).nest(\"/v2\", a) }}"
+                ),
+                "/v2 + /c",
+            ),
+            // Nested twice, with other prefixes.
+            (
+                format!(
+                    "fn app() -> Router {{ let a = {inner}; \
+                     Router::new().nest(\"/v1\", a.clone()).nest(\"/v2\", a) }}"
+                ),
+                "/c",
+            ),
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/v1\", sub()).nest(\"/v2\", sub()) }}\n\
+                     fn sub() -> Router {{ {inner} }}"
+                ),
+                "/c",
+            ),
+            // Merged at the root and nested.
+            (
+                format!(
+                    "fn app() -> Router {{ let a = {inner}; \
+                     Router::new().merge(a.clone()).nest(\"/v1\", a) }}"
+                ),
+                "/c",
+            ),
+            // The prefix is not a literal.
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/a\", \
+                     Router::new().nest(PREFIX, {inner})) }}"
+                ),
+                "/c",
+            ),
+            // Another function has a variable of the same name.
+            (
+                format!(
+                    "fn app() -> Router {{ let a = {inner}; a }}\n\
+                     fn other(a: Router) -> Router {{ Router::new().nest(\"/v1\", a) }}"
+                ),
+                "/c",
+            ),
+            // Also mounted from outside of its module.
+            (
+                format!(
+                    "mod api {{ pub fn sub() -> Router {{ {inner} }}\n\
+                     pub fn all() -> Router {{ Router::new().nest(\"/v1\", sub()) }} }}\n\
+                     fn app() -> Router {{ Router::new().nest(\"/v2\", api::sub()) }}"
+                ),
+                "/c",
+            ),
+            // The function of another file has the same name.
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/v1\", sub()).nest(\"/v2\", api::sub()) }}\n\
+                     fn sub() -> Router {{ {inner} }}"
+                ),
+                "/v1 + /c",
+            ),
+            // Functions that can fail.
+            (
+                format!(
+                    "fn app() -> Result<Router> {{ Ok(Router::new().nest(\"/v1\", sub()?)) }}\n\
+                     fn sub() -> Result<Router> {{ Ok({inner}) }}"
+                ),
+                "/v1 + /c",
+            ),
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/v1\", sub().unwrap()) }}\n\
+                     fn sub() -> Result<Router> {{ Ok({inner}) }}"
+                ),
+                "/v1 + /c",
+            ),
+            // The function is also given away as a value.
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/v1\", sub()).merge(wrap(sub)) }}\n\
+                     fn sub() -> Router {{ {inner} }}"
+                ),
+                "/c",
+            ),
+            // A variable with the name of the function is not the function.
+            (
+                format!(
+                    "fn app() -> Router {{ let sub = sub(); Router::new().nest(\"/v1\", sub) }}\n\
+                     fn sub() -> Router {{ {inner} }}"
+                ),
+                "/v1 + /c",
+            ),
+            // A test calls it by a path and has a function of the same name.
+            (
+                format!(
+                    "fn app() -> Router {{ Router::new().nest(\"/v1\", sub()) }}\n\
+                     fn sub() -> Router {{ {inner} }}\n\
+                     #[cfg(test)]\nmod tests {{ use super::{{sub, app}}; \
+                     fn sub() {{}} fn t() {{ super::sub(); }} }}"
+                ),
+                "/v1 + /c",
+            ),
+            // A test that nests the router says nothing.
+            (
+                format!(
+                    "fn sub() -> Router {{ {inner} }}\n\
+                     #[cfg(test)]\nmod tests {{ fn t() -> Router {{ \
+                     Router::new().nest(\"/v1\", sub()) }} }}"
+                ),
+                "/c",
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(
+                rows(content),
+                [format!("GET {expected} h Axum")],
+                "{content}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layer_on_a_method_router_is_part_of_the_routes_before_it() {
+        let registered = |route: &str| -> Vec<Vec<String>> {
+            extract_routes(&app(route), &[])
+                .expect("extract")
+                .into_iter()
+                .map(|r| r.arguments)
+                .collect()
+        };
+        let plain = registered(r#".route("/x", get(a).post(b))"#);
+        assert_eq!(plain, [["get(a)"], ["post(b)"]]);
+        assert_eq!(
+            registered(r#".route("/x", get(a).post(b).layer(l))"#),
+            [["get(a)", "layer(l)"], ["post(b)", "layer(l)"]]
+        );
+        assert_eq!(
+            registered(r#".route("/x", get(a).layer(l).post(b))"#),
+            [vec!["get(a)", "layer(l)"], vec!["post(b)"]]
         );
     }
 }

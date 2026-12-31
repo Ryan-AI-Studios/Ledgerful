@@ -327,3 +327,23 @@ fn a_changed_script_manifest_builds_the_call_graph_again__slow() {
     write(root, "web/tsconfig.json", "{ \"compilerOptions\": {} }\n");
     assert_skipped(&incremental(root));
 }
+
+/// 0881: an older version read the routes from the text.
+#[test]
+#[allow(non_snake_case)]
+fn older_rust_facts_give_the_routes_again_without_a_change__slow() {
+    let (tmp, _) = indexed_project();
+    let root = tmp.path();
+    let sql = "SELECT method, path_pattern, handler_symbol_name FROM api_routes ORDER BY 1, 2, 3";
+    let expected = query(root, sql);
+    let conn = rusqlite::Connection::open(root.join(".ledgerful").join("state").join("ledger.db"))
+        .unwrap();
+    conn.execute_batch(
+        "UPDATE api_routes SET method = 'DELETE', handler_symbol_name = 'wrong'; \
+         UPDATE index_metadata SET value = '5' WHERE key = 'rust_call_facts';",
+    )
+    .unwrap();
+    drop(conn);
+    assert_ran(&incremental(root));
+    assert_eq!(query(root, sql), expected);
+}

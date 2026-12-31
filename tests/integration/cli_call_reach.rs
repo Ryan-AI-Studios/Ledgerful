@@ -319,6 +319,49 @@ fn an_older_index_reads_scripts_with_jsx_again() {
     assert_eq!(callers(), ["Page"]);
 }
 
+/// 0882: an older release searched the text of a decorator. Its index reads the
+/// Python files again, so the rows come without an edit of a file.
+#[test]
+#[allow(non_snake_case)]
+fn an_older_index_reads_python_routes_again__slow() {
+    let tmp = tempdir().unwrap();
+    let root = &nested_repo_root(tmp.path());
+    setup_git_repo(root);
+    let app = "from flask import Blueprint, Flask\n\n\
+               app = Flask(__name__)\n\
+               pay = Blueprint('pay', __name__, url_prefix='/v1')\n\n\
+               @pay.post('/pay')\ndef take():\n    return 1\n\n\
+               app.register_blueprint(pay)\n";
+    write(root, "app.py", app);
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index"]);
+    let routes = || -> Vec<String> {
+        rusqlite::Connection::open(database(root))
+            .unwrap()
+            .prepare(
+                "SELECT method || ' ' || coalesce(mount_prefix, '') || path_pattern \
+                 || ' ' || framework FROM api_routes",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(routes(), ["POST /v1/pay flask"]);
+
+    rusqlite::Connection::open(database(root))
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM api_routes; \
+             UPDATE index_metadata SET value = '15' WHERE key = 'script_facts';",
+        )
+        .unwrap();
+    ledgerful(root, &["index", "--incremental"]);
+    assert_eq!(routes(), ["POST /v1/pay flask"]);
+}
+
 /// 0783: a report tells the test and the function of one name apart.
 #[test]
 #[allow(non_snake_case)]

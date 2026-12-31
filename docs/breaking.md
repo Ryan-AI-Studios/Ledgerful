@@ -29,6 +29,39 @@ This document tracks dependency and project-level compatibility concerns for the
 - `ledger search`, `ledger status` and `audit` print `+`, `~`, `*`, `!` or no icon in the UTF-8 table style, where they printed characters of a "Nerd Font". Set `LEDGERFUL_NERD_FONT=1` for those characters. The ASCII style is unchanged.
 - `architecture check` as text names the first ten violations below `Violations N`.
 
+### Gin and `net/http` routes are read from the syntax (0883)
+
+The handler of a Gin route is the last argument: in `r.POST("/x", auth, pay)` it is `pay`, not `auth`. `r.Handle("GET", "/x", h)` is a `gin` route `GET /x`, not a `nethttp` route with path `GET`. Routes on `Group` objects, on parameters and fields of a Gin type and from `Match` are now listed, with the prefix of the groups in `mountPrefix` and `mountedPath` and `mountProvenance` `nest`; the path of such a route can be empty. A handler that is a call is `<unknown>`, not the last word of its text. `Handle` and `HandleFunc` on an object that is not a `ServeMux` are listed only under the rules below, so `bus.Handle("created", f)` is no route. So a change can have other route reasons and another risk level. Run `ledgerful index --incremental` once after the update; it reads the Go files again. No migration and no `schemaVersion` change. The forms that are read are under "Which Gin and `net/http` routes are read" in `docs/Features.md`.
+
+### Express and Fastify routes are read from the syntax (0884)
+
+`endpoints`, `affectedFlows` and the route reasons of a report change for JavaScript and TypeScript. `docs/Features.md`, "Which Express and Fastify routes are read", lists the forms.
+
+- More rows: chains of `route(path)`, `all` (`ANY`), `head`, `options`, routers under any name, Fastify `route({..})`, and arrays of paths.
+- A `mountPrefix` from `use` and `register` of the same file.
+- Fewer rows: an object that comes from another package (`hono`, `koa`, `axios`, `supertest`) or is something else, a path that is a name, a sum, a regular expression, a template with `${..}` or a text with a `\` escape or without a leading `/`, an object that is an attribute (`this.app.get`), and an object named `Router` that the file does not explain.
+- A file that only mentions "fastify" no longer makes `app` a Fastify app.
+- The handler of `users.list` is `list`. The handler of a Fastify `get(path, { handler: list })` is `list`.
+- `isDynamic` now says that the path or prefix has `:` or `*`, as in the other languages. It no longer says that the handler is written in place.
+
+Run `ledgerful index --incremental` once after the update. No migration and no `schemaVersion` change.
+
+### Axum routes are read from the syntax (0881)
+
+Before, the extractor searched the source text of `.route(..)`, so rows could be wrong. Now:
+
+- A chain such as `get(list).post(create).delete(remove)` is one route per method, each with its own handler. Rows that were invented (a DELETE for `post(handlers::delete_user)`) are gone, and missing ones appear.
+- `any`, `*_service`, `on(MethodFilter::..)`, `.with_state(..)` and `.layer(..)` forms give the rows that `docs/Features.md` lists, "Which Axum routes are read".
+- A router written inside `nest`, or returned by a function of the same file that is only called by its plain name, has its mount prefix. A variable that is nested under two different prefixes, or merged at the root and also nested, no longer gets one.
+- A method router that does not start with a routing function, and a path that is not a string literal, give no row.
+- Actix builder routes are listed as `Actix`. Without a `nest`, their `mountProvenance` is `unknown`, as for Actix attributes.
+
+The next `ledgerful index --incremental` reads all Rust files again. `endpoints`, `security boundaries`, `affectedFlows`, `Public API route change` reasons and `dead-code` can change.
+
+### Flask and FastAPI routes are read from the syntax (0882)
+
+Routes that were missing are now listed: a path in single quotes, a decorator over several lines, `path=` or `rule=`, `api_route`, and objects such as a `Blueprint` called `pay` or `api = FastAPI()`. A `methods=` list gives one row for each method, not the first only. `app.get` of a Flask app is `flask`, not `fastapi`. Blueprint and router prefixes of the same file are in `mountPrefix` and `mountedPath`, with `mountProvenance` `nest`. Paths with `{..}` or `<..>` are marked dynamic. In every language, two routers of one file that both have `/` are two routes in `endpoints` and `affectedFlows` when their prefixes differ; before, only one was listed. A route whose method, path or object cannot be told (an f-string, `methods=METHODS`) is no longer listed. So a change can have other route reasons and another risk level. Run `ledgerful index --incremental` once after the update; it reads all script and Python files again. No migration and no `schemaVersion` change. The forms that are read are under "Which Flask and FastAPI routes are read" in `docs/Features.md`.
+
 ### A Go function written once for each system is linked (0880)
 
 - A call of a function that is written in several files of one package, such as `Open` in `open_unix.go` and `open_windows.go`, is now stored as `RESOLVED` with a row for each of them. Before, it was one `AMBIGUOUS` row without a target. So a change of either names its callers, `ask "who calls"` finds them, and dead code, hotspots and counts of links can change. `riskLevel` can be higher.

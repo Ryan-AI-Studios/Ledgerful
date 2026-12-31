@@ -491,3 +491,54 @@ fn a_go_function_written_for_each_system_is_linked_in_each__slow() {
     check(None, &linked(&[UNIX_FILE]));
     check(Some(WINDOWS), &both);
 }
+
+const ROUTES: &str = r#"package main
+
+import "github.com/gin-gonic/gin"
+
+func auth(c *gin.Context) {}
+func pay(c *gin.Context)  {}
+
+func main() {
+	r := gin.Default()
+	v1 := r.Group("/v1")
+	v1.POST("/pay", auth, pay)
+}
+"#;
+
+/// 0883: an index of before reads the Go files again, and with them the routes.
+#[test]
+#[allow(non_snake_case)]
+fn an_index_of_before_reads_the_go_routes_again__slow() {
+    let (_tmp, root) = project();
+    write(&root, "routes/main.go", ROUTES);
+    git_add_and_commit(&root, "routes");
+    ledgerful(&root, &["index", "--analyze-graph"]);
+    let gin = |root: &Path| {
+        json(root, &["endpoints", "--json"])["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|route| route["framework"] == "gin")
+            .map(|route| {
+                format!(
+                    "{} {} {} {}",
+                    route["method"], route["path"], route["handler"], route["mountPrefix"]
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = [r#""POST" "/pay" "pay" "/v1""#];
+    assert_eq!(gin(&root), expected);
+
+    let state = root.join(".ledgerful").join("state");
+    let conn = rusqlite::Connection::open(state.join("ledger.db")).unwrap();
+    conn.execute_batch(
+        "UPDATE index_metadata SET value = '2' WHERE key = 'go_facts'; \
+         UPDATE api_routes SET handler_symbol_name = 'auth', mount_prefix = NULL",
+    )
+    .unwrap();
+    drop(conn);
+    ledgerful(&root, &["index", "--incremental"]);
+    assert_eq!(gin(&root), expected);
+}

@@ -307,7 +307,8 @@ pub(crate) fn incremental_index_with(
             .or_insert(file);
     }
     // 0762: Rust rows of an older release lack the facts that a call is matched
-    // against, so all Rust files are read once more.
+    // against, so all Rust files are read once more. 0881: and their
+    // routes were read from the text, not the syntax.
     let reread_rust = lacks_facts(&indexer.storage, RUST_FACTS_KEY, RUST_FACTS)?;
     // 0785, 0786: the same for scripts that can hold JSX, which were read
     // without it. 0796: and for every file that can hold functions of one name
@@ -319,13 +320,16 @@ pub(crate) fn incremental_index_with(
     // 0823: and Python files for the calls that a class makes on itself. 0826:
     // and forms that the grammar cannot read. 0845: and which names of a class
     // are no method. 0846: and what `X.name = Y` gives a function or a class.
+    // 0882: and Python files for their routes.
+    // 0884: and the Express and Fastify routes, which are read from the syntax.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     // 0868: and C and C++ files, for the marks of declarations and internal
     // linkage and for the source files that they include.
     let reread_c = lacks_facts(&indexer.storage, C_FACTS_KEY, C_FACTS)?;
     // 0870: and Java files, for their imports and what their types declare.
     let reread_java = lacks_facts(&indexer.storage, JAVA_FACTS_KEY, JAVA_FACTS)?;
-    // 0877: and Go files, for what their declarations say of types.
+    // 0877: and Go files, for what their declarations say of types. 0883: and
+    // for their routes.
     let reread_go = lacks_facts(&indexer.storage, GO_FACTS_KEY, GO_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1266,9 +1270,11 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// of Python makes on itself (0823), with a second reading of the forms that
 /// the grammar cannot read (0826), with what a call on an object of a class may
 /// not be (0845), and with the names that a script writes on a function or a
-/// class as `X.name = Y` (0846), and with what a written type can take from them (0847).
+/// class as `X.name = Y` (0846), and with what a written type can take from them (0847),
+/// with Flask and FastAPI routes that are read from the syntax tree (0882), and
+/// with the routes that the syntax of Express and Fastify gives (0884).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "15";
+const SCRIPT_FACTS: &str = "17";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {
