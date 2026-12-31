@@ -8,7 +8,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Breaking:** `ledger adr update-status`, `link` and `review` accept only decisions, the entries that `ledger adr list` shows. Before, they also changed any other entry and reported success. The `ID` column of `ledger adr list` is now the start of the transaction ID, which these commands take, not a row number; a number of fewer than 8 digits is refused. `--json` is unchanged: pass `txId`, not `id`. Details in `docs/breaking.md` (0873).
 
-**Breaking:** `reset --include-ledger` now also removes the graph store `ledger.cozo` and the files beside it, which held summaries, reasons and transaction IDs of the removed ledger. The next run no longer says that the database was gone. Without the option the store is listed as preserved. Details in `docs/breaking.md` (0873).
+**Breaking:** `reset --include-ledger` now also removes the graph store `ledger.cozo` and the files beside it, which held summaries, reasons and transaction IDs of the removed ledger. The next run no longer says that the database was gone. Without the option the store is listed as preserved. Backups beside the database (`ledger.db.*.bak`) stay. Details in `docs/breaking.md` (0873).
 
 **Breaking:** `scan --impact` and `change-context` now name a new, removed or changed `require` of `go.mod`, such as `Dependency added: github.com/a/b v1.0.0`, also with a `replace` of it. Before, a change of `go.mod` alone read `Minimal changes detected`. It is medium like a dependency of `Cargo.toml`, so `riskLevel` can be higher. Details in `docs/breaking.md` (0872).
 
@@ -28,7 +28,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Breaking:** a folder `spec` alone no longer makes a file a test. Below it a file is a test by its name (`user_spec.rb`, `userSpec.js`), by being `spec_helper.*` or `rails_helper.*`, or by a folder such as `support` or `fixtures`; for Rust, Go, Python, C and C++ files the folder says nothing. A test `spec/foo.js` whose name does not say so is product code now. Run `ledgerful index --incremental` to make the stored rows again. Details in `docs/breaking.md` (0846).
 
-A decision is in the graph from the next graph build, as `proposed`, not only after `update-status`, and its link to its transaction ends at a node that exists (0873).
+A decision of this project, also one that team sync brought, is in the graph from the next graph build, as `proposed`, not only after `update-status`, and its link to its transaction ends at a node that exists. A decision of a linked project is in the graph once it has a status, link or review here, as before (0873).
 
 ### Added
 

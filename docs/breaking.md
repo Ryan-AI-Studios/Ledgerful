@@ -22,11 +22,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 `ledger adr update-status`, `link` and `review` accept only the entries that `ledger adr list` shows: those of the type `ARCHITECTURE` and those marked breaking. Both IDs of `link` must be one. Anything else exits with an error and changes nothing. The `ID` column of the list is the first 8 characters of the transaction ID, not the row number. A script that passed the row number, also `items[].id` of `--json`, must pass `items[].txId`. An argument of fewer than 8 characters that is all digits is refused as a row number.
 
+The list also shows decisions of linked projects and synced devices, and the commands take them too. They write a status, link or review of this project beside such an entry and do not change the entry.
+
 An earlier version could write decision metadata to an entry that is no decision. The metadata stays in the database; `list`, `export` and the SOC 2 export do not show that entry. Where such a command also changed a decision, set the decision again: `ledger adr update-status <ID> <status>` for its status, and `ledger adr link <ID> --supersedes <ID>` with the right decisions for a wrong link. A wrong "superseded by" cannot be cleared, only replaced by the right link. A graph that already has an ADR node for such an entry keeps that node.
 
 ### `reset --include-ledger` removes the graph store (0873)
 
-It removes `ledger.cozo` and every file beside it whose name starts with `ledger.cozo`, and `--dry-run` lists them. The graph holds copies of ledger records. Run `ledgerful index --analyze-graph` to build a new one. Without the option the store is preserved.
+It removes `ledger.cozo` and every file beside it whose name starts with `ledger.cozo`, and `--dry-run` lists them. The graph holds copies of ledger records. Run `ledgerful index --analyze-graph` to build a new one. Without the option the store is preserved. Backups of the database (`ledger.db.*.bak`) stay in both cases and hold the old history: delete them by hand.
 
 ### `go.mod` requirements are named (0872)
 

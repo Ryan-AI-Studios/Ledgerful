@@ -483,12 +483,69 @@ fn ledger_adr_commands__entry_that_is_no_decision__refused_and_unchanged() {
     assert_eq!(adr_metadata_rows(&root), 1);
 }
 
+/// The list shows decisions of linked projects and synced devices too, so the
+/// commands take them, by the ID that it shows.
+#[test]
+#[serial(cwd, env)]
+fn ledger_adr_commands__linked_and_synced_decisions__accepted_as_listed() {
+    let _ni = non_interactive();
+    let (_dir, root, _cwd, _home, _profile) = setup_adr_cli_repo();
+    let own = commit_architecture_entry(&root);
+    let db = adr_cli_db(&root);
+    let at = "2099-01-01T00:00:00Z";
+    let linked = "00000000-0000-4000-8000-0000000000a1";
+    let synced = "bbbbbbbb-0000-4000-8000-0000000000b2";
+    let linked_chore = "cccccccc-0000-4000-8000-0000000000c3";
+    crate::common::insert_sibling_entry(&db, linked, "ARCHITECTURE", at);
+    crate::common::insert_synced_entry(&db, synced, "ARCHITECTURE", at);
+    crate::common::insert_sibling_entry(&db, linked_chore, "IMPLEMENTATION", at);
+
+    for (done, id) in [linked, synced].into_iter().enumerate() {
+        execute_ledger_adr(AdrSubcommands::UpdateStatus {
+            adr_id: id[..8].to_string(),
+            status: AdrStatus::Accepted,
+        })
+        .expect("a listed decision");
+        execute_ledger_adr(AdrSubcommands::Review {
+            adr_id: id[..8].to_string(),
+            message: None,
+        })
+        .expect("a listed decision");
+        assert_eq!(adr_metadata_rows(&root), done as i64 + 1);
+    }
+    // Controls: an entry of the linked project that is no decision, alone and
+    // as the second ID of a link.
+    let refused = [
+        AdrSubcommands::Review {
+            adr_id: linked_chore[..8].to_string(),
+            message: None,
+        },
+        AdrSubcommands::Link {
+            adr_id: own,
+            supersedes: linked_chore.to_string(),
+        },
+    ];
+    for command in refused {
+        let error = execute_ledger_adr(command).expect_err("not a decision");
+        assert!(error.to_string().contains("ledger adr list"), "{error}");
+    }
+    assert_eq!(adr_metadata_rows(&root), 2);
+}
+
 #[test]
 #[serial(cwd, env)]
 fn graph_build__decision_without_metadata__is_proposed_and_has_its_transaction_node() {
     let _ni = non_interactive();
     let (_dir, root, _cwd, _home, _profile) = setup_adr_cli_repo();
     let decision = commit_architecture_entry(&root);
+    // One of another device of this project counts as its own.
+    let synced = "bbbbbbbb-0000-4000-8000-0000000000b2";
+    crate::common::insert_synced_entry(
+        &adr_cli_db(&root),
+        synced,
+        "ARCHITECTURE",
+        "2099-01-01T00:00:00Z",
+    );
     // Controls: no decision, and a decision of a linked project.
     commit_chore_entry(&root);
     crate::common::insert_sibling_entry(
@@ -521,10 +578,11 @@ fn graph_build__decision_without_metadata__is_proposed_and_has_its_transaction_n
         rows.into_iter().map(|mut row| row.remove(0)).collect()
     };
     let text = |value: &str| cozo::DataValue::Str(value.into());
-    assert_eq!(
-        column("?[id] := *node{id, category: 'adr'}"),
-        vec![text(&adr)]
-    );
+    let mut expected = vec![text(&adr), text(&format!("urn:ledgerful:adr:{synced}"))];
+    expected.sort();
+    let mut found = column("?[id] := *node{id, category: 'adr'}");
+    found.sort();
+    assert_eq!(found, expected);
     let metadata = column(&format!(
         "?[metadata] := *node{{id, metadata}}, id = '{adr}'"
     ));
