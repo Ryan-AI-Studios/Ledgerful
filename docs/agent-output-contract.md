@@ -43,7 +43,7 @@ contract and follows `LEDGERFUL_TABLE_STYLE`. Purity inventory unchanged
 | `review --json` | yes (0304) | yes | schemaVersion 1 object `kind: "review"`; `analysisMode: "range"`. Does not gain `hotspots`, `serviceMapDelta`, or `scopeNote`. Omit-empty `blast.honestyNotes` copies impact blast notes, and the `Could not be read` risk reasons (0795). `blast.reason` stays the completeness or compose-failure string. Compose `base…head` files + in-memory impact counts + bounded ledger search. `ciEvidence.status` is `ok` \| `unverified` \| `unavailable` (never `none`). Additive omit-empty `boundHead` (resolved lowercase OID) and `historical[]`; item `verifyHistory.head` omit-empty. No-check rows (`passed: true` with a stored `no_checks` marker) are not passes and stay out of `items` and `historical`: review JSON projects them only into omit-empty `noChecks` / `historicalNoChecks` and omit-false `noChecksTruncated` / `historicalNoChecksTruncated`, each item `{timestamp, durationSecs, txId?, head?, reason}` with a fixed reason label (the six known reasons; anything else `unknown`, stored text never echoed). A failing row with a marker stays an ordinary failure. Each list sorts in the existing timestamp/txId order and is capped independently at `MAX_CI` (10). Status is `ok` when a real item exists for the bound head, else `unverified` when a bound no-check row exists or files changed (including zero changed files with only current-head no-check evidence), else `unavailable`; older no-check rows never set the current status and corrupt history stays `unavailable` with no lists. Histories without a marker serialize byte-identically. Additive omit-empty `completeness` (0308/0347/0348): overall emit stop has `scope: "overall"` + `stage` slug; a history-only 0308 copy omits `scope`. `--timeout` is the **overall review emit** budget (default 25s; `0` disables; `hotspots` list/explain `--timeout` is overall emit, 0349; unscoped `audit` `--timeout` is overall emit, 0350). Token `review stopped: overall budget` is stderr-only on overall budget stop. Does **not** rewrite `latest-impact.json`. Human path stays 2–4 lines when `honestyNotes` is empty and no saved run of the current commit is on record. It gains one extra line per note (the note text alone), and one line, `Saved verification of this commit: ...`, that names each run in `items` and `noChecks` with what it covered. Each `verifyHistory` item in `items` and `historical`, and each item in `noChecks` and `historicalNoChecks`, carries omit-empty `coverage` `{scope, baseRef?, baseCommit?}`; see "What a saved verification covered". `ciEvidence.status` says only that a run of this commit is on record: it is `ok` for a failed run too, and says nothing about what the run covered. CLI-only. Not `scan --pr`. Not change-context. Both arrays are the same short rows (`txId`, one-line `summary`, `category`, `committedAt`, omit-empty `overlappingPaths`); no `reason`, signature, or public key; rank token `substantive-path-overlap` when the lookup ran; omit-empty omitted counts, mention-omitted counts, and partial; `--include-mentions` appends `mentionOnly` rows after path hits; `schemaVersion` stays 1. |
 | `ledger search --json` | yes | yes | **Bare array** of ledger entries (0213 freeze; not a `schemaVersion` object). Additive omit-empty item keys `reason_kind` (`"trailer"` only) and `risk_source` (`category` \| `explicit`). Does not rename `reason` / `related_tickets` / `risk`. Human table has no Reason column. |
 | `ledger audit --json` | yes | yes | Object `{exact, related}` camelCase items. Additive omit-empty `reasonKind` / `riskSource` / `matchBasis` (`entity` \| `changed_files` on exact; `directory` on related). File-path exact unions entity-string matches with `changed_files.path` equality. |
-| `ledger graph --json` | yes | no (truncate on stderr when completeness present) | Object `{exact, derived, heuristic}` (no `schemaVersion`). Additive omit-empty `completeness` `{stop: "cap", maxDepth, maxNodes}` only when assemble hid a further hop or node. `--compact` refused with `--json`. Truncation warning is stderr. Human assemble-empty buckets name the reason and `ledgerful ledger audit <entity>` (0426); `--layer` hide stays `None.`. JSON keys stay the three arrays + omit-empty `completeness` (no `entity` / `emptyReason` / `next`). |
+| `ledger graph --json` | yes | no (truncate on stderr when completeness present) | Object `{exact, derived, heuristic}` (no `schemaVersion`). Additive omit-empty `completeness` `{stop: "cap", maxDepth, maxNodes}` only when assemble hid a further hop or node. `--compact` refused with `--json`. Truncation warning is stderr. **0876:** `exact` also holds the decision that the transaction made: `category: "adr"`, `relation: "inv_governs"`, `attribution_source: "knowledge_graph"`; not where the ledger entry is gone. Human assemble-empty buckets name the reason and `ledgerful ledger audit <entity>` (0426); `--layer` hide stays `None.`. JSON keys stay the three arrays + omit-empty `completeness` (no `entity` / `emptyReason` / `next`). |
 | `ledger adr list --json` | yes (0320) | yes | schemaVersion 1 object `kind: "ledgerAdr"`; `items[].id` is JSON number (`ledger_entries.id`), which no command takes; pass `items[].txId` to `update-status`, `link` and `review` (0873). Omit-empty `supersedes` / `supersededBy`. Not a bare array. |
 | `ledger adr export` | no (writes MADR files) | yes (human SUCCESS on stdout) | Default dest `docs/adr`; files stamp lifecycle Status (proposed..superseded) and Change type (Display: CREATE..DELETE); no `--json`. |
 | `ledger export-provenance` | no `--json` (always JSON array) | no (truncate on stderr) | **Bare array** of `LedgerEntry` (oldest first). `--limit`/`--offset` page that array; `truncated: offset=… limit=… total=…` on stderr when more rows remain. Do not wrap in `schemaVersion`. |
@@ -333,6 +333,8 @@ They do **not** write `latest-verify.json`.
 | `verify --json --dry-run` | `verifyDryRun` (`executed: false`, no `ok`) |
 | `verify --json --health` | `verifyHealth` (`ok` = tools only) |
 | `verify --json --signatures` / `--chain` / `--against-export` | `verifySignatures` |
+
+`verifyHealth.runner.selected` is `cargoTest` or `nextest` where the project has Rust, and `none` where it has not (0876); `nextestAvailable` and `preferNextest` are given either way. The text of `verify --health` prints its `Runner:` line only for a project with Rust.
 
 `verifyDryRun` also carries the optional `selectionEvidence` packet (0600), the same shape as on executed `verify --json`; see the `selectionEvidence` section under `verify --json` schema (v1) below. Every step in it reads `planned`.
 
@@ -2261,6 +2263,13 @@ the tables whole, so it can find damage that the other commands do not. The MCP 
 `unaudited_drift` and `unaudited_file_count` are `null` when they could not be read, and
 so is `ledger.unauditedDrift` of `session --json`.
 
+**A newer database (0876):** where such a table is missing or damaged and a newer
+Ledgerful upgraded the database, the advice is not the one for a damaged
+database: `nextActions` of `change-context` and `help` of `ledger_status` hold
+`This project's database was upgraded by a newer Ledgerful ...`, with the advice
+to update or to run the newer one. `ledger status` gives the same text as its
+help, with the exit codes unchanged.
+
 When `ledger.db` or `ledger.cozo` is damaged, `nextActions` is one entry with the
 advice that `doctor` gives, not commands to run as they stand (0867).
 
@@ -2541,16 +2550,18 @@ A route or data model of a changed file is a reason only when the change touches
 it. The extractors of the index run on the previous and the current text of the
 file (Rust, TypeScript `.ts`, `.tsx`, `.mts` and `.cts`, Python and Go).
 
-- `Public API route change: {method} {path}` means the route is new or
-  different, or a function that its registration names is not proven unchanged:
+- `Public API route added: {method} {path}` means the previous version had no
+  route of this method and path (0876; before, it read `route change`).
+  Where no comparison is possible (see below), a new route reads `route change`
+  like any other. `Public API route change: {method} {path}` means the route is different, or a function that its registration names is not proven unchanged:
   the handler, middleware, or a name in a decorator, an attribute or the
   parameters of a Python handler. The one in the same file decides, else one of
   that name in another changed file. Names are taken as words, so a word in a
   string or comment can count. A layer or an inline `nest` prefix that the
   router expression of Rust puts on the route counts when it is added, removed
   or edited. `Public API removal: {method} {path}` means the previous version
-  had it and the current one does not. A changed method or path gives both
-  lines.
+  had it and the current one does not. A changed method or path gives a
+  `removal` line and a `route added` line.
 - `Data model changed: {name} ({kind})` means the model is new or different, or
   its struct, enum, class, interface or type declaration is not proven
   unchanged. `Data model removed: {name} ({kind})` means it is gone.

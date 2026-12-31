@@ -84,7 +84,7 @@ pub fn build_change_context(
 
     let mut doctor = read_doctor_section(layout);
     let (ledger, ledger_warnings) = read_ledger_section_with_warnings(layout, storage, &config);
-    let damage_advice = crate::state::damaged_database::unreadable_ledger_table(
+    let damage_advice = crate::state::damaged_database::ledger_table_advice(
         storage.get_connection(),
         layout.state_subdir().as_std_path(),
         if ledger.pending_count.is_none() {
@@ -92,8 +92,7 @@ pub fn build_change_context(
         } else {
             Look::FirstRow
         },
-    )
-    .map(|(_, advice)| advice);
+    );
     if damage_advice.is_some() || ledger.pending_count.is_none() {
         doctor.distrust();
     }

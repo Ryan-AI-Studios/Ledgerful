@@ -276,6 +276,31 @@ pub(super) fn assemble_ledger_graph(
         }
     }
 
+    // 5. The decision that this transaction made (0876). Its edge points at the
+    // transaction, so the outgoing edges do not hold it. The graph can keep the
+    // node after its ledger entry is gone, so the ledger is asked too. It comes
+    // after the fallbacks, which it must not suppress, and is not traversed.
+    if db
+        .is_decision(full_id)
+        .map_err(|e| miette::miette!("{}", e))?
+        && let Ok(edges) = query_incoming_edges(cozo, &tx_urn, &layout.root)
+    {
+        let adr_urn = crate::platform::urn::build_urn(NodeKind::Adr, full_id);
+        for (source_urn, label, category, relation) in edges {
+            if source_urn == adr_urn && relation == "governs" && visited.insert(source_urn.clone())
+            {
+                exact_relations.push(GraphRelation {
+                    entity_id: source_urn,
+                    label,
+                    category,
+                    relation: format!("inv_{relation}"),
+                    exactness: "exact".to_string(),
+                    attribution_source: "knowledge_graph".to_string(),
+                });
+            }
+        }
+    }
+
     // BFS Neighborhood Traversal (Derived Relationships)
     let max_depth = 2;
     let max_nodes = 150;

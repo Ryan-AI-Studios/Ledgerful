@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** `verify --health` names a test runner only in a project with Rust; elsewhere the `Runner:` line is left out and `runner.selected` is `none`. Details in `docs/breaking.md` (0876).
+
+**Breaking:** on a database of a newer Ledgerful with a missing table, `ledger status`, `change-context` and the MCP tools say that it is newer. `change-context` and the MCP tools no longer advise to move `ledger.db` away there. Details in `docs/breaking.md` (0876).
+
+**Breaking:** a new route reads `Public API route added: ...` in `riskReasons`, not `Public API route change: ...`. Details in `docs/breaking.md` (0876).
+
+`ledger graph <transaction>` now shows the decision that the transaction made (0876).
+
 **Breaking:** `riskReasons` now names a changed, removed or added `main` or route handler as `Entry point ...` or `Handler ...`, in place of its `Public symbol` or `Internal symbol` line. Before, these reasons never came. A private one that is edited or removed now has a reason, so `riskLevel` can be higher: medium for an edit, medium or high for a removal. `entrypointKind` of such a symbol is no longer `null`. Details in `docs/breaking.md` (0875).
 
 **Breaking:** `scan --impact` and `impact` as text list the risk reasons under `Risk reasons:`, the first eight and the number of the rest. `change-context` now sets `flowCapped` when its sample of routes is cut, and the text no longer calls `impact --json` the full list of routes where it is cut too (0875).

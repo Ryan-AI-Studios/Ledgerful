@@ -3633,6 +3633,29 @@ to = "ui"
                 );
             }
 
+            // A newer database with the same hole is not called damaged (0876).
+            {
+                let conn = rusqlite::Connection::open(&db).expect("open");
+                conn.pragma_update(None, "user_version", 100_000)
+                    .expect("raise version");
+            }
+            {
+                const NEWER: &str = "upgraded by a newer Ledgerful";
+                let mut session = spawn_session(&root);
+                session.initialize();
+                let status =
+                    assert_structured_success(&session.call_tool("ledger_status", json!({})));
+                assert!(
+                    status["help"].as_str().is_some_and(|h| h.contains(NEWER)),
+                    "{status}"
+                );
+                let packet =
+                    assert_structured_success(&session.call_tool("change_context", json!({})));
+                let actions = packet["nextActions"].to_string();
+                assert!(actions.contains(NEWER), "{packet}");
+                assert!(!actions.contains(ADVICE), "{packet}");
+            }
+
             // The whole file is blanked: neither tool opens it.
             for suffix in ["-wal", "-shm"] {
                 let _ = std::fs::remove_file(db.with_file_name(format!("ledger.db{suffix}")));

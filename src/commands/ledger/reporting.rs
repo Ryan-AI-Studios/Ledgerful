@@ -5,7 +5,7 @@ use crate::commands::hook_sidecar::{
 };
 use crate::ledger::*;
 use crate::state::StateError;
-use crate::state::damaged_database::{Look, damaged_database_help, unreadable_ledger_table};
+use crate::state::damaged_database::{Look, damaged_database_help, ledger_table_advice};
 use crate::state::storage::StorageManager;
 use crate::util::clock::{Clock, SystemClock};
 use chrono::{DateTime, Utc};
@@ -278,8 +278,8 @@ fn blocked_exit_code(pending_count: usize, unaudited_count: usize, by_gate: bool
 }
 
 /// The advice of `doctor` for a ledger table that is missing or cannot be read
-/// (0874). A database of another schema version keeps its own message: an older
-/// one does not open here, and a newer one opens but is left out.
+/// (0874). An older database keeps its own message, as it does not open here. A
+/// newer one opens, and gets the text for a newer database in this place (0876).
 fn unreadable_table_advice() -> Option<String> {
     let layout = get_layout().ok()?;
     let storage = StorageManager::open_read_only_sqlite_only(&layout).ok()?;
@@ -287,15 +287,14 @@ fn unreadable_table_advice() -> Option<String> {
         .get_connection()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .ok()?;
-    if usize::try_from(version).ok()? != crate::state::migrations::get_migrations_count() {
+    if usize::try_from(version).ok()? < crate::state::migrations::get_migrations_count() {
         return None;
     }
-    unreadable_ledger_table(
+    ledger_table_advice(
         storage.get_connection(),
         layout.state_subdir().as_std_path(),
         Look::Whole,
     )
-    .map(|(_, advice)| advice)
 }
 
 pub fn execute_ledger_status(opts: LedgerStatusOpts) -> Result<()> {

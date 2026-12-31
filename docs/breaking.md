@@ -18,6 +18,12 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Health runner, newer database and added routes (0876)
+
+- `verify --health` prints no `Runner:` line for a project without Rust, and `runner.selected` of `verify --health --json` is `none` there. Before, both named `cargo test` or nextest. A script that reads `selected` must accept `none`. `nextestAvailable` and `preferNextest` are unchanged.
+- Where a ledger table is missing or cannot be read in a database that a newer Ledgerful upgraded, `ledger status`, `change-context` and the MCP tools `ledger_status` and `change_context` give the text for a newer database. Before, `ledger status` printed only `no such table`, and the others gave the advice for a damaged database. Exit codes are unchanged.
+- A route that the previous version of the files did not have now reads `Public API route added: {method} {path}` in `riskReasons`, not `Public API route change: ...`. A script that matches the old line must also match the new one. The level is unchanged (low).
+
 ### Entry points, handlers and reasons in text (0875)
 
 - `riskReasons` now holds `Entry point changed|removed|added: {name}` and `Handler changed|removed|added: {name}`. For a public or `pub(crate)` function the line takes the place of `Public symbol ...` or `Internal symbol ...` of the same function, at the same level. A script that matches `Public symbol modified: {name}` must also match the new kinds.

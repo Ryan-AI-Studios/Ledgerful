@@ -767,3 +767,84 @@ fn graph_json_completeness_when_depth_capped() {
         "depth-capped JSON must write cap stderr: {stderr}"
     );
 }
+
+/// 0876: the edge of a decision points at its transaction, so it is read too.
+#[test]
+#[allow(non_snake_case)]
+fn ledger_graph_shows_the_decision_of_the_transaction__slow() {
+    let tmp = tempdir().unwrap();
+    let root = crate::common::nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.py"), "def a():\n    return 1\n").unwrap();
+    fs::write(root.join(".gitignore"), ".ledgerful/\n").unwrap();
+    crate::common::git_add_and_commit(&root, "init");
+
+    let home = tmp.path().display().to_string();
+    let env = [
+        ("LEDGERFUL_NON_INTERACTIVE", "1"),
+        ("HOME", home.as_str()),
+        ("USERPROFILE", home.as_str()),
+    ];
+    let run = |args: &[&str]| {
+        let (stdout, stderr, code) = crate::common::run_cli_env(&root, args, &env);
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        stdout
+    };
+    let record = |category: &str| {
+        let body = format!("def a():\n    return 1\n\n\ndef {category}():\n    return 2\n");
+        let started = run(&["ledger", "start", "src/a.py", "-c", category, "-m", "work"]);
+        let tx_id = started
+            .split("Transaction started: ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("transaction id")
+            .to_string();
+        fs::write(root.join("src/a.py"), body).unwrap();
+        run(&[
+            "ledger",
+            "commit",
+            &tx_id,
+            "--summary",
+            "Use queues for jobs",
+            "--reason",
+            "Decouple producers",
+        ]);
+        tx_id
+    };
+    let decisions = |tx_id: &str| {
+        let out = run(&["ledger", "graph", tx_id, "--json"]);
+        let graph: serde_json::Value = serde_json::from_str(&out).expect("json");
+        ["exact", "derived", "heuristic"]
+            .iter()
+            .flat_map(|bucket| graph[*bucket].as_array().expect("bucket").clone())
+            .filter(|relation| relation["category"] == "adr")
+            .collect::<Vec<_>>()
+    };
+
+    run(&["init"]);
+    let decision = record("ARCHITECTURE");
+    let other = record("FEATURE");
+    run(&["index", "--analyze-graph"]);
+
+    let found = decisions(&decision);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0]["entity_id"],
+        format!("urn:ledgerful:adr:{decision}")
+    );
+    assert_eq!(found[0]["relation"], "inv_governs");
+    assert_eq!(found[0]["exactness"], "exact");
+    assert!(decisions(&other).is_empty());
+
+    // The graph still holds the node of a decision whose entry is gone.
+    let db = rusqlite::Connection::open(root.join(".ledgerful/state/ledger.db")).expect("open");
+    db.execute_batch("PRAGMA foreign_keys = OFF;")
+        .expect("keys");
+    let removed = db
+        .execute("DELETE FROM ledger_entries WHERE tx_id = ?1", [&decision])
+        .expect("delete entry");
+    assert_eq!(removed, 1);
+    drop(db);
+    assert!(decisions(&decision).is_empty());
+}

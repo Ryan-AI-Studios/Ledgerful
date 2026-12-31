@@ -9,6 +9,7 @@ use crate::common::{git_add_and_commit, nested_repo_root, run_cli_env, setup_git
 
 const NO_PLANNER: &str = "this project is none of these";
 const DAMAGE_ADVICE: &str = "The project database is damaged";
+const NEWER_DATABASE: &str = "This project's database was upgraded";
 
 fn run_env(root: &Path, args: &[&str], extra: &[(&str, &str)]) -> (String, String, i32) {
     let home = root
@@ -219,6 +220,10 @@ fn ledger_status_advises_on_a_missing_table__slow() {
     );
     assert_eq!(code, 3, "{stderr}");
 
+    let (stdout, stderr, code) = run(&root, &["change-context", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(DAMAGE_ADVICE), "{stdout}");
+
     // Another schema version keeps its own message.
     ledger_db(&root)
         .pragma_update(None, "user_version", 100_000)
@@ -226,6 +231,19 @@ fn ledger_status_advises_on_a_missing_table__slow() {
     let (_, stderr, code) = run(&root, &["ledger", "status", "--compact"]);
     assert_eq!(code, 1, "{stderr}");
     assert!(!stderr.contains(DAMAGE_ADVICE), "{stderr}");
+    // 0876: a newer one is said to be newer, with the same codes.
+    assert!(stderr.contains("no such table"), "{stderr}");
+    assert!(stderr.contains(NEWER_DATABASE), "{stderr}");
+    let (_, stderr, code) = run_env(
+        &root,
+        &["ledger", "status", "--compact", "--exit-code"],
+        &[("LEDGERFUL_LEDGER_GATE", "1")],
+    );
+    assert_eq!(code, 3, "{stderr}");
+    let (stdout, stderr, code) = run(&root, &["change-context", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(NEWER_DATABASE), "{stdout}");
+    assert!(!stdout.contains(DAMAGE_ADVICE), "{stdout}");
 }
 
 #[test]

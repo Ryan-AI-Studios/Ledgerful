@@ -1690,3 +1690,54 @@ timeout_secs = 30
         result.err()
     );
 }
+
+/// 0876: a test runner is named only for a project that has Rust.
+#[test]
+#[allow(non_snake_case)]
+fn verify_health_names_a_runner_only_for_rust__slow() {
+    let cases: [(&[(&str, &str)], bool); 2] = [
+        (&[("Gemfile", "gem \"rspec\"\n")], false),
+        (
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", "\n"),
+            ],
+            true,
+        ),
+    ];
+    for (files, rust) in cases {
+        let tmp = tempdir().unwrap();
+        let root = nested_repo_root(tmp.path());
+        setup_git_repo(&root);
+        for (path, content) in files {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+        git_add_and_commit(&root, "init");
+        let run = |args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_ledgerful"))
+                .args(args)
+                .current_dir(&root)
+                .env("LEDGERFUL_NON_INTERACTIVE", "1")
+                .env("HOME", tmp.path())
+                .env("USERPROFILE", tmp.path())
+                .output()
+                .expect("spawn ledgerful");
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+
+        run(&["init"]);
+        let text = run(&["verify", "--health"]);
+        assert!(text.contains("Checking ledger state"), "{text}");
+        assert_eq!(text.contains("Runner:"), rust, "{text}");
+
+        let json = run(&["verify", "--health", "--json"]);
+        let value: serde_json::Value = serde_json::from_str(json.trim()).expect("health JSON");
+        assert_eq!(value["runner"]["selected"] != "none", rust, "{json}");
+        assert!(value["runner"]["nextestAvailable"].is_boolean(), "{json}");
+    }
+}

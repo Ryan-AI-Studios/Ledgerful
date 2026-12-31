@@ -160,7 +160,7 @@ pub(super) fn handle_ledger_status(_params: Value) -> Value {
     } else {
         Look::FirstRow
     };
-    if let Some((_, advice)) = crate::state::damaged_database::unreadable_ledger_table(
+    if let Some(advice) = crate::state::damaged_database::ledger_table_advice(
         storage.get_connection(),
         state.as_std_path(),
         look,

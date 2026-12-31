@@ -2666,6 +2666,7 @@ fn risk_reason_kinds_have_their_rank() {
             2,
         ),
         ("Public API route change: GET /a", 2),
+        ("Public API route added: GET /a", 2),
         ("Internal symbol removed: a", 3),
         ("Internal symbol deleted: a", 3),
         ("Internal symbol added: a", 3),

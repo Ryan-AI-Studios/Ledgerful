@@ -5,9 +5,12 @@
 //! given only when the file itself fails a check that writes nothing to the
 //! database and creates no file beside it. Nothing is repaired here.
 
+use crate::state::StateError;
 use crate::state::layout::get_layout_or_cwd_if_not_git;
-use miette::{IntoDiagnostic, Result, miette};
+use crate::state::migrations::get_migrations_count;
+use miette::{Diagnostic, IntoDiagnostic, Result, miette};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite_migration::MigrationDefinitionError;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -76,6 +79,39 @@ pub(crate) fn unreadable_ledger_table(
         .find(|table| table_fails(conn, table, look))?;
     let db = absolute(&state.join("ledger.db"));
     Some((table, help_text(&db, newest_backup(&db).as_deref())))
+}
+
+/// The advice of [`unreadable_ledger_table`] as a command gives it. Where a
+/// newer Ledgerful upgraded the database, that is said in its place: the newer
+/// release may have removed or moved the table (0876).
+pub(crate) fn ledger_table_advice(conn: &Connection, state: &Path, look: Look) -> Option<String> {
+    let (_, damage) = unreadable_ledger_table(conn, state, look)?;
+    Some(newer_database_text(conn).unwrap_or(damage))
+}
+
+/// The message and help of [`StateError::SchemaTooNew`], for a database that
+/// still opens read-only.
+fn newer_database_text(conn: &Connection) -> Option<String> {
+    let found: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .ok()?;
+    let found = usize::try_from(found).ok()?;
+    let supported = get_migrations_count();
+    if found <= supported {
+        return None;
+    }
+    let error = StateError::SchemaTooNew {
+        found,
+        supported,
+        source: rusqlite_migration::Error::MigrationDefinition(
+            MigrationDefinitionError::DatabaseTooFarAhead,
+        ),
+    };
+    let text = match error.help() {
+        Some(help) => format!("{error} {help}"),
+        None => error.to_string(),
+    };
+    Some(text)
 }
 
 /// Missing, or damaged. A busy or locked database proves neither.
@@ -534,6 +570,37 @@ mod tests {
         let (table, advice) = unreadable(tmp.path()).expect("a finding");
         assert_eq!(table, "ledger_recovery_manifest");
         assert!(advice.contains("database is damaged"), "{advice}");
+    }
+
+    #[test]
+    fn a_newer_database_with_a_missing_table_is_not_called_damaged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = ledger_database(tmp.path());
+        let conn = Connection::open(&db).expect("open");
+        let advice = || ledger_table_advice(&conn, tmp.path(), Look::Whole);
+        let newer = crate::state::migrations::get_migrations_count() + 1;
+        let raise = || {
+            conn.pragma_update(None, "user_version", newer as i64)
+                .expect("raise version");
+        };
+
+        conn.execute_batch("DROP TABLE ledger_recovery_manifest;")
+            .expect("drop");
+        let damaged = advice().expect("advice");
+        assert!(damaged.contains("database is damaged"), "{damaged}");
+
+        raise();
+        let text = advice().expect("advice");
+        assert!(text.contains("upgraded by a newer Ledgerful"), "{text}");
+        assert!(text.contains("Update this Ledgerful"), "{text}");
+        assert!(!text.contains("damaged"), "{text}");
+
+        // With every table there, there is nothing to say.
+        let sound = tempfile::tempdir().expect("tempdir");
+        let conn = Connection::open(ledger_database(sound.path())).expect("open");
+        conn.pragma_update(None, "user_version", newer as i64)
+            .expect("raise version");
+        assert_eq!(ledger_table_advice(&conn, sound.path(), Look::Whole), None);
     }
 
     #[test]
