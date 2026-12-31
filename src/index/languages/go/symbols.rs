@@ -625,8 +625,8 @@ func pair() (int, int) {
                 ("two", "Variable", false),
             ]
         );
-        // Each row says what it declares.
-        for name in ["A", "C", "Gen", "Five", "One", "Three"] {
+        // Each row whose type can be known says it; a plain number has none.
+        for name in ["A", "C", "Gen", "Five", "Four"] {
             let symbol = symbols.iter().find(|s| s.name == name).expect(name);
             assert!(symbol.metadata.contains_key(META_GO), "{name}");
         }
