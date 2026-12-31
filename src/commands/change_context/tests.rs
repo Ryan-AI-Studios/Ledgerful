@@ -266,7 +266,7 @@ fn read_set_lists_partners_only_in_room_that_is_left() {
 #[test]
 fn read_set_says_why_for_each_dependent() {
     use crate::impact::enrichment::edge_confidence::ConfidenceClass;
-    use crate::impact::packet::{BlastEdge, GoneImport, GoneName};
+    use crate::impact::packet::{BlastEdge, GoneImport, GoneName, OutsideUse};
 
     let call = |used_by: &str, symbol: &str, line: Option<u32>| BlastEdge {
         hop: 1,
@@ -284,6 +284,11 @@ fn read_set_says_why_for_each_dependent() {
         from_line: line,
         to_edited: symbol == "edited",
     };
+    let block = OutsideUse {
+        symbol: "edited".into(),
+        line: Some(4),
+        more: 2,
+    };
     let mut impact = base_packet(vec![make_changed("src/a.rs")]);
     impact.blast_radius = Some(BlastRadius {
         // `early` sorts first, but its callee was not edited.
@@ -291,7 +296,12 @@ fn read_set_says_why_for_each_dependent() {
             call("early", "kept", Some(1)),
             call("late", "edited", Some(9)),
         ],
-        must_touch_files: vec!["src/user.rs".into(), "src/uses.rs".into()],
+        must_touch_files: vec![
+            "src/user.rs".into(),
+            "src/uses.rs".into(),
+            "tests/block.rs".into(),
+        ],
+        outside_uses: [("tests/block.rs".to_string(), block)].into(),
         ..Default::default()
     });
     impact.change_basis.gone_imports = vec![GoneImport {
@@ -341,6 +351,16 @@ fn read_set_says_why_for_each_dependent() {
                     "link": "RESOLVED",
                     "hop": 1,
                     "more": 1,
+                })
+            ),
+            (
+                "tests/block.rs",
+                serde_json::json!({
+                    "symbol": "edited",
+                    "line": 4,
+                    "link": "RESOLVED",
+                    "hop": 1,
+                    "more": 2,
                 })
             ),
             // No edge names it.

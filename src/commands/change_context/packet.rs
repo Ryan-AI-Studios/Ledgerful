@@ -194,10 +194,11 @@ pub struct ReadSetWhy {
     /// The symbol that is used, or the name that is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
-    /// The symbol of this file that uses it (`blast`).
+    /// The symbol of this file that uses it (`blast`). Omitted for a use outside
+    /// any function.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_by: Option<String>,
-    /// First line of `used_by`.
+    /// First line of `used_by`; without one, the line of the use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     /// Confidence class of the call (`blast`).

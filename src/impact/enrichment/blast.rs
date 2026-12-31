@@ -10,8 +10,8 @@ use crate::impact::enrichment::edge_confidence::{
 };
 use crate::impact::enrichment::removed_callers::{REMOVED_EVIDENCE, RemovedCallers};
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
-    SymbolChange, TestCoverage, primary_changes,
+    BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, OutsideUse,
+    StructuralCoupling, SymbolChange, TestCoverage, primary_changes,
 };
 use crate::index::resolve::{Family, c_definitions, file_family};
 use crate::index::symbols::{META_IN_TESTS, Symbol};
@@ -566,6 +566,7 @@ struct FileUseOf {
     callee_id: i64,
     callee_name: String,
     file: String,
+    line: Option<u32>,
 }
 
 fn query_file_uses_of(conn: &Connection, callee_ids: &[i64]) -> Result<Vec<FileUseOf>> {
@@ -574,7 +575,7 @@ fn query_file_uses_of(conn: &Connection, callee_ids: &[i64]) -> Result<Vec<FileU
     }
     let placeholders = vec!["?"; callee_ids.len()].join(", ");
     let sql = format!(
-        "SELECT u.callee_symbol_id, {callee}, pf.file_path
+        "SELECT u.callee_symbol_id, {callee}, pf.file_path, u.line
          FROM file_uses u
          JOIN project_symbols ps_callee ON ps_callee.id = u.callee_symbol_id
          JOIN project_files pf ON pf.id = u.file_id
@@ -588,6 +589,7 @@ fn query_file_uses_of(conn: &Connection, callee_ids: &[i64]) -> Result<Vec<FileU
             callee_id: row.get(0)?,
             callee_name: row.get(1)?,
             file: normalize_path(&row.get::<_, String>(2)?),
+            line: u32::try_from(row.get::<_, i64>(3)?).ok(),
         })
     })
     .into_diagnostic()?
@@ -708,6 +710,7 @@ pub(crate) fn compute_blast_with_removed(
         honesty_notes: Vec::new(),
         confidence_summary: EdgeConfidenceSummary::default(),
         priority_files: BTreeSet::new(),
+        outside_uses: BTreeMap::new(),
     };
 
     if seeds.is_empty() && removed.ids.is_empty() {
@@ -920,6 +923,18 @@ pub(crate) fn compute_blast_with_removed(
     }
     for (file, edited) in using {
         files.insert(file.to_string());
+        let uses: Vec<&FileUseOf> = file_uses.iter().filter(|used| used.file == file).collect();
+        let first = uses
+            .iter()
+            .min_by_key(|used| (!edited_ids.contains(&used.callee_id), used.line));
+        if let Some(first) = first {
+            let used = OutsideUse {
+                symbol: first.callee_name.clone(),
+                line: first.line,
+                more: uses.len().saturating_sub(1),
+            };
+            result.outside_uses.insert(file.to_string(), used);
+        }
         if compared && edited {
             result.priority_files.insert(file.to_string());
         }

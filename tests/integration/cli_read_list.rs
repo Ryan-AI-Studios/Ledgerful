@@ -122,6 +122,28 @@ fn a_caller_keeps_its_place_and_says_why__slow() {
 
 #[test]
 #[allow(non_snake_case)]
+fn a_test_block_says_which_symbol_it_uses__slow() {
+    let price = "export function price(n) {\n  return n;\n}\n";
+    let test =
+        "import { price } from '../src/price.js';\n\ntest('price', () => {\n  price(1);\n});\n";
+    let (_tmp, root) = changed_project(
+        &[("src/price.js", price), ("test/price.test.js", test)],
+        &[(
+            "src/price.js",
+            Some(&price.replace("return n", "return n + 1")),
+        )],
+    );
+
+    let report = context(&root, &[]);
+    assert_eq!(
+        entry(&report, "test/price.test.js")["why"],
+        json!({"symbol": "price", "line": 4, "link": "RESOLVED", "hop": 1}),
+        "{report:#}"
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn an_importer_of_what_is_gone_says_what_it_imports__slow() {
     let (_tmp, root) = changed_project(
         &[

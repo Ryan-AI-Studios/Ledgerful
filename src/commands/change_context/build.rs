@@ -10,6 +10,7 @@ use crate::impact::budget::is_overall_stop;
 use crate::impact::enrichment::blast::{JAVA_CALLERS_UNKNOWN_NOTE, SeedLookup};
 use crate::impact::enrichment::change_hints::LinkCount;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
+use crate::impact::enrichment::edge_confidence::ConfidenceClass;
 use crate::impact::packet::{ImpactPacket, RiskLevel, RiskReason, SymbolChange, primary_changes};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::damaged_database::Look;
@@ -730,15 +731,28 @@ pub(crate) fn build_read_set(
         let links = blast.file_links();
         for path in blast.read_order() {
             if seen.insert(path.clone()) {
-                let why = links.get(&path).map(|link| ReadSetWhy {
-                    symbol: Some(link.edge.to_symbol.clone()),
-                    used_by: Some(link.edge.from_symbol.clone()),
-                    line: link.edge.from_line,
-                    link: Some(link.edge.confidence_class),
-                    hop: Some(link.edge.hop),
-                    written: None,
-                    more: link.more,
-                });
+                let link = links.get(&path);
+                let called = link.is_some_and(|l| l.edge.hop == 1 && l.edge.is_sure());
+                let why = match blast.outside_uses.get(&path) {
+                    Some(used) if !called => Some(ReadSetWhy {
+                        symbol: Some(used.symbol.clone()),
+                        line: used.line,
+                        // Only sure uses are stored.
+                        link: Some(ConfidenceClass::Resolved),
+                        hop: Some(1),
+                        more: used.more,
+                        ..Default::default()
+                    }),
+                    _ => link.map(|link| ReadSetWhy {
+                        symbol: Some(link.edge.to_symbol.clone()),
+                        used_by: Some(link.edge.from_symbol.clone()),
+                        line: link.edge.from_line,
+                        link: Some(link.edge.confidence_class),
+                        hop: Some(link.edge.hop),
+                        written: None,
+                        more: link.more,
+                    }),
+                };
                 dependents.push(entry(path, "blast", 2, why));
             }
         }

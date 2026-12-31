@@ -167,6 +167,7 @@ fn test_schema_stability_golden() {
                 ..Default::default()
             },
             priority_files: Default::default(),
+            outside_uses: Default::default(),
         }),
         centrality_risks: vec![CentralityRisk {
             symbol_name: "main".to_string(),

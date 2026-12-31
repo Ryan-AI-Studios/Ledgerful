@@ -47,7 +47,7 @@ pub struct BlastEdge {
 
 impl BlastEdge {
     /// Whether the call is bound to one symbol.
-    fn is_sure(&self) -> bool {
+    pub(crate) fn is_sure(&self) -> bool {
         matches!(
             self.confidence_class,
             ConfidenceClass::ScipBound | ConfidenceClass::Resolved
@@ -92,6 +92,17 @@ pub(crate) struct FileLink<'a> {
     pub more: usize,
 }
 
+/// How a file uses a symbol outside any function, such as in a test block. No
+/// symbol is the caller, so it is no edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsideUse {
+    pub symbol: String,
+    /// The line of the use itself.
+    pub line: Option<u32>,
+    /// Further symbols that the file uses so.
+    pub more: usize,
+}
+
 /// Smaller is stronger: a direct call of a changed symbol, a sure link, a lower
 /// hop. The names make the choice the same in every run.
 fn link_strength(edge: &BlastEdge) -> impl Ord + '_ {
@@ -131,6 +142,10 @@ pub struct BlastRadius {
     /// compared. Lives for one run only.
     #[serde(skip)]
     pub priority_files: BTreeSet<String>,
+    /// The files that use a seed outside any function, each with one use, of an
+    /// edited symbol when there is one. Lives for one run only.
+    #[serde(skip)]
+    pub outside_uses: BTreeMap<String, OutsideUse>,
 }
 
 impl BlastRadius {
@@ -161,9 +176,9 @@ impl BlastRadius {
     /// `must_touch_files` in the order to read them: `priority_files` first,
     /// then sure links before others, then the lower hop, then the path.
     ///
-    /// A file without an edge, such as one that uses a symbol outside any
-    /// function, counts as a sure direct user when it is one of
-    /// `priority_files`, and goes last otherwise.
+    /// A use outside any function is stored only when it is sure, so it counts
+    /// as a sure direct one. Any other file without an edge does so when it is
+    /// one of `priority_files`, and goes last otherwise.
     pub(crate) fn read_order(&self) -> Vec<String> {
         let mut files: Vec<String> = self
             .must_touch_files
@@ -177,6 +192,7 @@ impl BlastRadius {
         files.sort_by_key(|path| {
             let priority = self.priority_files.contains(path);
             let (sure, hop) = match links.get(path) {
+                _ if self.outside_uses.contains_key(path) => (true, 1),
                 Some(link) => (link.edge.is_sure(), link.edge.hop),
                 None if priority => (true, 1),
                 None => (false, u32::MAX),
@@ -252,12 +268,19 @@ mod tests {
         ];
         let mut files: Vec<String> = edges.iter().map(|e| e.from_file.clone()).collect();
         files.push("src/0_no_edge.rs".into());
+        files.push("tests/outside.rs".into());
+        let used = OutsideUse {
+            symbol: "used".into(),
+            line: Some(7),
+            more: 0,
+        };
         let radius = BlastRadius {
             edges,
             must_touch_files: files,
             priority_files: ["src/d_changed_unsure.rs", "src/e_changed.rs"]
                 .map(String::from)
                 .into(),
+            outside_uses: [("tests/outside.rs".to_string(), used)].into(),
             ..Default::default()
         };
         assert_eq!(
@@ -266,6 +289,7 @@ mod tests {
                 "src/e_changed.rs",
                 "src/d_changed_unsure.rs",
                 "src/c_sure.rs",
+                "tests/outside.rs",
                 "src/a_far.rs",
                 "src/b_unsure.rs",
                 "src/0_no_edge.rs",
