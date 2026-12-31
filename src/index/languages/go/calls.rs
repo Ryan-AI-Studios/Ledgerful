@@ -2,7 +2,10 @@ use super::common::{
     extract_selector_field, extract_selector_operand, find_enclosing_function, node_text,
 };
 use super::names::{GoNames, default_package_name};
-use crate::index::call_graph::{CallEdge, CallKind, GO_EVIDENCE, ResolutionStatus};
+use super::receivers::Receivers;
+use crate::index::call_graph::{
+    CallEdge, CallKind, GO_EVIDENCE, GO_RECEIVER_EVIDENCE, ResolutionStatus,
+};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
 use std::path::Path;
@@ -15,15 +18,19 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
 
     let tree = crate::index::syntax_tree::parse(&mut parser, content)?;
 
-    let names = GoNames::of(tree.root_node(), content);
+    let (names, declared) = GoNames::with_declarations(tree.root_node(), content);
+    let receivers = Receivers {
+        names: &names,
+        declared: &declared,
+        content,
+    };
 
     let mut edges = Vec::new();
     collect_go_call_edges(
         path,
         tree.root_node(),
         &mut Vec::new(),
-        content,
-        &names,
+        &receivers,
         &mut edges,
     );
 
@@ -160,12 +167,12 @@ fn value_call(node: Node, content: &str) -> Option<(String, CallKind, String)> {
 }
 
 /// The callee name, the kind and the evidence of a call.
-fn edge_parts(
-    callee: Callee,
+fn edge_parts<'t>(
+    callee: Callee<'t>,
     at: usize,
-    content: &str,
-    names: &GoNames,
+    receivers: &Receivers<'_, 't>,
 ) -> Option<(String, CallKind, String)> {
+    let (names, content) = (receivers.names, receivers.content);
     match callee {
         Callee::Name(node) => {
             let name = node_text(node, content);
@@ -181,7 +188,17 @@ fn edge_parts(
             let package = package_and_name(node, content)
                 .and_then(|_| package_mark(names, &operand, &field, at));
             let (mark, callee) = package.unwrap_or_else(|| (String::new(), field));
-            let evidence = format!("method_call:{full}{mark}");
+            let mut evidence = format!("method_call:{full}{mark}");
+            // What the method is called on, unless it is surely an import.
+            let surely_import = mark.contains(" =");
+            if !surely_import
+                && let Some(receiver) = node
+                    .child_by_field_name("operand")
+                    .and_then(|operand| receivers.stored(operand))
+            {
+                evidence.push_str(GO_RECEIVER_EVIDENCE);
+                evidence.push_str(&receiver);
+            }
             Some((callee, CallKind::MethodCall, evidence))
         }
         Callee::Generic(named, whole) => {
@@ -211,13 +228,13 @@ fn collect_go_call_edges<'t>(
     path: &Path,
     node: Node<'t>,
     above: &mut Vec<Node<'t>>,
-    content: &str,
-    names: &GoNames,
+    receivers: &Receivers<'_, 't>,
     edges: &mut Vec<CallEdge>,
 ) {
+    let content = receivers.content;
     if let Some(callee) = callee_of(node)
         && let Some((callee_name, call_kind, evidence)) =
-            edge_parts(callee, node.start_byte(), content, names)
+            edge_parts(callee, node.start_byte(), receivers)
     {
         // A selector of a value is a method call, taken as one of the package.
         let resolved = match call_kind {
@@ -247,7 +264,7 @@ fn collect_go_call_edges<'t>(
     above.push(node);
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_go_call_edges(path, child, above, content, names, edges);
+        collect_go_call_edges(path, child, above, receivers, edges);
     }
     above.pop();
 }
@@ -255,6 +272,7 @@ fn collect_go_call_edges<'t>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::call_graph::stored_evidence;
     use crate::index::languages::go::extract_symbols;
     use std::path::Path;
 
@@ -350,7 +368,7 @@ func caller(run func()) {
         let found: Vec<(&str, &str, &str)> = edges
             .iter()
             .map(|e| {
-                let evidence = e.evidence.split(GO_EVIDENCE).next().unwrap_or_default();
+                let evidence = stored_evidence(&e.evidence);
                 (e.callee_name.as_str(), e.call_kind.as_str(), evidence)
             })
             .collect();
@@ -365,6 +383,13 @@ func caller(run func()) {
             ("u.Small", "METHOD_CALL", "generic_call:u.Small"),
         ];
         assert_eq!(found, expected);
+        // The receiver stands after the imports.
+        let get = edges.iter().find(|e| e.callee_name == "Get").unwrap();
+        assert!(
+            get.evidence.contains(" #gorecv:{") && !get.evidence.contains(" #go:"),
+            "{}",
+            get.evidence
+        );
         let local = edges.iter().find(|e| e.callee_name == "local").unwrap();
         assert!(
             local.evidence.ends_with(" #go:. m/dot"),

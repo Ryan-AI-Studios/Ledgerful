@@ -788,6 +788,11 @@ impl IncrementalSyncEngine {
                 .iter()
                 .map(|(id, _, _, metadata)| (*id, Some(metadata.as_str()))),
         );
+        imports.read_go(
+            declared
+                .iter()
+                .map(|(id, _, _, metadata)| (*id, Some(metadata.as_str()))),
+        );
         let rust_facts = RustFacts::new(
             &imports,
             declared.iter().map(|(id, fid, name, metadata)| {

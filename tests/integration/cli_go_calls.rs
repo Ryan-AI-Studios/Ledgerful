@@ -162,3 +162,121 @@ fn an_incremental_index_follows_a_package_call__slow() {
     check("go.mod", "module ex.com/moved\n\ngo 1.22\n", &[]);
     check("go.mod", GO_MOD, &[LINK]);
 }
+
+const STORE: &str = r#"package store
+
+type Repo struct{}
+
+func (r *Repo) Fetch(id int) int { return id }
+
+func (r *Repo) Save(id int) int { return id }
+
+type Cache struct{}
+
+func (c *Cache) Save(id int) int { return id + 1 }
+
+type Holder struct{ S *Repo }
+
+type Loader interface {
+	Fetch(id int) int
+}
+
+type Saver interface {
+	Save(id int) int
+}
+
+func SamePkg(r *Repo) int { return r.Save(9) }
+"#;
+const OTHER: &str = "package other\n\ntype Unrelated struct{}\n\nfunc (u Unrelated) Close() {}\n";
+const RECEIVERS: &str = r#"package main
+
+import (
+	"os"
+
+	"ex.com/shop/store"
+)
+
+func uniqueParam(r *store.Repo) int { return r.Fetch(1) }
+
+func ambiguousParam(r *store.Repo) int { return r.Save(1) }
+
+func ambiguousLocal() int {
+	c := &store.Cache{}
+	return c.Save(2)
+}
+
+func viaIfaceOne(l store.Loader) int { return l.Fetch(3) }
+
+func viaIfaceTwo(s store.Saver) int { return s.Save(4) }
+
+func held(h store.Holder) int { return h.S.Save(5) }
+
+func foreign(f *os.File) { f.Close() }
+
+func main() {}
+"#;
+
+fn method_links(root: &Path) -> Vec<String> {
+    rows(
+        root,
+        "SELECT DISTINCT s.symbol_name || ' -> ' || c.qualified_name \
+         FROM structural_edges e \
+         JOIN project_symbols s ON s.id = e.caller_symbol_id \
+         JOIN project_symbols c ON c.id = e.callee_symbol_id \
+         WHERE c.symbol_name IN ('Fetch', 'Save', 'Close')",
+    )
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_go_method_call_follows_the_type_of_its_receiver__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    write(&root, ".git/info/exclude", "home/\n.ledgerful/\n");
+    write(&root, "go.mod", GO_MOD);
+    write(&root, "store/store.go", STORE);
+    write(&root, "other/other.go", OTHER);
+    write(&root, "main.go", RECEIVERS);
+    git_add_and_commit(&root, "initial");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+
+    let expected = |held: &str| {
+        let mut links = vec![
+            "SamePkg -> Repo.Save".to_string(),
+            "ambiguousLocal -> Cache.Save".to_string(),
+            "ambiguousParam -> Repo.Save".to_string(),
+            format!("held -> {held}.Save"),
+            "uniqueParam -> Repo.Fetch".to_string(),
+            "viaIfaceOne -> Loader.Fetch".to_string(),
+            "viaIfaceTwo -> Saver.Save".to_string(),
+        ];
+        links.sort();
+        links
+    };
+    assert_eq!(method_links(&root), expected("Repo"));
+
+    // Only the file of the types changes: a field gets another type.
+    write(
+        &root,
+        "store/store.go",
+        &STORE.replace("S *Repo }", "S *Cache }"),
+    );
+    ledgerful(&root, &["index", "--incremental"]);
+    assert_eq!(method_links(&root), expected("Cache"), "incremental");
+    ledgerful(&root, &["index", "--analyze-graph"]);
+    assert_eq!(method_links(&root), expected("Cache"), "full");
+
+    // An index of before the facts reads the Go files again.
+    let conn = rusqlite::Connection::open(root.join(".ledgerful").join("state").join("ledger.db"))
+        .unwrap();
+    conn.execute_batch(
+        "DELETE FROM index_metadata WHERE key = 'go_facts'; \
+         UPDATE project_symbols SET metadata = NULL",
+    )
+    .unwrap();
+    drop(conn);
+    ledgerful(&root, &["index", "--incremental"]);
+    assert_eq!(method_links(&root), expected("Cache"), "read again");
+}

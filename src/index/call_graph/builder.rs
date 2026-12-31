@@ -884,6 +884,7 @@ impl<'a> CallGraphBuilder<'a> {
         );
 
         imports.read_java(symbol_rows.iter().map(|row| (row.0, row.6.as_deref())));
+        imports.read_go(symbol_rows.iter().map(|row| (row.0, row.6.as_deref())));
         let rust_facts = RustFacts::new(
             &imports,
             symbol_rows

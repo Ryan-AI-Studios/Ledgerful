@@ -1,4 +1,5 @@
 use super::common::{extract_receiver_type, is_exported, node_text};
+use super::facts::{META_GO, declared};
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -56,6 +57,17 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         &mut symbols,
         &around,
     )?;
+
+    // What each declaration says of its types (0877).
+    let mut facts = declared(tree.root_node(), content);
+    for symbol in &mut symbols {
+        let start = symbol.byte_start.and_then(|at| usize::try_from(at).ok());
+        if let Some(start) = start
+            && let Some(found) = facts.remove(&(start, symbol.name.clone()))
+        {
+            symbol.metadata.insert(META_GO.to_string(), found);
+        }
+    }
 
     // Deterministic order for stable index output
     symbols.sort_by(|a, b| {

@@ -65,6 +65,19 @@ With it:
 - `doctor` blocks with `ledger-unreadable` when a ledger table is missing or cannot be read.
 - A `ledger.db` that was removed from a used project is made again as before, now with one notice on standard error.
 
+### Go method calls follow the written type (0877)
+
+`r.Fetch()` is now a call of `Fetch` of the type that `r` has: by a parameter, a variable, a field, a result or an element, also through embedded types. Before, a method call was matched by the name alone, and was `AMBIGUOUS` when two types had the name.
+
+Links can change or go:
+
+- A call on a type from outside the project, such as `f.Close()` on an `*os.File`, is no longer linked.
+- A call that was linked to a method of another type now goes to the method of its receiver, or nowhere.
+- A method that an embedded type from outside can give too is not linked.
+- Where the type is not known, the name still decides, but a method of an interface is not counted beside a method of another type.
+
+A changed function can name other callers, so `riskLevel` of `scan --impact` and `change-context` can differ, and `dead-code` can list more or less. The next `ledgerful index` reads the Go files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
+
 ### Java calls follow the written type (0870)
 
 `cart.total()`, `Money.of()`, `new Order()` and inherited methods are now calls of the method of that type, also in another file. Before, a call into another file was followed only where it named the class in full.

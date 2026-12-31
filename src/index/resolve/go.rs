@@ -2,14 +2,15 @@
 //!
 //! `package.Function()` follows the import: the `go.mod` files say which folder
 //! the path is, and the `package` line of its files says its name. A plain call
-//! stays in its folder. Nothing tells the type of another receiver, so such a
-//! method call is matched by name.
+//! stays in its folder. A method call follows the written type of its receiver
+//! (0877, [`super::go_types`]); where that is not known, it is matched by name.
 
+use super::go_types::{prefer_type_methods, typed_method};
 use super::{
     Family, ImportIndex, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, resolved,
     unlinked_call, unresolved,
 };
-use crate::index::call_graph::{CallEdge, CallKind, GO_EVIDENCE};
+use crate::index::call_graph::{CallEdge, CallKind, go_marks};
 use crate::index::languages::go::{default_package_name, top_words};
 use std::collections::{HashMap, HashSet};
 
@@ -87,7 +88,7 @@ impl GoProject {
 
     /// The folder of the project that the file `caller` means by the import
     /// `path`; `None` for a package from outside.
-    fn folder(&self, caller: &str, path: &str) -> Option<String> {
+    pub(super) fn folder(&self, caller: &str, path: &str) -> Option<String> {
         let matches = self
             .modules
             .iter()
@@ -124,7 +125,7 @@ impl GoProject {
 
     /// The name of the package that the import `path` of `caller` brings in
     /// without an alias, and its folder when it is of the project.
-    fn package<'p>(&'p self, caller: &str, path: &'p str) -> (&'p str, Option<String>) {
+    pub(super) fn package<'p>(&'p self, caller: &str, path: &'p str) -> (&'p str, Option<String>) {
         let folder = self
             .folder(caller, path)
             .filter(|folder| self.packages.contains_key(folder));
@@ -138,7 +139,7 @@ impl GoProject {
     /// it by name, can only be one of `paths` (0865): the folder declares no
     /// `x`, and one of them is from outside, so its package name is not known.
     /// A `.` among them means that this cannot be told.
-    fn only_outside<'p>(
+    pub(super) fn only_outside<'p>(
         &self,
         caller: &str,
         x: &str,
@@ -175,7 +176,7 @@ fn below<'p>(path: &'p str, module: &str) -> Option<&'p str> {
     }
 }
 
-fn folder_of(path: &str) -> &str {
+pub(super) fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
@@ -250,11 +251,11 @@ pub(crate) fn resolve_go(
     }
     let index = input.imports?.index;
     let caller = index.path_of(input.caller_file_id)?;
-    let (evidence, mark) = call
-        .evidence
-        .rsplit_once(GO_EVIDENCE)
-        .unwrap_or((&call.evidence, ""));
-    let mut words = mark.split(' ').filter(|word| !word.is_empty());
+    let (evidence, receiver, mark) = go_marks(&call.evidence);
+    let mut words = mark
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|word| !word.is_empty());
     let x = words.next().unwrap_or_default();
     let name = input.callee_name.rsplit('.').next().unwrap_or_default();
 
@@ -288,9 +289,17 @@ pub(crate) fn resolve_go(
         (Some(("C", None)), None) if input.may_be_foreign_call() => ambiguous(&written),
         (Some(_), _) => unresolved(&written),
         (None, _) if evidence.starts_with("generic_call:") => unresolved(&written),
-        (None, _) if !methods => unlinked_call(name),
-        (None, _) if index.go().only_outside(caller, x, paths) => unresolved(&written),
-        (None, _) => method(input, index, caller, name),
+        (None, _) => {
+            let typed =
+                receiver.and_then(|receiver| typed_method(input, index, caller, receiver, name));
+            match typed {
+                // Outside every function only a link counts.
+                Some(found) if methods || found.callee_symbol_id.is_some() => found,
+                _ if !methods => unlinked_call(name),
+                _ if index.go().only_outside(caller, x, paths) => unresolved(&written),
+                _ => method(input, index, caller, name),
+            }
+        }
     })
 }
 
@@ -327,11 +336,12 @@ fn method(
 ) -> ResolveResult {
     let in_test = caller.ends_with("_test.go");
     let exported = name.starts_with(char::is_uppercase);
-    let targets = functions(input, index, name, |c, path| {
+    let mut targets = functions(input, index, name, |c, path| {
         c.qualified_name.contains('.')
             && (exported || folder_of(path) == folder_of(caller))
             && (in_test || !path.ends_with("_test.go"))
     });
+    prefer_type_methods(index, &mut targets);
     one_of(input, name, targets)
 }
 
@@ -349,7 +359,7 @@ fn functions<'a>(
 }
 
 /// The only target, or of several the only one of the calling file.
-fn one_of(
+pub(super) fn one_of(
     input: &ResolveInput<'_>,
     written: &str,
     mut targets: Vec<&ResolveCandidate>,

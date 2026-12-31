@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** a Go method call follows the written type of its receiver. `f.Close()` on an `*os.File` no longer links a `Close` of the project, and `r.Fetch()` on a `*store.Repo` links `Repo.Fetch` also when an interface declares `Fetch`. Links can change or go, so `riskLevel` can differ. Details in `docs/breaking.md` (0877).
+
 **Breaking:** `verify --health` names a test runner only in a project with Rust; elsewhere the `Runner:` line is left out and `runner.selected` is `none`. Details in `docs/breaking.md` (0876).
 
 **Breaking:** on a database of a newer Ledgerful with a missing table, `ledger status`, `change-context` and the MCP tools say that it is newer. `change-context` and the MCP tools no longer advise to move `ledger.db` away there. Details in `docs/breaking.md` (0876).

@@ -1,0 +1,448 @@
+//! The expression that a Go method is called on (0877). A local name is
+//! replaced by what it was given where it is declared; its type cannot change
+//! after that.
+
+use super::common::node_text;
+use super::facts::{GoExpr, GoStart, GoStep, GoType, Written, import_words, inner};
+use super::names::GoNames;
+use std::collections::HashMap;
+use tree_sitter::Node;
+
+/// The longest chain, also over local names.
+const CHAIN_LIMIT: usize = 32;
+/// The longest stored expression.
+const TEXT_LIMIT: usize = 2_000;
+
+/// What a local name is given where it is declared.
+#[derive(Debug, Clone, Copy)]
+enum Given<'t> {
+    /// Its written type.
+    Type(Node<'t>),
+    /// `...T`
+    Variadic(Node<'t>),
+    /// An expression, and which of its values.
+    Value(Node<'t>, usize),
+    /// What is ranged over, and whether it is the first or the second name.
+    Range(Node<'t>, usize),
+    /// The value of a type switch, outside a case of one type.
+    Switched(Node<'t>),
+    /// A constant or a type that nothing tells more of.
+    Nothing,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Declaration<'t> {
+    from: usize,
+    to: usize,
+    given: Given<'t>,
+}
+
+/// The local declarations of a file, by name.
+#[derive(Debug, Default)]
+pub(crate) struct Declarations<'t>(HashMap<String, Vec<Declaration<'t>>>);
+
+/// The named children in the field `field` of `node`.
+fn fields<'t>(node: Node<'t>, field: &str) -> Vec<Node<'t>> {
+    let mut cursor = node.walk();
+    node.children_by_field_name(field, &mut cursor)
+        .filter(Node::is_named)
+        .collect()
+}
+
+/// The expressions of a list, or the one expression.
+fn listed(node: Node<'_>) -> Vec<Node<'_>> {
+    if node.kind() != "expression_list" {
+        return vec![node];
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .collect()
+}
+
+/// Each name with its value: one each, or one expression for all.
+fn paired<'t>(names: &[Node<'t>], values: Option<Node<'t>>) -> Vec<(Node<'t>, Given<'t>)> {
+    let values = values.map(listed).unwrap_or_default();
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let given = match values.as_slice() {
+                [one] => Given::Value(*one, i),
+                all if all.len() == names.len() => Given::Value(all[i], 0),
+                _ => Given::Nothing,
+            };
+            (*name, given)
+        })
+        .collect()
+}
+
+impl<'t> Declarations<'t> {
+    fn add(&mut self, name: Node, content: &str, (from, to): (usize, usize), given: Given<'t>) {
+        let name = node_text(name, content);
+        if name != "_" {
+            let declaration = Declaration { from, to, given };
+            self.0.entry(name).or_default().push(declaration);
+        }
+    }
+
+    /// What `node` declares, in the block that ends at `end`; `None` outside
+    /// every function. The ranges are those of [`GoNames`].
+    pub(super) fn take(&mut self, node: Node<'t>, end: Option<usize>, content: &str) {
+        match node.kind() {
+            "function_declaration" | "method_declaration" | "func_literal" => {
+                self.parameters(node, content);
+            }
+            _ => {}
+        }
+        let Some(end) = end else {
+            return;
+        };
+        let after = (node.end_byte(), end);
+        match node.kind() {
+            "short_var_declaration" | "receive_statement" | "range_clause" => {
+                let mut cursor = node.walk();
+                let declares = node.kind() == "short_var_declaration"
+                    || node.children(&mut cursor).any(|child| child.kind() == ":=");
+                let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    return;
+                };
+                if !declares {
+                    return;
+                }
+                let names = listed(left);
+                if node.kind() == "range_clause" {
+                    for (i, name) in names.into_iter().enumerate() {
+                        self.add(name, content, after, Given::Range(right, i));
+                    }
+                } else {
+                    for (name, given) in paired(&names, Some(right)) {
+                        self.add(name, content, after, given);
+                    }
+                }
+            }
+            "var_spec" | "const_spec" => {
+                let names = fields(node, "name");
+                if let Some(written) = node.child_by_field_name("type") {
+                    for name in names {
+                        self.add(name, content, after, Given::Type(written));
+                    }
+                } else {
+                    for (name, given) in paired(&names, node.child_by_field_name("value")) {
+                        self.add(name, content, after, given);
+                    }
+                }
+            }
+            "type_spec" | "type_alias" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.add(name, content, (node.start_byte(), end), Given::Nothing);
+                }
+            }
+            "type_switch_statement" => self.switch(node, content),
+            _ => {}
+        }
+    }
+
+    fn parameters(&mut self, function: Node<'t>, content: &str) {
+        let Some(body) = function.child_by_field_name("body") else {
+            return;
+        };
+        let range = (body.start_byte(), body.end_byte());
+        let mut cursor = function.walk();
+        for field in ["receiver", "parameters", "result"] {
+            let Some(list) = function.child_by_field_name(field) else {
+                continue;
+            };
+            for declaration in list.named_children(&mut cursor) {
+                let Some(written) = declaration.child_by_field_name("type") else {
+                    continue;
+                };
+                let given = if declaration.kind() == "variadic_parameter_declaration" {
+                    Given::Variadic(written)
+                } else {
+                    Given::Type(written)
+                };
+                for name in fields(declaration, "name") {
+                    self.add(name, content, range, given);
+                }
+            }
+        }
+    }
+
+    /// `switch v := y.(type)`: `v` is `y`, and in a case of one type that type.
+    fn switch(&mut self, node: Node<'t>, content: &str) {
+        let (Some(alias), Some(value)) = (
+            node.child_by_field_name("alias"),
+            node.child_by_field_name("value"),
+        ) else {
+            return;
+        };
+        let Some(name) = listed(alias).first().copied() else {
+            return;
+        };
+        let all = (value.end_byte(), node.end_byte());
+        self.add(name, content, all, Given::Switched(value));
+        let mut cursor = node.walk();
+        for case in node.named_children(&mut cursor) {
+            if case.kind() != "type_case" {
+                continue;
+            }
+            if let [one] = fields(case, "type").as_slice()
+                && node_text(*one, content) != "nil"
+            {
+                let range = (case.start_byte(), case.end_byte());
+                self.add(name, content, range, Given::Type(*one));
+            }
+        }
+    }
+
+    /// The innermost declaration of `name` around the byte `at`.
+    fn find(&self, name: &str, at: usize) -> Option<Declaration<'t>> {
+        self.0
+            .get(name)?
+            .iter()
+            .filter(|declaration| declaration.from <= at && at < declaration.to)
+            .max_by_key(|declaration| declaration.from)
+            .copied()
+    }
+}
+
+/// Reads the expressions of one file.
+pub(crate) struct Receivers<'a, 't> {
+    pub names: &'a GoNames,
+    pub declared: &'a Declarations<'t>,
+    pub content: &'a str,
+}
+
+fn with(mut expr: GoExpr, step: GoStep) -> Option<GoExpr> {
+    if expr.steps.len() >= CHAIN_LIMIT {
+        return None;
+    }
+    expr.steps.push(step);
+    Some(expr)
+}
+
+impl<'t> Receivers<'_, 't> {
+    /// The expression as it is stored; `None` when nothing is known of it.
+    pub(crate) fn stored(&self, node: Node<'t>) -> Option<String> {
+        let expr = self.expression(node, 0)?;
+        let text = serde_json::to_string(&expr).ok()?;
+        // The marks of the evidence start with ` #`.
+        (text.len() <= TEXT_LIMIT && !text.contains(" #")).then_some(text)
+    }
+
+    /// The names of a `var` of the package, each with what it holds.
+    pub(crate) fn variables(&self, spec: Node<'t>) -> Vec<(String, GoExpr)> {
+        let names = fields(spec, "name");
+        let written = spec.child_by_field_name("type");
+        let given = paired(&names, spec.child_by_field_name("value"));
+        given
+            .into_iter()
+            .filter_map(|(name, given)| {
+                let value = match (written, given) {
+                    (Some(written), _) => self.of_type(written, written.start_byte()),
+                    (None, Given::Value(value, i)) => self.value(value, i, 0),
+                    _ => None,
+                };
+                Some((node_text(name, self.content), value?))
+            })
+            .collect()
+    }
+
+    fn written(&self) -> Written<'_> {
+        Written {
+            names: self.names,
+            content: self.content,
+            parameters: &[],
+        }
+    }
+
+    fn typed(written: GoType) -> Option<GoExpr> {
+        (written != GoType::Unknown).then(|| GoExpr::of(GoStart::Type(written)))
+    }
+
+    fn of_type(&self, node: Node, at: usize) -> Option<GoExpr> {
+        Self::typed(self.written().of(node, at))
+    }
+
+    /// The imports that `x` can be, when `node` is the name `x` of no local.
+    fn package_name(&self, node: Node) -> Option<(String, Vec<String>)> {
+        if node.kind() != "identifier" {
+            return None;
+        }
+        let x = node_text(node, self.content);
+        let paths = import_words(&self.names.imports_of(&x, node.start_byte()));
+        (!paths.is_empty()).then_some((x, paths))
+    }
+
+    fn expression(&self, node: Node<'t>, depth: usize) -> Option<GoExpr> {
+        if depth > CHAIN_LIMIT {
+            return None;
+        }
+        let child = |field: &str| node.child_by_field_name(field);
+        match node.kind() {
+            "identifier" => {
+                let name = node_text(node, self.content);
+                if self.names.is_local(&name, node.start_byte()) {
+                    self.local(&name, node.start_byte(), depth + 1)
+                } else {
+                    Some(GoExpr::of(GoStart::Package(name)))
+                }
+            }
+            "parenthesized_expression" => self.expression(inner(node)?, depth + 1),
+            "unary_expression" => {
+                let operator = node_text(child("operator")?, self.content);
+                let operand = self.expression(child("operand")?, depth + 1)?;
+                match operator.as_str() {
+                    "&" | "*" => Some(operand),
+                    "<-" => with(operand, GoStep::Elem),
+                    _ => None,
+                }
+            }
+            "selector_expression" => {
+                let operand = child("operand")?;
+                let name = node_text(child("field")?, self.content);
+                if let Some((x, paths)) = self.package_name(operand) {
+                    return Some(GoExpr::of(GoStart::Qualified { x, paths, name }));
+                }
+                with(self.expression(operand, depth + 1)?, GoStep::Field(name))
+            }
+            "index_expression" => {
+                with(self.expression(child("operand")?, depth + 1)?, GoStep::Elem)
+            }
+            "slice_expression" => self.expression(child("operand")?, depth + 1),
+            "composite_literal" | "type_assertion_expression" => {
+                let written = child("type")?;
+                self.of_type(written, written.start_byte())
+            }
+            "func_literal" => {
+                let results = self.written().results(node, node.start_byte());
+                Self::typed(GoType::Func(results))
+            }
+            "call_expression" | "type_conversion_expression" => self.call(node, 0, depth),
+            "interpreted_string_literal" | "raw_string_literal" => {
+                Self::typed(GoType::builtin("string"))
+            }
+            _ => None,
+        }
+    }
+
+    /// The value number `i` of what `node` gives.
+    fn value(&self, node: Node<'t>, i: usize, depth: usize) -> Option<GoExpr> {
+        if depth > CHAIN_LIMIT {
+            return None;
+        }
+        match node.kind() {
+            "call_expression" => self.call(node, i, depth),
+            "parenthesized_expression" => self.value(inner(node)?, i, depth + 1),
+            _ if i == 0 => self.expression(node, depth),
+            // `v, ok := m[k]`, `y.(T)` and `<-ch`.
+            "index_expression" | "type_assertion_expression" | "unary_expression" if i == 1 => {
+                Self::typed(GoType::builtin("bool"))
+            }
+            _ => None,
+        }
+    }
+
+    /// A call by a plain name, of a function or a conversion.
+    fn named_call(&self, name: String, result: usize) -> Option<GoExpr> {
+        let dots = self.names.dot_imports().map(str::to_string).collect();
+        Some(GoExpr::of(GoStart::Call { name, dots, result }))
+    }
+
+    /// `x.name(..)`
+    fn member_call(&self, selector: Node<'t>, result: usize, depth: usize) -> Option<GoExpr> {
+        let operand = selector.child_by_field_name("operand")?;
+        let name = node_text(selector.child_by_field_name("field")?, self.content);
+        if let Some((x, paths)) = self.package_name(operand) {
+            let start = GoStart::QualifiedCall {
+                x,
+                paths,
+                name,
+                result,
+            };
+            return Some(GoExpr::of(start));
+        }
+        let operand = self.expression(operand, depth + 1)?;
+        with(operand, GoStep::Method(name, result))
+    }
+
+    fn call(&self, node: Node<'t>, result: usize, depth: usize) -> Option<GoExpr> {
+        if depth > CHAIN_LIMIT {
+            return None;
+        }
+        // `f[A, B](x)` reads as a conversion to a generic type.
+        if node.kind() == "type_conversion_expression" {
+            let written = node.child_by_field_name("type")?;
+            if written.kind() == "generic_type" {
+                let named = written.child_by_field_name("type")?;
+                if named.kind() == "type_identifier" {
+                    return self.named_call(node_text(named, self.content), result);
+                }
+            }
+            return self.of_type(written, written.start_byte());
+        }
+        let function = node.child_by_field_name("function")?;
+        let at = function.start_byte();
+        match function.kind() {
+            "identifier" => {
+                let name = node_text(function, self.content);
+                if self.names.is_local(&name, at) {
+                    let held = self.local(&name, at, depth + 1)?;
+                    return with(held, GoStep::Call(result));
+                }
+                let first = node.child_by_field_name("arguments").and_then(inner);
+                match (name.as_str(), first) {
+                    ("new" | "make", Some(written)) => self.of_type(written, at),
+                    ("append", Some(list)) => self.expression(list, depth + 1),
+                    _ => self.named_call(name.clone(), result),
+                }
+            }
+            "selector_expression" => self.member_call(function, result, depth),
+            // `f[T](..)`
+            "index_expression" => {
+                let named = function.child_by_field_name("operand")?;
+                match named.kind() {
+                    "identifier" if !self.names.is_local(&node_text(named, self.content), at) => {
+                        self.named_call(node_text(named, self.content), result)
+                    }
+                    "selector_expression" => self.member_call(named, result, depth),
+                    _ => None,
+                }
+            }
+            // `(*T)(x)` is a conversion.
+            "parenthesized_expression" => {
+                let held = inner(function)?;
+                if held.kind() == "unary_expression" {
+                    return self.of_type(held, at);
+                }
+                with(self.expression(held, depth + 1)?, GoStep::Call(result))
+            }
+            _ => with(self.expression(function, depth + 1)?, GoStep::Call(result)),
+        }
+    }
+
+    fn local(&self, name: &str, at: usize, depth: usize) -> Option<GoExpr> {
+        if depth > CHAIN_LIMIT {
+            return None;
+        }
+        let declaration = self.declared.find(name, at)?;
+        match declaration.given {
+            Given::Type(written) => self.of_type(written, declaration.from),
+            Given::Variadic(written) => {
+                let element = self.written().of(written, declaration.from);
+                Self::typed(GoType::Slice(Box::new(element)))
+            }
+            Given::Value(value, i) => self.value(value, i, depth + 1),
+            Given::Range(over, i) => {
+                let step = if i == 0 { GoStep::Key } else { GoStep::Elem };
+                with(self.expression(over, depth + 1)?, step)
+            }
+            Given::Switched(value) => self.expression(value, depth + 1),
+            Given::Nothing => None,
+        }
+    }
+}

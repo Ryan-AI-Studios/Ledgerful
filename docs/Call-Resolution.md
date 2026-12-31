@@ -1228,17 +1228,51 @@ package.
   `_test.go` file only from a `_test.go` file. A built-in such as `len` or `close` is
   linked only when the folder has a function of that name. A call of a parameter or a
   local variable is a call of a value and is not linked.
-- A method call goes to a method, never to a plain function. A name with a small first
-  letter only reaches a method of the same folder. The type of `value` is not found: the
-  method is matched by its name.
+- A method call goes to a method, never to a plain function. It follows the written type
+  of `value`, see below.
 
 A call outside every function, such as `var x = cart.New()`, is a use of the file when
-it is a plain or a package call.
+it is a plain or a package call, or a method call whose type leads to the method.
+
+### The type of `value` (0877)
+
+A type is a folder and a name. The call goes to the method of that type.
+
+**Where the type is written.** A parameter, receiver, named result or `var x T`; `T{}`,
+`&T{}`, `new(T)`, `make(..)`, `x.(T)` and a conversion `T(x)`; a case of a type switch
+with one type; a field of a struct; a result of a function or method; an element of a
+slice, array, map or channel, also from `range`, and a map key. A variable without a
+type, such as `x := store.Open()` or a package variable, has the type of what it is
+given. A pointer is the type that it points to.
+
+**Which method.** Go's rule of depth: a method or field of the type itself comes first,
+then those of the embedded types, level by level. A field hides a method below it, and
+its call is a call of a value, which is not linked. Two methods on one level are
+`AMBIGUOUS`. An embedded type from outside on the same level can have the name too, so
+there is no link. An interface has its own methods and those of the interfaces that it
+embeds. `type A B` has the fields of a struct `B`, or the methods of an interface `B`,
+not the other methods of `B`.
+
+**No link.** The type of `value` is from outside the project or built in, or it is a type
+of the project that has no such method.
+
+**The type is not known.** The method is matched by its name, as before, but a method of
+an interface is not counted when a method of another type has the name. This is so for:
+
+- a type parameter;
+- `type A = B`, which has no symbol row;
+- a name of a `var (..)` block, which has no symbol row;
+- a type that a function declares, and a struct or interface written without a name;
+- a type whose two declarations differ, such as behind build tags;
+- a chain of more than 32 steps.
+
+A change in the file of a type alone takes effect with `ledgerful index`, incremental or
+not.
 
 A changed `go.mod` or `package` line takes effect with the next `ledgerful index`.
 
 **Not followed:** `replace` and `go.work`; a `_test` package that calls what an
-`export_test.go` declares; a method of a value by its type; a handler of another package
+`export_test.go` declares; a handler of another package
 written as `api.Checkout` in a route when several functions have that name (it is taken
 by name, as before); after a function is removed or renamed, a file that calls it only
 outside every function (its calls inside functions are found).
@@ -1363,8 +1397,9 @@ for name+path heuristics is roughly **1–2% of structural edges**:
   (`insert`, `len`) has no link from `x.insert()` unless `x` is `self`.
 - **Glob / wildcard imports** bind names this engine cannot enumerate and never
   prove locality.
-- **Go method calls** are matched by the method's name, as the type of the value is
-  not inferred. Go `replace` and `go.work` are not read (see "Go calls").
+- **Go method calls** follow only a type that is written (see "Go calls"); where it is
+  not known, they are matched by the method's name. Go `replace` and `go.work` are not
+  read.
 
 ## SCIP augment (0095)
 
@@ -1594,7 +1629,8 @@ Other stacks are out of the map until extractors exist. Empty `api_routes` →
 ### Go positioning (honest)
 
 Ledgerful **does** ship Gin / `net/http` route extractors and Go call extractors.
-A call of `package.Function()` is followed to its package (see "Go calls").
+A call of `package.Function()` is followed to its package, and a method call to the
+written type of its receiver (see "Go calls").
 That is **not** a claim of CRG-parity path tracing. Peer CRG FAQ material documents
 weaker Go flow detection (order-of-magnitude **~33% recall** on some Go fixtures)
 versus stronger TypeScript/Python paths. Ledgerful `affectedFlows` is still a

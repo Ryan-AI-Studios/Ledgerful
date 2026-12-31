@@ -7,8 +7,8 @@ use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
 use crate::index::resolve::manifest_digest;
 use crate::index::resolve::{
-    C_FACTS, C_FACTS_KEY, Family, JAVA_FACTS, JAVA_FACTS_KEY, RUST_FACTS, RUST_FACTS_KEY,
-    file_family,
+    C_FACTS, C_FACTS_KEY, Family, GO_FACTS, GO_FACTS_KEY, JAVA_FACTS, JAVA_FACTS_KEY, RUST_FACTS,
+    RUST_FACTS_KEY, file_family,
 };
 use crate::index::rows as row_helpers;
 use crate::index::types::{ProjectFile, ProjectSymbol, symbol_to_project_symbol};
@@ -325,6 +325,8 @@ pub(crate) fn incremental_index_with(
     let reread_c = lacks_facts(&indexer.storage, C_FACTS_KEY, C_FACTS)?;
     // 0870: and Java files, for their imports and what their types declare.
     let reread_java = lacks_facts(&indexer.storage, JAVA_FACTS_KEY, JAVA_FACTS)?;
+    // 0877: and Go files, for what their declarations say of types.
+    let reread_go = lacks_facts(&indexer.storage, GO_FACTS_KEY, GO_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -343,6 +345,7 @@ pub(crate) fn incremental_index_with(
                         || (reread_rust && relative.ends_with(".rs"))
                         || (reread_c && file_family(&relative) == Some(Family::C))
                         || (reread_java && file_family(&relative) == Some(Family::Java))
+                        || (reread_go && file_family(&relative) == Some(Family::Go))
                         || (reread_scripts
                             && [
                                 ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py",
@@ -1172,6 +1175,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
         (SCRIPT_FACTS_KEY, SCRIPT_FACTS),
         (C_FACTS_KEY, C_FACTS),
         (JAVA_FACTS_KEY, JAVA_FACTS),
+        (GO_FACTS_KEY, GO_FACTS),
     ] {
         tx.execute(
             "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",

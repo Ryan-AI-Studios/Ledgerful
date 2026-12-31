@@ -24,11 +24,13 @@ pub(crate) use c_family::{
     META_C_SCOPE, UNKNOWN_SCOPE, c_definitions,
 };
 mod go;
+mod go_types;
 mod imports;
 mod inline;
 mod java;
 mod module_calls;
 pub(crate) use go::{go_package_folder, resolve_go};
+pub(crate) use go_types::{GO_FACTS, GO_FACTS_KEY};
 pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
