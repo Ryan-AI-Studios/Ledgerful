@@ -230,7 +230,7 @@ impl<'a> Lookup<'_, 'a> {
                 match dotted {
                     Some(found) => found,
                     None if BUILTIN_TYPES.contains(&name.as_str()) => Value::Outside,
-                    None if self.from_outside_dot(from, name, dots) => {
+                    None if self.outside_by_dot_import(from, name, dots) => {
                         if *generic {
                             Value::OutsideGeneric
                         } else {
@@ -286,7 +286,7 @@ impl<'a> Lookup<'_, 'a> {
     /// Whether `name`, which the file `from` does not declare, can only come
     /// from a dot import of a package from outside: there is one, and neither
     /// the folder nor a dot-imported folder of the project has the name.
-    fn from_outside_dot(&self, from: &str, name: &str, dots: &[String]) -> bool {
+    fn outside_by_dot_import(&self, from: &str, name: &str, dots: &[String]) -> bool {
         const DECLARING: [&str; 5] = ["Function", "Variable", "Struct", "Interface", "Type"];
         let mut folders = vec![(folder_of(from).to_string(), from)];
         let mut outside = false;
@@ -628,7 +628,7 @@ impl<'a> Lookup<'_, 'a> {
                     && (BUILTIN_TYPES.contains(&name.as_str())
                         || (!*generic
                             && !dots.iter().any(|dot| HANDING_BACK.contains(&dot.as_str()))
-                            && self.from_outside_dot(from, name, dots)));
+                            && self.outside_by_dot_import(from, name, dots)));
                 if outside { Value::Outside } else { found }
             }
             GoStart::QualifiedCall {
