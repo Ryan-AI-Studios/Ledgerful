@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Routes of a range, failure output and text fixes (0888)
 
-- `scan --pr` and `review` read the symbols and callers of the range. With an index, `affectedFlows` (in `review`: `contracts`) can list routes where it listed none. With an index, the status is `incomplete` when the call graph or the symbols of a changed file cannot be read, also when a changed code file on disk is not as the head of the range holds it. The risk level of `scan --pr` is unchanged, and so is `schemaVersion`.
+- `scan --pr` and `review` read the symbols and callers of the range. With an index, `affectedFlows` (in `review`: `contracts`) can list routes where it listed none. With an index, the status is `incomplete` when the call graph or the symbols of a changed file cannot be read, also when a changed code file on disk is not as the head of the range holds it. The risk level of `scan --pr` is unchanged, and so is `schemaVersion`. The GitHub Action before the version that reads `matchKind` `inline_handler` refuses a report with such a row: update `ledgerful-action` before you pin this engine in it. It matters only in a workflow that keeps an index.
 - `stdout_summary` and `stderr_summary` of a verify result hold the whole stream up to 4,000 characters. A longer one keeps its first lines, its end and, when the end does not hold it, the first line that reports a failure with what follows; `... N lines left out ...` marks each cut. In a cut output, a line longer than 600 characters keeps its start and its end.
 - `failureDetail` (text and `verify --json`) holds `stderr:` and `stdout:` sections when both streams have text, and can have many lines. Before, it was stderr alone when stderr had text.
 - `verify --signatures --chain` and `--against-export --signatures` print the `Signature verification summary` line. `--against-export` adds a line `Compared with export ...`.
@@ -35,7 +35,7 @@ For Express, Fastify, FastAPI and Flask, `mountPrefix` and `mountedPath` now hol
 
 ### Health score and hotspot level of the dashboard API (0890)
 
-- `health_score` of `/api/projects` reads the working tree. Clean: the impact report does not count. With changes: the report counts when it was made for the current HEAD and analyzed changes; otherwise the risk is unknown and costs 40 points. Without a git repository, or when git cannot be read, the score is as before. So a `status` can change in both directions. Each request now reads the git status of the project.
+- `health_score` of `/api/projects` reads the working tree. Clean: the impact report does not count. With changes: the report counts when it was made for the current HEAD and analyzed exactly the files that are changed now (a further edit of the same files does not show); otherwise the risk is unknown and costs 40 points. Without a git repository, or when git cannot be read, the score is as before. So a `status` can change in both directions. Each request now reads the git status of the project.
 - `riskLevel` of `/api/hotspots` and of the hotspots in `/api/snapshot` is at most `MEDIUM` for a file of complexity below 10 and at most `HIGH` below 20. `riskScore`, `displayScore` and `rank` are unchanged.
 
 No migration and no `schemaVersion` change.

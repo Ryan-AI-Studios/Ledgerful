@@ -1,5 +1,8 @@
 //! Health-score computation for the project list endpoint.
 
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use crate::commands::session::classify_impact_cache;
 use crate::git::repo::{get_head_info, open_repo};
 use crate::git::status::{filter_ignored_for_layout, get_repo_status};
@@ -23,10 +26,12 @@ const UNKNOWN_RISK_PENALTY: i64 = 40;
 ///   read live, with the changes that the impact scan counts (staged, unstaged
 ///   and untracked, without `watch.ignore_patterns`):
 ///   - clean: 0, whatever the report says, also when there is none;
-///   - changed, and the latest report was made for the current HEAD: the
-///     report's risk;
-///   - changed, and there is no readable report, it was made for another HEAD,
-///     or it is the marker of a clean tree: 40, because the risk is unknown;
+///   - changed, and the latest report was made for the current HEAD and
+///     analyzed exactly the files that are changed now: the report's risk. A
+///     further edit of those files does not show;
+///   - changed, and there is no readable report, it was made for another HEAD
+///     or other files, or it is the marker of a clean tree: 40, because the
+///     risk is unknown;
 ///   - not readable (no git repository, or an error): the report's risk.
 ///
 ///   The report's risk is its top-level `riskLevel`: `"high" -> 60`,
@@ -61,11 +66,16 @@ pub(crate) fn compute_health_score(layout: &Layout) -> (u8, Option<String>) {
 
     let risk_penalty = match read_tree_state(layout) {
         TreeState::Clean => 0,
-        TreeState::Changed { head } => match &report {
+        TreeState::Changed { head, files } => match &report {
             // The marker says that the tree was clean; it no longer is.
             Ok(Some(LatestImpactReport::CleanTree(_))) => UNKNOWN_RISK_PENALTY,
             Ok(Some(found))
                 if !classify_impact_cache(Some(found), head.as_deref()).valid_for_head =>
+            {
+                UNKNOWN_RISK_PENALTY
+            }
+            Ok(Some(LatestImpactReport::Packet(packet)))
+                if path_set(packet.changes.iter().map(|change| change.path.as_path())) != files =>
             {
                 UNKNOWN_RISK_PENALTY
             }
@@ -121,6 +131,7 @@ enum TreeState {
     Clean,
     Changed {
         head: Option<String>,
+        files: BTreeSet<String>,
     },
     /// No git repository, or git cannot be read.
     Unreadable,
@@ -138,11 +149,19 @@ fn read_tree_state(layout: &Layout) -> TreeState {
 
 fn try_read_tree_state(layout: &Layout) -> miette::Result<TreeState> {
     let repo = open_repo(layout.root.as_std_path())?;
-    if filter_ignored_for_layout(layout, get_repo_status(&repo)?)?.is_empty() {
+    let changes = filter_ignored_for_layout(layout, get_repo_status(&repo)?)?;
+    if changes.is_empty() {
         return Ok(TreeState::Clean);
     }
     let (head, _) = get_head_info(&repo)?;
-    Ok(TreeState::Changed { head })
+    let files = path_set(changes.iter().map(|change| change.path.as_path()));
+    Ok(TreeState::Changed { head, files })
+}
+
+fn path_set<'a>(paths: impl Iterator<Item = &'a Path>) -> BTreeSet<String> {
+    paths
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .collect()
 }
 
 /// The scan report's recorded time. A missing, legacy or unparseable stamp is
@@ -260,7 +279,7 @@ pub(crate) fn project_status_from_score(score: u8) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::impact::packet::{ImpactPacket, RiskLevel};
+    use crate::impact::packet::{ChangedFile, ImpactPacket, RiskLevel};
     use crate::state::reports::write_impact_report;
     use camino::Utf8Path;
     use tempfile::{TempDir, tempdir};
@@ -501,10 +520,21 @@ mod tests {
     }
 
     fn seed_medium(layout: &Layout, head: &str) {
+        seed_medium_of(layout, head, &[]);
+    }
+
+    fn seed_medium_of(layout: &Layout, head: &str, files: &[&str]) {
         let packet = ImpactPacket {
             timestamp_utc: AT_0900.to_string(),
             head_hash: Some(head.to_string()),
             risk_level: RiskLevel::Medium,
+            changes: files
+                .iter()
+                .map(|file| ChangedFile {
+                    path: file.into(),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         };
         write_impact_report(layout, &packet).unwrap();
@@ -529,7 +559,7 @@ mod tests {
     #[test]
     fn compute_health_score_changed_tree_takes_the_report_for_head() {
         let (tmp, layout, head) = repo_fixture();
-        seed_medium(&layout, &head);
+        seed_medium_of(&layout, &head, &["new.txt"]);
         std::fs::write(tmp.path().join("new.txt"), "untracked").unwrap();
         // 100 - 30 (medium) = 70
         assert_eq!(
@@ -539,9 +569,25 @@ mod tests {
     }
 
     #[test]
+    fn compute_health_score_changed_tree_report_of_other_files_is_unknown() {
+        let (tmp, layout, head) = repo_fixture();
+        std::fs::write(tmp.path().join("tracked.txt"), "two").unwrap();
+        for files in [vec!["new.txt"], vec!["new.txt", "tracked.txt"], vec![]] {
+            seed_medium_of(&layout, &head, &files);
+            assert_eq!(compute_health_score(&layout).0, 60, "{files:?}");
+        }
+        seed_medium_of(&layout, &head, &["tracked.txt"]);
+        assert_eq!(compute_health_score(&layout).0, 70);
+    }
+
+    #[test]
     fn compute_health_score_changed_tree_report_for_another_head_is_unknown() {
         let (tmp, layout, _head) = repo_fixture();
-        seed_medium(&layout, "0000000000000000000000000000000000000000");
+        seed_medium_of(
+            &layout,
+            "0000000000000000000000000000000000000000",
+            &["tracked.txt"],
+        );
         std::fs::write(tmp.path().join("tracked.txt"), "two").unwrap();
         // 100 - 40 (unknown) = 60
         assert_eq!(

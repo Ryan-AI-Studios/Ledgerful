@@ -806,7 +806,8 @@ pub struct ComplianceSignatureEntry {
     pub signer_fingerprint: Option<String>,
     /// Whether that key is in `intent.trusted_public_keys`. It does not say
     /// that the signature is valid: see `status`. `null` when the entry has no
-    /// key, `false` for a stored value that is not a key.
+    /// key or the configuration cannot be read, `false` for a stored value that
+    /// is not a key.
     pub signer_known: Option<bool>,
 }
 

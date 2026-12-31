@@ -1086,7 +1086,10 @@ fn fetch_compliance_signatures(layout: &Layout) -> Result<Vec<ComplianceSignatur
 
     let storage = StorageManager::open_read_only_sqlite_only(layout)?;
     let conn = storage.get_connection();
-    let intent = load_config(layout).unwrap_or_default().intent;
+    let config = load_config(layout);
+    // Without a readable configuration nobody can say which keys are pinned.
+    let config_read = config.is_ok();
+    let intent = config.unwrap_or_default().intent;
     let require_signing = intent.require_signing;
     let trusted_keys = intent.trusted_public_keys.as_slice();
     let min_sig_version = intent.min_sig_version;
@@ -1112,8 +1115,10 @@ fn fetch_compliance_signatures(layout: &Layout) -> Result<Vec<ComplianceSignatur
         .take(COMPLIANCE_SIGNATURES_LIMIT)
         .map(|entry| {
             let status = classify_signature(&entry, require_signing, trusted_keys, min_sig_version);
-            let (signer_fingerprint, signer_known) =
-                signer_of(entry.public_key.as_deref(), trusted_keys);
+            let (signer_fingerprint, signer_known) = signer_of(
+                entry.public_key.as_deref(),
+                config_read.then_some(trusted_keys),
+            );
             ComplianceSignatureEntry {
                 tx_id: entry.tx_id,
                 entity: display_entity(&entry.entity),
@@ -1131,15 +1136,20 @@ fn fetch_compliance_signatures(layout: &Layout) -> Result<Vec<ComplianceSignatur
 
 /// The fingerprint of an entry's stored key, and whether that key is pinned.
 /// Both are `None` without a key. A stored value that is not a key has no
-/// fingerprint and is not known.
-fn signer_of(public_key: Option<&str>, trusted_keys: &[String]) -> (Option<String>, Option<bool>) {
+/// fingerprint and is not known. Without a readable configuration
+/// (`trusted_keys` is `None`) it is not known whether the key is pinned.
+fn signer_of(
+    public_key: Option<&str>,
+    trusted_keys: Option<&[String]>,
+) -> (Option<String>, Option<bool>) {
     let Some(key) = public_key else {
         return (None, None);
     };
     let fingerprint = normalize_trusted_public_key(key)
         .ok()
         .map(|hex| key_fingerprint(&hex));
-    (fingerprint, Some(is_trusted_public_key(key, trusted_keys)))
+    let known = trusted_keys.map(|keys| is_trusted_public_key(key, keys));
+    (fingerprint, known)
 }
 
 /// Classification of a ledger entry's signature status, mirroring
