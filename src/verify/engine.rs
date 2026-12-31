@@ -20,6 +20,7 @@ use crate::verify::runner::{
     execute_step_outcome_metered, prepare_manual_step, prepare_rule_step,
 };
 use crate::verify::runner_evidence::{self, RunnerStep, StepObservation};
+use crate::verify::summary::summarize;
 use chrono::Utc;
 use miette::Result;
 use std::path::PathBuf;
@@ -391,7 +392,7 @@ impl VerifyEngine {
                 }
                 StepExecution::TimedOut { timeout, message } => {
                     overall_success = false;
-                    let stderr_summary = Self::truncate_summary(&message);
+                    let stderr_summary = summarize(&message);
                     let truncated = stderr_summary.chars().count() < message.chars().count();
                     let report_result = VerificationResult {
                         command: prepared.display_command.clone(),
@@ -472,15 +473,11 @@ impl VerifyEngine {
             command: command.to_string(),
             exit_code: result.exit_code,
             duration_ms: result.duration.as_millis() as u64,
-            stdout_summary: Self::truncate_summary(&result.stdout),
-            stderr_summary: Self::truncate_summary(&result.stderr),
+            stdout_summary: summarize(&result.stdout),
+            stderr_summary: summarize(&result.stderr),
             truncated: result.truncated,
             timestamp: Utc::now().to_rfc3339(),
         }
-    }
-
-    fn truncate_summary(output: &str) -> String {
-        output.chars().take(500).collect()
     }
 
     fn persist_verify_report(layout: &Layout, report: &VerificationReport) {

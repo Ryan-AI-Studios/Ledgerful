@@ -46,16 +46,21 @@ pub fn format_fail_block(
     lines.join("\n")
 }
 
-/// Prefer stderr summary, then stdout, then exit code (same sources as
-/// `VerifyCliStepJson::from_result` / bridge detail, without inventing a third
-/// truncate path).
+/// Both summaries, each under its name when both have text (a warning on stderr
+/// must not hide the reason on stdout), else the one with text, then exit code.
+/// Used by the fail block and `VerifyCliStepJson::from_result`.
 pub fn failure_detail_from_result(result: &VerificationResult) -> String {
-    if !result.stderr_summary.is_empty() {
-        result.stderr_summary.clone()
-    } else if !result.stdout_summary.is_empty() {
-        result.stdout_summary.clone()
-    } else {
-        format!("exit code {}", result.exit_code)
+    let stderr = result.stderr_summary.as_str();
+    let stdout = result.stdout_summary.as_str();
+    match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+        (false, false) => format!(
+            "stderr:\n{}\nstdout:\n{}",
+            stderr.trim_end(),
+            stdout.trim_end()
+        ),
+        (false, true) => stderr.to_string(),
+        (true, false) => stdout.to_string(),
+        (true, true) => format!("exit code {}", result.exit_code),
     }
 }
 
@@ -355,6 +360,23 @@ mod tests {
         assert!(block.contains("step: cargo clippy --all-targets"));
         assert!(block.contains("exitCode: 1"));
         assert!(block.contains("failureDetail: error: bad"));
+    }
+
+    #[test]
+    fn a_warning_on_stderr_does_not_hide_stdout() {
+        let result = VerificationResult {
+            command: "node --test".into(),
+            exit_code: 1,
+            duration_ms: 1,
+            stdout_summary: "499 !== 0\n".into(),
+            stderr_summary: "(node) warning: x\n".into(),
+            truncated: false,
+            timestamp: "t".into(),
+        };
+        assert_eq!(
+            failure_detail_from_result(&result),
+            "stderr:\n(node) warning: x\nstdout:\n499 !== 0"
+        );
     }
 
     #[test]

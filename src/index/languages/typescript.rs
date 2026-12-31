@@ -17,7 +17,8 @@ pub use models::extract_data_models;
 pub use observability::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
 };
-pub use routes::extract_routes;
+pub(crate) use routes::join_prefix;
+pub use routes::{extract_file_routes, extract_routes};
 pub use symbols::extract_symbols;
 pub(crate) use symbols::{select_ts_language, select_ts_query};
 

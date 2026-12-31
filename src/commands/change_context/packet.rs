@@ -181,6 +181,43 @@ pub struct ReadSetEntry {
     pub path: String,
     pub reason: String,
     pub priority: u32,
+    /// The link that says why to read a file. Absent for `changed` and
+    /// `temporal` entries, and when no link names the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<ReadSetWhy>,
+}
+
+/// One link of a `blast` or `gone_import` entry, the strongest of its file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSetWhy {
+    /// The symbol that is used, or the name that is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// The symbol of this file that uses it (`blast`). Omitted for a use outside
+    /// any function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<String>,
+    /// First line of `used_by`; without one, the line of the use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    /// Confidence class of the call (`blast`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<crate::impact::enrichment::edge_confidence::ConfidenceClass>,
+    /// Hop of the call. Above 1, `symbol` uses a changed symbol itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop: Option<u32>,
+    /// The import that is gone, or the module of the gone name, as written
+    /// (`gone_import`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
+    /// Further links of the same file.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

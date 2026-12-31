@@ -571,6 +571,9 @@ fn verify_chain_integrity(
         &walk.ordered
     };
 
+    // What the signature line counts: the entries whose signature was checked.
+    let mut classes: Vec<SigEntryClass> = Vec::new();
+    let mut unknown_key = 0usize;
     for entry in chain_entries {
         if verify_signatures {
             let status = crate::ledger::crypto::classify_entry_signature(
@@ -598,6 +601,11 @@ fn verify_chain_integrity(
                 | crate::ledger::crypto::SignatureTrustStatus::ValidUnknownKey
                 | crate::ledger::crypto::SignatureTrustStatus::Unsigned => {}
             }
+            unknown_key += usize::from(matches!(
+                status,
+                crate::ledger::crypto::SignatureTrustStatus::ValidUnknownKey
+            ));
+            classes.push(class_for_sig_entry(true, status, signing_required, false));
         }
 
         if !should_walk_chain {
@@ -667,6 +675,7 @@ fn verify_chain_integrity(
                 "{summary} Chain head is missing but ledger entries have prev_hash values; downgrade detected."
             ));
         }
+        report_chain_signatures(entries, verify_signatures, classes, unknown_key);
         tracing::info!(
             target: "cli_summary",
             "Chain not yet started (pre-chain ledger). No chain to verify."
@@ -709,10 +718,12 @@ fn verify_chain_integrity(
     // When an export is supplied we must compare against it even if the local
     // chain head is missing or the ledger is pre-chain. A passing checkpoint
     // does not clear extra genesis.
+    #[cfg_attr(not(feature = "export"), allow(unused_mut))]
+    let mut compared: Option<String> = None;
     if let Some(export_path) = against_export {
         #[cfg(feature = "export")]
         {
-            if let Err(err) = compare_against_export_path(
+            match compare_against_export_path(
                 entries,
                 local_head.as_ref(),
                 head_is_real,
@@ -721,7 +732,8 @@ fn verify_chain_integrity(
                 export_path,
                 exact,
             ) {
-                return Err(miette::miette!("{summary} {err}"));
+                Ok(line) => compared = Some(line),
+                Err(err) => return Err(miette::miette!("{summary} {err}")),
             }
         }
         #[cfg(not(feature = "export"))]
@@ -783,6 +795,7 @@ fn verify_chain_integrity(
         ));
     }
 
+    report_chain_signatures(entries, verify_signatures, classes, unknown_key);
     if let Some(head_ref) = local_head.as_ref() {
         tracing::info!(
             target: "cli_summary",
@@ -792,8 +805,51 @@ fn verify_chain_integrity(
             head_ref.latest_entry_hash
         );
     }
+    if let Some(line) = compared {
+        tracing::info!(target: "cli_summary", "{}", line);
+    }
 
     Ok(())
+}
+
+/// The signature count of a run with the chain: the chain entries that were
+/// checked, and the entries of other origins.
+fn report_chain_signatures(
+    entries: &[crate::ledger::types::LedgerEntry],
+    verify_signatures: bool,
+    mut classes: Vec<SigEntryClass>,
+    unknown_key: usize,
+) {
+    if !verify_signatures {
+        return;
+    }
+    let mut damaged = 0;
+    for entry in entries.iter().filter(|e| e.origin != "LOCAL") {
+        classes.push(match check_foreign_entry(entry) {
+            ForeignCheck::Verified => SigEntryClass::Valid,
+            ForeignCheck::Damaged => {
+                damaged += 1;
+                SigEntryClass::Invalid
+            }
+            ForeignCheck::Unsigned
+            | ForeignCheck::AuthorNotKept
+            | ForeignCheck::LinkedProject
+            | ForeignCheck::OtherOrigin => SigEntryClass::Federated,
+        });
+    }
+    let aggregates = tally_signature_classes(classes, damaged);
+    tracing::info!(
+        target: "cli_summary",
+        "{}",
+        format_summary_line_colored(&aggregates)
+    );
+    if unknown_key > 0 {
+        tracing::info!(
+            target: "cli_summary",
+            "{}",
+            format_signature_completion_line(unknown_key)
+        );
+    }
 }
 
 /// Against-export comparison (checkpoint default or exact). Gated on `export`
@@ -807,7 +863,7 @@ fn compare_against_export_path(
     chain_length: i64,
     export_path: &Path,
     exact: bool,
-) -> Result<()> {
+) -> Result<String> {
     use crate::ledger::chain_checkpoint::{
         CheckpointMode, compare_against_export, load_checkpoint_head, ordered_local_for_head,
         ordered_local_for_head_with_head,
@@ -894,7 +950,21 @@ fn compare_against_export_path(
     } else {
         CheckpointMode::Checkpoint
     };
-    compare_against_export(&ordered, &local_head, &export_head, mode)
+    compare_against_export(&ordered, &local_head, &export_head, mode)?;
+    let relation = if exact {
+        "the live chain has the same head".to_string()
+    } else {
+        format!(
+            "the live chain holds its head, with {} entries after it",
+            local_head.length - export_head.length
+        )
+    };
+    Ok(format!(
+        "Compared with export {}: {} linked entries to head {}; {relation}.",
+        export_path.display(),
+        export_head.length,
+        export_head.latest_entry_hash
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -16,9 +16,12 @@ use crate::impact::enrichment::blast::{
 use crate::impact::enrichment::edge_confidence::{ConfidenceClass, confidence_class};
 use crate::impact::enrichment::{previous_version, removed_callers};
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, ChangedFile, ImpactPacket, SymbolChange, primary_changes,
+    AnalysisStatus, BlastEdge, BlastRadius, ChangedFile, ImpactPacket, PreviousContent,
+    SymbolChange, primary_changes,
 };
+use crate::index::call_graph::{CallGraphState, call_graph_state};
 use crate::index::derived_rows::{self, DerivedTable};
+use crate::index::languages;
 use crate::index::route_identity::{RouteKey, RouteRef, route_keys};
 use inline_handlers::InlineCalls;
 use miette::IntoDiagnostic;
@@ -102,6 +105,9 @@ impl MatchKind {
 pub struct AffectedFlowEntry {
     pub method: String,
     pub path_pattern: String,
+    /// What the route is mounted under, when that is known (0889).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler_symbol_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,7 +151,7 @@ impl AffectedFlowsReport {
         Self::with_status(AffectedFlowsStatus::Unavailable, Vec::new())
     }
 
-    fn with_status(status: AffectedFlowsStatus, extra_notes: Vec<String>) -> Self {
+    pub(crate) fn with_status(status: AffectedFlowsStatus, extra_notes: Vec<String>) -> Self {
         let mut notes = default_notes();
         notes.extend(extra_notes);
         notes.sort();
@@ -176,6 +182,7 @@ fn flow_order(a: &AffectedFlowEntry, b: &AffectedFlowEntry) -> std::cmp::Orderin
         .cmp(&b.match_kind.priority())
         .then_with(|| a.method.cmp(&b.method))
         .then_with(|| a.path_pattern.cmp(&b.path_pattern))
+        .then_with(|| a.mount_prefix.cmp(&b.mount_prefix))
         .then_with(|| a.framework.cmp(&b.framework))
         .then_with(|| {
             a.handler_symbol_name
@@ -324,6 +331,7 @@ fn load_routes(conn: &Connection) -> Result<Vec<RouteRow>, rusqlite::Error> {
         a.method
             .cmp(&b.method)
             .then_with(|| a.path_pattern.cmp(&b.path_pattern))
+            .then_with(|| a.mount_prefix.cmp(&b.mount_prefix))
             .then_with(|| a.framework.cmp(&b.framework))
             .then_with(|| {
                 a.handler_symbol_name
@@ -689,6 +697,10 @@ fn entry_from_route(route: &RouteRow, cand: MatchCandidate) -> AffectedFlowEntry
     AffectedFlowEntry {
         method: route.method.clone(),
         path_pattern: route.path_pattern.clone(),
+        mount_prefix: route
+            .mount_prefix
+            .clone()
+            .filter(|prefix| !prefix.is_empty()),
         handler_symbol_name: route.handler_symbol_name.clone(),
         handler_file,
         framework: route.framework.clone(),
@@ -967,6 +979,107 @@ pub(crate) fn attach_route_blast(
     let blast = blast.map_err(|e| miette::miette!("failed to compute the blast radius: {e}"))?;
     packet.set_blast_radius(Some(blast));
     Ok(())
+}
+
+/// The flows of a commit range for `scan --pr`: the matches and blast radius of
+/// `change-context`, from a packet of the range. Reads the store only.
+pub(crate) fn compute_range_affected_flows(
+    conn: &Connection,
+    project_root: &Path,
+    config: &Config,
+    packet: &mut ImpactPacket,
+) -> AffectedFlowsReport {
+    let unavailable = |note: String| {
+        AffectedFlowsReport::with_status(AffectedFlowsStatus::Unavailable, vec![note])
+    };
+    if let Err(e) = attach_route_blast(conn, project_root, config, packet) {
+        return unavailable(format!("callers could not be read: {e}"));
+    }
+    let opts = AffectedFlowsOpts {
+        head_hash: packet.head_hash.clone(),
+    };
+    match compute_packet_affected_flows(conn, packet, &opts) {
+        Ok(report) => mark_unread_range(conn, project_root, packet, report),
+        Err(e) => unavailable(format!("affected_flows compute failed: {e}")),
+    }
+}
+
+/// For a commit range: a report built without the symbols or the callers of the
+/// change is `incomplete`, so that no count of 0 reads as all-clear.
+pub(crate) fn mark_unread_range(
+    conn: &Connection,
+    project_root: &Path,
+    packet: &ImpactPacket,
+    mut report: AffectedFlowsReport,
+) -> AffectedFlowsReport {
+    if !matches!(
+        report.status,
+        AffectedFlowsStatus::Available | AffectedFlowsStatus::EmptyMap
+    ) {
+        return report;
+    }
+    let mut notes = Vec::new();
+    if packet.change_basis.base_commit.is_none() {
+        notes.push("The merge base of the range was not found.".to_string());
+    }
+    let mut has_code_change = false;
+    for change in primary_changes(&packet.changes) {
+        let unread = matches!(
+            change.analysis_status.symbols,
+            AnalysisStatus::ReadFailed | AnalysisStatus::ExtractionFailed
+        ) && !project_root.join(&change.path).is_dir();
+        let code = change.symbols.as_ref().is_some_and(|s| !s.is_empty());
+        // The run reads the files on disk, which can differ from the range head.
+        // A deleted file has no symbols now; its name says whether it is code.
+        let code_file = change.symbols.is_some()
+            || (change.status == "Deleted"
+                && matches!(languages::parse_symbols(&change.path, ""), Ok(Some(_))));
+        let not_compared = code_file
+            && packet
+                .change_basis
+                .files
+                .as_ref()
+                .and_then(|files| files.get(&change.path))
+                .is_some_and(|basis| {
+                    basis.other_on_disk
+                        || (basis.previous == PreviousContent::Unknown && change.status != "Added")
+                });
+        if unread || not_compared {
+            notes.push(format!(
+                "Symbols of {} could not be read as the range has them.",
+                change.path.display()
+            ));
+        }
+        has_code_change |= code || change.status == "Deleted";
+    }
+    if has_code_change && !call_graph_is_whole(conn) {
+        notes.push(
+            "Callers may be missing: the call graph is absent or incomplete. Run `ledgerful index --analyze-graph`."
+                .to_string(),
+        );
+    }
+    if !notes.is_empty() {
+        report.status = AffectedFlowsStatus::Incomplete;
+        report.notes.extend(notes);
+        report.notes.sort();
+        report.notes.dedup();
+    }
+    report
+}
+
+fn call_graph_is_whole(conn: &Connection) -> bool {
+    let has_rows = |sql: &str| {
+        conn.query_row(sql, [], |row| row.get::<_, bool>(0))
+            .unwrap_or(false)
+    };
+    match call_graph_state(conn) {
+        Ok(CallGraphState::Complete) => true,
+        Ok(CallGraphState::NeverBuilt) => {
+            has_rows("SELECT EXISTS(SELECT 1 FROM structural_edges)")
+                || has_rows("SELECT EXISTS(SELECT 1 FROM file_uses)")
+        }
+        Ok(CallGraphState::Incomplete) | Err(_) => false,
+    }
 }
 
 /// Compute affected HTTP flows for a change set.
@@ -1279,6 +1392,8 @@ mod tests {
             ),
             confidence_class: class,
             callee_id: None,
+            from_line: None,
+            to_edited: false,
         }
     }
 
@@ -2120,6 +2235,8 @@ mod tests {
                     expandable: false,
                     confidence_class: Default::default(),
                     callee_id: None,
+                    from_line: None,
+                    to_edited: false,
                 }],
                 ..Default::default()
             }),
@@ -2129,6 +2246,7 @@ mod tests {
             changed.path.clone(),
             FileBasis {
                 previous: PreviousContent::Unknown,
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison {
                     symbol_changes,

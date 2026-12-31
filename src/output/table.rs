@@ -98,13 +98,14 @@ pub fn resolve_table_style() -> TableStyleKind {
 
 /// Whether human icons should use Nerd Font private-use glyphs.
 ///
-/// False under Ascii table style so consoles without PUA fonts do not show tofu.
+/// Only when the user says that such a font is there (0888): without it they are
+/// empty boxes. False under Ascii table style.
 pub fn icons_use_nerd_glyphs() -> bool {
-    resolve_table_style() == TableStyleKind::Utf8
+    human_unicode_ok() && env_truthy("LEDGERFUL_NERD_FONT")
 }
 
-/// Thin alias of [`resolve_table_style`] `== Utf8` (same predicate as
-/// [`icons_use_nerd_glyphs`]). Residual human chrome uses this switch.
+/// Thin alias of [`resolve_table_style`] `== Utf8`. Residual human chrome uses
+/// this switch.
 pub fn human_unicode_ok() -> bool {
     resolve_table_style() == TableStyleKind::Utf8
 }
@@ -356,6 +357,33 @@ pub fn prepare_width_aware_table(table: &mut Table, style: TableStyleKind) {
 #[allow(non_snake_case)]
 mod tests {
     use super::*;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn nerd_glyphs_need_the_variable_and_the_utf8_style() {
+        let _style = TempEnv::set("LEDGERFUL_TABLE_STYLE", "utf8");
+        {
+            let _font = TempEnv::remove("LEDGERFUL_NERD_FONT");
+            assert!(!icons_use_nerd_glyphs());
+        }
+        {
+            let _font = TempEnv::set("LEDGERFUL_NERD_FONT", "1");
+            assert!(icons_use_nerd_glyphs());
+            let _ascii = TempEnv::set("LEDGERFUL_TABLE_STYLE", "ascii");
+            assert!(!icons_use_nerd_glyphs());
+        }
+        // Only `1`, `true` and `yes` turn it on.
+        let _font = TempEnv::set("LEDGERFUL_NERD_FONT", "0");
+        assert!(!icons_use_nerd_glyphs());
+    }
 
     #[test]
     fn resolve__force_ascii__wins_over_force_utf8() {
@@ -609,8 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn human_unicode_ok_matches_icons_predicate() {
-        assert_eq!(human_unicode_ok(), icons_use_nerd_glyphs());
+    fn human_unicode_ok_is_the_utf8_style() {
         assert_eq!(
             human_unicode_ok(),
             resolve_table_style() == TableStyleKind::Utf8

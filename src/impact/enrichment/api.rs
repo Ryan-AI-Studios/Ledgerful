@@ -1,5 +1,5 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, surface_changes};
-use crate::impact::packet::{ApiRoute, ImpactPacket};
+use crate::impact::packet::{ApiRoute, ImpactPacket, route_address};
 use miette::{IntoDiagnostic, Result};
 use tracing::debug;
 
@@ -29,7 +29,7 @@ impl EnrichmentProvider for ApiProvider {
             let mut stmt = conn
                 .prepare(
                     "SELECT method, path_pattern, handler_symbol_name, framework, route_source, mount_prefix, is_dynamic, route_confidence, evidence, \
-                     auth_requirements, schema_refs, owning_service, consumers \
+                     auth_requirements, schema_refs, owning_service, consumers, own_prefix, router \
                      FROM api_routes WHERE handler_file_id = ?1"
                 )
                 .into_diagnostic()?;
@@ -59,6 +59,8 @@ impl EnrichmentProvider for ApiProvider {
                         framework: row.get(3)?,
                         route_source: row.get(4)?,
                         mount_prefix: row.get(5)?,
+                        own_prefix: row.get(13)?,
+                        router: row.get(14)?,
                         is_dynamic: row.get::<_, i32>(6)? != 0,
                         route_confidence: row.get(7)?,
                         evidence: row.get(8)?,
@@ -77,7 +79,8 @@ impl EnrichmentProvider for ApiProvider {
                 if changed_file.status == "Deleted" && !compared {
                     removals.push(format!(
                         "Public API removal: {} {}",
-                        route.method, route.path_pattern
+                        route.method,
+                        route_address(route.mount_prefix.as_deref(), &route.path_pattern)
                     ));
                 }
 

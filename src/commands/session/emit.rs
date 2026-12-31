@@ -1,6 +1,8 @@
 //! Human / JSON emit for session briefing.
 
-use super::packet::SessionEnvelope;
+use super::packet::{
+    SESSION_HOTSPOT_COMMITS_CAP, SESSION_HOTSPOT_DAYS, SESSION_HOTSPOT_LIMIT, SessionEnvelope,
+};
 use crate::impact::budget::{
     AnalysisCompleteness, CompletenessStop, HOTSPOTS_BUDGET_WARN, is_overall_stop,
 };
@@ -28,6 +30,20 @@ pub(crate) fn emit_session(envelope: &SessionEnvelope, json: bool) -> Result<()>
         print_human(envelope);
     }
     Ok(())
+}
+
+/// Says what was searched: a count of 0 is true only for this window.
+fn hotspots_line(envelope: &SessionEnvelope) -> String {
+    let provenance = &envelope.hotspots.provenance;
+    let days = provenance.days_requested.unwrap_or(SESSION_HOTSPOT_DAYS);
+    let commits = provenance
+        .commits_requested
+        .unwrap_or(SESSION_HOTSPOT_COMMITS_CAP as u64);
+    let limit = provenance.limit.unwrap_or(SESSION_HOTSPOT_LIMIT as u64);
+    format!(
+        "  hotspots: {} files changed in the last {days} days (newest {commits} commits at most, tests excluded, top {limit})",
+        envelope.hotspots.files.len()
+    )
 }
 
 /// Ten-line human summary. Must not parse as JSON (0093).
@@ -86,10 +102,7 @@ pub(crate) fn format_human(envelope: &SessionEnvelope) -> String {
             envelope.change_context.read_set_total_candidates,
             envelope.change_context.read_set_capped
         ),
-        format!(
-            "  hotspots: {} files (tests excluded)",
-            envelope.hotspots.files.len()
-        ),
+        hotspots_line(envelope),
         format!(
             "  impactCache: present={} validForHead={} treeClean={}",
             envelope.impact_cache.present,

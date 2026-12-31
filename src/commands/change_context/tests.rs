@@ -57,7 +57,12 @@ fn read_set_priority_changed_then_blast_then_temporal() {
         score: 0.9,
     }];
 
-    let (set, capped, total) = build_read_set(&impact, 20, 0.75, "code");
+    let ReadSet {
+        entries: set,
+        capped,
+        total,
+        ..
+    } = build_read_set(&impact, 20, 0.75, "code");
     assert!(!capped);
     assert_eq!(total, 3);
     assert_eq!(set.len(), 3);
@@ -83,7 +88,7 @@ fn read_set_lists_only_untouched_partners_of_a_change() {
         pair("src/old.rs", "src/partner.rs"),
         pair("src/other.rs", "src/old.rs"),
     ];
-    let (set, _, _) = build_read_set(&impact, 20, 0.75, "code");
+    let set = build_read_set(&impact, 20, 0.75, "code").entries;
     let paths: Vec<&str> = set.iter().map(|entry| entry.path.as_str()).collect();
     assert_eq!(paths, ["src/new.rs", "src/partner.rs"]);
 }
@@ -108,7 +113,11 @@ fn read_set_demotes_governance_temporal_under_code_mode() {
             score: 0.99,
         },
     ];
-    let (set, _, total) = build_read_set(&impact, 20, 0.75, "code");
+    let ReadSet {
+        entries: set,
+        total,
+        ..
+    } = build_read_set(&impact, 20, 0.75, "code");
     let paths: Vec<&str> = set.iter().map(|e| e.path.as_str()).collect();
     assert!(paths.contains(&"src/a.rs"));
     assert!(paths.contains(&"src/code_partner.rs"));
@@ -122,7 +131,11 @@ fn read_set_demotes_governance_temporal_under_code_mode() {
     );
     assert_eq!(total, 2); // changed + code partner only
 
-    let (set_all, _, total_all) = build_read_set(&impact, 20, 0.75, "all");
+    let ReadSet {
+        entries: set_all,
+        total: total_all,
+        ..
+    } = build_read_set(&impact, 20, 0.75, "all");
     assert!(total_all > total);
     assert!(
         set_all
@@ -152,7 +165,7 @@ fn read_set_ignores_tree_path_that_is_only_on_the_audit_list() {
         },
     ];
     impact.discarded_tree_paths = vec![PathBuf::from("a")];
-    let (set, _, _) = build_read_set(&impact, 20, 0.7, "all");
+    let set = build_read_set(&impact, 20, 0.7, "all").entries;
     let paths: Vec<&str> = set.iter().map(|e| e.path.as_str()).collect();
     assert!(
         paths.contains(&"src/b.rs"),
@@ -172,11 +185,210 @@ fn read_set_max_files_sets_capped_flags() {
         make_changed("src/b.rs"),
         make_changed("src/c.rs"),
     ]);
-    let (set, capped, total) = build_read_set(&impact, 1, 0.75, "code");
+    let ReadSet {
+        entries: set,
+        capped,
+        total,
+        ..
+    } = build_read_set(&impact, 1, 0.75, "code");
     assert!(capped);
     assert_eq!(total, 3);
     assert_eq!(set.len(), 1);
     assert_eq!(set[0].reason, "changed");
+}
+
+/// `changed` changed files, `callers` files of the blast radius and `partners`
+/// usual partners.
+fn sized_impact(changed: usize, callers: usize, partners: usize) -> ImpactPacket {
+    let changes = (0..changed)
+        .map(|n| make_changed(&format!("src/c{n:02}.rs")))
+        .collect();
+    let mut impact = base_packet(changes);
+    impact.blast_radius = Some(BlastRadius {
+        must_touch_files: (0..callers).map(|n| format!("src/d{n:02}.rs")).collect(),
+        ..Default::default()
+    });
+    impact.temporal_couplings = (0..partners)
+        .map(|n| TemporalCoupling {
+            file_a: PathBuf::from("src/c00.rs"),
+            file_b: PathBuf::from(format!("src/t{n:02}.rs")),
+            score: 0.9,
+        })
+        .collect();
+    impact
+}
+
+#[test]
+fn read_set_changed_files_cannot_use_up_the_room_of_dependents() {
+    // (changed, dependents, limit) -> (changed, dependents) listed.
+    for (changed, callers, limit, expected) in [
+        (23, 4, 20, (16, 4)),
+        (23, 15, 20, (10, 10)),
+        (3, 30, 20, (3, 17)),
+        (5, 5, 5, (2, 3)),
+        (3, 3, 1, (1, 0)),
+        (0, 3, 1, (0, 1)),
+    ] {
+        let read = build_read_set(&sized_impact(changed, callers, 0), limit, 0.75, "code");
+        let count = |reason: &str| read.entries.iter().filter(|e| e.reason == reason).count();
+        assert_eq!(
+            (count("changed"), count("blast")),
+            expected,
+            "{changed} changed, {callers} dependents, limit {limit}"
+        );
+        assert!(read.capped);
+        assert_eq!(read.total, changed + callers);
+        assert_eq!(read.changed_left_out, changed - expected.0);
+        assert_eq!(read.dependents_left_out, callers - expected.1);
+    }
+}
+
+#[test]
+fn read_set_lists_partners_only_in_room_that_is_left() {
+    let reasons = |impact: &ImpactPacket, limit: usize| -> Vec<String> {
+        build_read_set(impact, limit, 0.75, "code")
+            .entries
+            .into_iter()
+            .map(|entry| entry.reason)
+            .collect()
+    };
+    let impact = sized_impact(2, 2, 2);
+    assert_eq!(
+        reasons(&impact, 5),
+        ["changed", "changed", "blast", "blast", "temporal"]
+    );
+    assert_eq!(
+        reasons(&impact, 4),
+        ["changed", "changed", "blast", "blast"]
+    );
+}
+
+#[test]
+fn read_set_says_why_for_each_dependent() {
+    use crate::impact::enrichment::edge_confidence::ConfidenceClass;
+    use crate::impact::packet::{BlastEdge, GoneImport, GoneName, OutsideUse};
+
+    let call = |used_by: &str, symbol: &str, line: Option<u32>| BlastEdge {
+        hop: 1,
+        direction: "caller".into(),
+        from_symbol: used_by.into(),
+        from_file: "src/user.rs".into(),
+        to_symbol: symbol.into(),
+        to_file: "src/a.rs".into(),
+        resolution_status: "RESOLVED".into(),
+        evidence: "call_expr".into(),
+        confidence: None,
+        expandable: true,
+        confidence_class: ConfidenceClass::Resolved,
+        callee_id: None,
+        from_line: line,
+        to_edited: symbol == "edited",
+    };
+    let block = OutsideUse {
+        symbol: "edited".into(),
+        line: Some(4),
+        more: 2,
+    };
+    let mut impact = base_packet(vec![make_changed("src/a.rs")]);
+    impact.blast_radius = Some(BlastRadius {
+        // `early` sorts first, but its callee was not edited.
+        edges: vec![
+            call("early", "kept", Some(1)),
+            call("late", "edited", Some(9)),
+        ],
+        must_touch_files: vec![
+            "src/user.rs".into(),
+            "src/uses.rs".into(),
+            "tests/block.rs".into(),
+        ],
+        outside_uses: [
+            ("tests/block.rs".to_string(), block),
+            // It calls the symbol as well: one link is named, all are counted.
+            (
+                "src/user.rs".to_string(),
+                OutsideUse {
+                    symbol: "edited".into(),
+                    line: Some(20),
+                    more: 0,
+                },
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    impact.change_basis.gone_imports = vec![GoneImport {
+        importer: "src/b.js".into(),
+        written: "./gone".into(),
+        optional: false,
+        in_change: false,
+    }];
+    let name = |importer: &str, name: &str| GoneName {
+        importer: importer.into(),
+        name: name.into(),
+        written: "./a".into(),
+        optional: false,
+        in_change: false,
+    };
+    impact.change_basis.gone_names = vec![name("src/b.js", "LIMIT"), name("src/c.js", "MAX")];
+    impact.temporal_couplings = vec![TemporalCoupling {
+        file_a: PathBuf::from("src/a.rs"),
+        file_b: PathBuf::from("src/partner.rs"),
+        score: 0.9,
+    }];
+
+    let entries = build_read_set(&impact, 20, 0.75, "code").entries;
+    let why: Vec<(&str, serde_json::Value)> = entries
+        .iter()
+        .map(|e| (e.path.as_str(), serde_json::to_value(&e.why).unwrap()))
+        .collect();
+    let null = serde_json::Value::Null;
+    assert_eq!(
+        why,
+        [
+            ("src/a.rs", null.clone()),
+            (
+                "src/b.js",
+                serde_json::json!({"written": "./gone", "more": 1})
+            ),
+            (
+                "src/c.js",
+                serde_json::json!({"symbol": "MAX", "written": "./a"})
+            ),
+            (
+                "src/user.rs",
+                serde_json::json!({
+                    "symbol": "edited",
+                    "usedBy": "late",
+                    "line": 9,
+                    "link": "RESOLVED",
+                    "hop": 1,
+                    "more": 2,
+                })
+            ),
+            (
+                "tests/block.rs",
+                serde_json::json!({
+                    "symbol": "edited",
+                    "line": 4,
+                    "link": "RESOLVED",
+                    "hop": 1,
+                    "more": 2,
+                })
+            ),
+            // No edge names it.
+            ("src/uses.rs", null.clone()),
+            ("src/partner.rs", null),
+        ]
+    );
+    let changed = serde_json::to_value(&entries[0]).unwrap();
+    assert!(changed.get("why").is_none(), "{changed}");
+}
+
+#[test]
+fn read_set_entry_without_why_still_reads() {
+    let entry: ReadSetEntry =
+        serde_json::from_str(r#"{"path":"src/a.rs","reason":"blast","priority":2}"#).unwrap();
+    assert_eq!(entry.why, None);
 }
 
 #[test]
@@ -1332,6 +1544,7 @@ fn make_flow_entry(i: usize) -> crate::impact::enrichment::affected_flows::Affec
     AffectedFlowEntry {
         method: "GET".into(),
         path_pattern: format!("/p{i:02}"),
+        mount_prefix: None,
         handler_symbol_name: Some(format!("h{i:02}")),
         handler_file: Some(format!("src/h{i:02}.rs")),
         framework: "Axum".into(),
@@ -1464,6 +1677,7 @@ fn summarize_affected_flows_sample_leads_with_edited_handlers() {
         changed.symbols = Some(symbols.iter().map(|(name, _)| symbol(name)).collect());
         let basis = FileBasis {
             previous: PreviousContent::Unknown,
+            other_on_disk: false,
             previous_symbols: None,
             comparison: SymbolComparison {
                 symbol_changes: symbols
@@ -1496,6 +1710,8 @@ fn summarize_affected_flows_sample_leads_with_edited_handlers() {
                 expandable: false,
                 confidence_class: Default::default(),
                 callee_id: None,
+                from_line: None,
+                to_edited: false,
             }],
             ..Default::default()
         }),
@@ -2385,6 +2601,7 @@ fn top_symbols_lists_changed_symbols_before_their_container() {
             PathBuf::from("src/lib.rs"),
             FileBasis {
                 previous: PreviousContent::Unknown,
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison {
                     symbol_changes,

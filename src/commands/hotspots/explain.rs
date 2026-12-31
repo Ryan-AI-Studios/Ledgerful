@@ -214,7 +214,11 @@ pub(crate) fn compute_hotspot_explanation_in(
             .into_iter()
             .filter(&touches_entity)
             .collect();
-        (entity_couplings, entity_audit, warning)
+        (
+            one_per_partner(&normalized_entity, entity_couplings),
+            one_per_partner(&normalized_entity, entity_audit),
+            warning,
+        )
     };
 
     let mut scored = hotspots.clone();
@@ -460,6 +464,32 @@ pub(super) fn explanation_json_envelope(
     serde_json::to_value(envelope).unwrap_or(serde_json::Value::Null)
 }
 
+/// A pair of files is scored in each direction. Keeps one row for each other
+/// file: the score of `entity`'s own changes when it is there.
+fn one_per_partner(
+    entity: &str,
+    couplings: Vec<crate::impact::packet::TemporalCoupling>,
+) -> Vec<crate::impact::packet::TemporalCoupling> {
+    let other = |c: &crate::impact::packet::TemporalCoupling| {
+        if c.file_a.to_string_lossy() == entity {
+            c.file_b.clone()
+        } else {
+            c.file_a.clone()
+        }
+    };
+    let own: std::collections::HashSet<_> = couplings
+        .iter()
+        .filter(|c| c.file_a.to_string_lossy() == entity)
+        .map(&other)
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    couplings
+        .into_iter()
+        .filter(|c| c.file_a.to_string_lossy() == entity || !own.contains(&other(c)))
+        .filter(|c| seen.insert(other(c)))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_hotspots_explain(
     storage: &StorageManager,
@@ -573,6 +603,27 @@ pub(super) fn execute_hotspots_explain(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_coupling_scored_in_both_directions_is_listed_once() {
+        let pair = |a: &str, b: &str, score| crate::impact::packet::TemporalCoupling {
+            file_a: a.into(),
+            file_b: b.into(),
+            score,
+        };
+        let listed = super::one_per_partner(
+            "a.js",
+            vec![
+                pair("t.js", "a.js", 1.0),
+                pair("a.js", "t.js", 0.8),
+                pair("u.js", "a.js", 0.7),
+            ],
+        );
+        assert_eq!(
+            listed,
+            vec![pair("a.js", "t.js", 0.8), pair("u.js", "a.js", 0.7)]
+        );
+    }
+
     use super::annotate_couplings;
 
     #[test]

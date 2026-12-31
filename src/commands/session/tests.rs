@@ -103,6 +103,25 @@ fn human_summary_is_ten_lines_and_not_json() {
     let text = format_human(&envelope);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 10, "human summary must be 10 lines: {text}");
+    assert!(
+        text.contains("hotspots: 0 files changed in the last 30 days (newest 50 commits at most, tests excluded, top 5)"),
+        "{text}"
+    );
+    let mut two = SessionEnvelope::default();
+    for path in ["src/a.rs", "src/b.rs"] {
+        two.hotspots.files.push(SessionHotspotFile {
+            path: path.to_string(),
+            score: 1.0,
+            display_score: 1.0,
+            presence: None,
+        });
+    }
+    two.hotspots.provenance.commits_requested = Some(20);
+    let counted = format_human(&two);
+    assert!(
+        counted.contains("hotspots: 2 files changed in the last 30 days (newest 20 commits"),
+        "{counted}"
+    );
     assert!(text.starts_with("Ledgerful session"));
     assert!(
         serde_json::from_str::<serde_json::Value>(&text).is_err(),

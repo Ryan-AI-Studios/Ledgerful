@@ -151,6 +151,10 @@ pub struct SurfaceChanges {
 pub struct RouteChange {
     pub method: String,
     pub path_pattern: String,
+    /// The prefix that the file itself gives the route.
+    pub own_prefix: Option<String>,
+    /// As `ApiRoute::router`.
+    pub router: Option<String>,
     pub removed: bool,
     /// No route of this method and path was there before.
     pub added: bool,
@@ -170,6 +174,9 @@ pub struct ModelChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBasis {
     pub previous: PreviousContent,
+    /// The run has a range head and the file on disk is not as that commit
+    /// holds it.
+    pub other_on_disk: bool,
     pub previous_symbols: Option<Vec<Symbol>>,
     pub comparison: SymbolComparison,
 }

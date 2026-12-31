@@ -6,8 +6,7 @@
 use crate::commands::change_context::affected_symbols;
 use crate::commands::release::pins::{GITHUB_API_BASE, GITHUB_API_VERSION};
 use crate::commands::scan::{
-    compute_pr_scan_affected_flows, compute_pr_scan_test_gaps, files_changed_between,
-    parse_pr_range, resolve_commit_oid,
+    compute_pr_scan_test_gaps, files_changed_between, parse_pr_range, resolve_commit_oid,
 };
 use crate::config::model::{Config, ReviewConfig};
 use crate::git::repo::{get_head_info, merge_base_of, open_repo};
@@ -16,7 +15,9 @@ use crate::impact::budget::{
     AnalysisCompleteness, CompletenessScope, CompletenessStop, REVIEW_BUDGET_WARN,
     completeness_for_overall, is_overall_stop, poll_overall_stop, resolve_review_budget_secs,
 };
-use crate::impact::enrichment::affected_flows::AffectedFlowsReport;
+use crate::impact::enrichment::affected_flows::{
+    AffectedFlowsOpts, AffectedFlowsReport, compute_pr_affected_flows_soft, mark_unread_range,
+};
 use crate::impact::enrichment::test_gaps::TestGapsReport;
 use crate::ledger::db::LedgerDb;
 use crate::state::layout::Layout;
@@ -707,8 +708,20 @@ fn compose_impact(
             head_commit,
         },
     );
+    let mut flows = AffectedFlowsReport::unavailable();
     let (blast, symbols, completeness) = match impact {
         Ok(packet) => {
+            // The flows of this packet have the callers; none attached is unknown.
+            if let Some(found) = packet.affected_flows.clone() {
+                flows = mark_unread_range(storage.get_connection(), work_dir, &packet, found);
+            } else if packet.changes.is_empty() {
+                flows = compute_pr_affected_flows_soft(
+                    Some(storage.get_connection()),
+                    &packet.changes,
+                    None,
+                    &AffectedFlowsOpts::default(),
+                );
+            }
             let (blast, symbols) = review_blast_from_packet(
                 &packet,
                 files_scanned,
@@ -740,7 +753,6 @@ fn compose_impact(
         ),
         None => {
             let gaps = compute_pr_scan_test_gaps(layout, snapshot);
-            let flows = compute_pr_scan_affected_flows(layout, snapshot);
             (tests_from_gaps(&gaps), contracts_from_flows(&flows))
         }
     };

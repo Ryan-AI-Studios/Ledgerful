@@ -58,6 +58,9 @@ impl Checkout {
             &template,
         ]);
         checkout.git(&["config", "core.autocrlf", "false"]);
+        // An identity of the repository itself must not stop evidence (0888).
+        checkout.git(&["config", "user.name", "Evidence Fixture"]);
+        checkout.git(&["config", "user.email", "fixture@example.invalid"]);
         checkout.write(".gitignore", ".ledgerful/\n.ignore\n");
         checkout
     }

@@ -18,6 +18,29 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Routes of a range, failure output and text fixes (0888)
+
+- `scan --pr` and `review` read the symbols and callers of the range. With an index, `affectedFlows` (in `review`: `contracts`) can list routes where it listed none. With an index, the status is `incomplete` when the call graph or the symbols of a changed file cannot be read, also when a changed code file on disk is not as the head of the range holds it. The risk level of `scan --pr` is unchanged, and so is `schemaVersion`. The GitHub Action before the version that reads `matchKind` `inline_handler` refuses a report with such a row: update `ledgerful-action` before you pin this engine in it. It matters only in a workflow that keeps an index.
+- `stdout_summary` and `stderr_summary` of a verify result hold the whole stream up to 4,000 characters. A longer one keeps its first lines, its end and the first line that reports a failure with what follows, about 4,600 characters at most; `... N lines left out ...` marks each cut. In a cut output, a line longer than 600 characters keeps its start and its end.
+- `failureDetail` (text and `verify --json`) holds `stderr:` and `stdout:` sections when both streams have text, and can have many lines. Before, it was stderr alone when stderr had text.
+- `verify --signatures --chain` and `--against-export --signatures` print the `Signature verification summary` line. `--against-export` adds a line `Compared with export ...`.
+- `hotspots explain` lists one coupling for each other file, also in `--json` (`couplings`, `couplingsAudit`).
+- The hotspots line of `session` reads `N files changed in the last 30 days (newest 50 commits at most, tests excluded, top 5)`; the number of commits is lower when `hotspots.max_commits` is.
+- `ledger search`, `ledger status` and `audit` print `+`, `~`, `-`, `*`, `!` or no icon in the UTF-8 table style, where they printed characters of a "Nerd Font". Set `LEDGERFUL_NERD_FONT=1` for those characters. The ASCII style is unchanged.
+- Change evidence and `attest-baseline` accept a repository whose own `.git/config` sets `user.name`, `user.email`, `user.signingkey`, `user.useConfigOnly` or `commit.gpgsign`. Before, it answered `scope-unavailable`.
+- `architecture check` as text names the first ten violations below `Violations N`.
+
+### A route shows the prefix that another file mounts it under (0889)
+
+For Express, Fastify, FastAPI and Flask, `mountPrefix` and `mountedPath` now hold the prefix of a mount in another file, such as `app.use("/orders", ordersRouter)` in `app.js`. So `endpoints`, `security` and the route keys can differ from before, and `isDynamic` follows the whole path. A row of `affectedFlows.flows` (and of `contracts` in `review`) has the new field `mountPrefix` when the prefix is known; `pathPattern` is unchanged. The risk reasons `Public API route change`, `removal` and `route added` name the whole address, so their text differs from before for every route with a prefix. A mount in another file is taken from the indexed routes of the same router: a route of a router that has none yet shows only the prefix of its own file until the next index. A migration adds two columns and the table `route_mounts`: the first command of the new release upgrades `ledger.db` from schema 65 to 66, no command undoes it, and an older release can then not write to the project (the note on schema 65 below says what stops in that case). Run `ledgerful index --incremental` once after the update; it reads the script and Python files again. No `schemaVersion` change. What is followed is under "Which Express and Fastify routes are read" and "Which Flask and FastAPI routes are read" in `docs/Features.md`.
+
+### Health score and hotspot level of the dashboard API (0890)
+
+- `health_score` of `/api/projects` reads the working tree. Clean: the impact report does not count. With changes: the report counts when it was made for the current HEAD and analyzed exactly the files that are changed now (a further edit of the same files does not show); otherwise the risk is unknown and costs 40 points. Without a git repository, or when git cannot be read, the score is as before. So a `status` can change in both directions. Each request now reads the git status of the project.
+- `riskLevel` of `/api/hotspots` and of the hotspots in `/api/snapshot` is at most `MEDIUM` for a file of complexity below 10 and at most `HIGH` below 20. `riskScore`, `displayScore` and `rank` are unchanged.
+
+No migration and no `schemaVersion` change.
+
 ### Gin and `net/http` routes are read from the syntax (0883)
 
 The handler of a Gin route is the last argument: in `r.POST("/x", auth, pay)` it is `pay`, not `auth`. `r.Handle("GET", "/x", h)` is a `gin` route `GET /x`, not a `nethttp` route with path `GET`. Routes on `Group` objects, on parameters and fields of a Gin type and from `Match` are now listed, with the prefix of the groups in `mountPrefix` and `mountedPath` and `mountProvenance` `nest`; the path of such a route can be empty. A handler that is a call is `<unknown>`, not the last word of its text. `Handle` and `HandleFunc` on an object that is not a `ServeMux` are listed only under the rules below, so `bus.Handle("created", f)` is no route. So a change can have other route reasons and another risk level. Run `ledgerful index --incremental` once after the update; it reads the Go files again. No migration and no `schemaVersion` change. The forms that are read are under "Which Gin and `net/http` routes are read" in `docs/Features.md`.

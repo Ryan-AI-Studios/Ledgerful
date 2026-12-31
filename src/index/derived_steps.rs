@@ -72,6 +72,8 @@ pub(crate) struct StepStats {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Outputs {
     api_routes: (i64, Option<String>),
+    /// The mounts of other files, which the prefixes of the routes come from.
+    route_mounts: (i64, Option<i64>),
     data_models: (i64, Option<String>),
     observability_patterns: (i64, Option<String>),
     structural_edges: (i64, Option<i64>),
@@ -316,6 +318,11 @@ fn outputs(conn: &Connection) -> Result<Outputs> {
     };
     Ok(Outputs {
         api_routes: rows(DerivedTable::ApiRoutes)?,
+        route_mounts: conn
+            .query_row("SELECT COUNT(*), MAX(id) FROM route_mounts", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .into_diagnostic()?,
         data_models: rows(DerivedTable::DataModels)?,
         observability_patterns: rows(DerivedTable::Observability)?,
         structural_edges: conn

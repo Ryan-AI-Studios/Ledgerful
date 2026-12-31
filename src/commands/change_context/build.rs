@@ -10,6 +10,7 @@ use crate::impact::budget::is_overall_stop;
 use crate::impact::enrichment::blast::{JAVA_CALLERS_UNKNOWN_NOTE, SeedLookup};
 use crate::impact::enrichment::change_hints::LinkCount;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
+use crate::impact::enrichment::edge_confidence::ConfidenceClass;
 use crate::impact::packet::{ImpactPacket, RiskLevel, RiskReason, SymbolChange, primary_changes};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::state::damaged_database::Look;
@@ -99,19 +100,25 @@ pub fn build_change_context(
 
     let path_mode =
         crate::impact::path_class::path_mode_from_include_governance(opts.include_governance);
-    let (read_set, read_set_capped, read_set_total_candidates) = build_read_set(
+    let ReadSet {
+        entries: read_set,
+        capped: read_set_capped,
+        total: read_set_total_candidates,
+        changed_left_out,
+        dependents_left_out,
+    } = build_read_set(
         &impact,
         opts.max_files,
         config.temporal.coupling_threshold,
         path_mode,
     );
 
-    if read_set_capped {
-        analysis_warnings.push(format!(
-            "readSet capped at {} of {} candidates; use `ledgerful scan --impact --json` for full set",
+    let cap_note = read_set_capped.then(|| {
+        format!(
+            "readSet capped at {} of {} candidates; {changed_left_out} changed files and {dependents_left_out} dependents left out; use `ledgerful scan --impact --json` for full set",
             opts.max_files, read_set_total_candidates
-        ));
-    }
+        )
+    });
 
     let has_file_changes = !impact.changes.is_empty();
     // A clean tree says nothing when the open transactions are unknown (0871).
@@ -167,6 +174,8 @@ pub fn build_change_context(
     // Never trimmed away: without it a low risk level reads as complete.
     let derived_note = crate::index::derived_rows::risk_note(storage.get_connection());
     warnings.extend(derived_note.clone());
+    // Nor this one: it says that changed files are missing from the list.
+    warnings.extend(cap_note);
     warnings.extend(ledger_warnings);
     warnings.sort();
     warnings.dedup();
@@ -664,59 +673,97 @@ pub(crate) fn next_actions_for_class(class: NotReadyErrorClass) -> Vec<String> {
     }
 }
 
+/// The read list and what its limit left out.
+pub(crate) struct ReadSet {
+    pub entries: Vec<ReadSetEntry>,
+    pub capped: bool,
+    /// Entries before the limit.
+    pub total: usize,
+    pub changed_left_out: usize,
+    /// `gone_import` and `blast` entries that the limit cut.
+    pub dependents_left_out: usize,
+}
+
+/// The changed files, the files that depend on them (`gone_import`, `blast`)
+/// and the usual partners, in this order.
+///
+/// When the changed files and the dependents do not fit together, the
+/// dependents get up to half of `max_files`, rounded up, so that changed files
+/// cannot fill the list. A changed file keeps the last place. Room that a group
+/// does not need goes to the others: changed, dependents, partners.
 pub(crate) fn build_read_set(
     impact: &ImpactPacket,
     max_files: usize,
     coupling_threshold: f32,
     path_mode: &str,
-) -> (Vec<ReadSetEntry>, bool, usize) {
+) -> ReadSet {
     let max_files = max_files.max(1);
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut candidates: Vec<ReadSetEntry> = Vec::new();
+    let entry = |path: String, reason: &str, priority: u32, why: Option<ReadSetWhy>| ReadSetEntry {
+        path,
+        reason: reason.to_string(),
+        priority,
+        why,
+    };
 
     // Priority 1: changed files (stable path sort already on packet after finalize)
-    let mut changed: Vec<String> = impact
+    let mut paths: Vec<String> = impact
         .changes
         .iter()
         .map(|c| normalize_path(&c.path))
         .collect();
-    changed.sort();
-    changed.dedup();
-    for path in changed {
-        if seen.insert(path.clone()) {
-            candidates.push(ReadSetEntry {
-                path,
-                reason: "changed".to_string(),
-                priority: 1,
-            });
-        }
-    }
+    paths.sort();
+    paths.dedup();
+    let mut changed: Vec<ReadSetEntry> = paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .map(|path| entry(path, "changed", 1, None))
+        .collect();
 
     // Priority 2: files that import a file that is gone, then blast must-touch
+    let mut gone = gone_links(impact);
+    let mut dependents: Vec<ReadSetEntry> = Vec::new();
     for path in gone_importers(impact) {
         if seen.insert(path.clone()) {
-            candidates.push(ReadSetEntry {
-                path,
-                reason: "gone_import".to_string(),
-                priority: 2,
-            });
+            let why = gone.remove(&path);
+            dependents.push(entry(path, "gone_import", 2, why));
         }
     }
     if let Some(ref blast) = impact.blast_radius {
+        let links = blast.file_links();
         for path in blast.read_order() {
             if seen.insert(path.clone()) {
-                candidates.push(ReadSetEntry {
-                    path,
-                    reason: "blast".to_string(),
-                    priority: 2,
-                });
+                let link = links.get(&path);
+                let called = link.is_some_and(|l| l.edge.hop == 1 && l.edge.is_sure());
+                let outside = blast.outside_uses.get(&path);
+                let why = match outside {
+                    Some(used) if !called => Some(ReadSetWhy {
+                        symbol: Some(used.symbol.clone()),
+                        line: used.line,
+                        // Only sure uses are stored.
+                        link: Some(ConfidenceClass::Resolved),
+                        hop: Some(1),
+                        more: used.more + link.map_or(0, |link| link.more + 1),
+                        ..Default::default()
+                    }),
+                    _ => link.map(|link| ReadSetWhy {
+                        symbol: Some(link.edge.to_symbol.clone()),
+                        used_by: Some(link.edge.from_symbol.clone()),
+                        line: link.edge.from_line,
+                        link: Some(link.edge.confidence_class),
+                        hop: Some(link.edge.hop),
+                        written: None,
+                        more: link.more + outside.map_or(0, |used| used.more + 1),
+                    }),
+                };
+                dependents.push(entry(path, "blast", 2, why));
             }
         }
     }
 
     // Priority 3: temporal coupling partners above threshold (code-mode demotion)
     let touched = crate::impact::temporal::TouchedPaths::of(&impact.changes);
-    let mut temporal: Vec<String> = Vec::new();
+    let mut partners: Vec<String> = Vec::new();
     for tc in &impact.temporal_couplings {
         if tc.score < coupling_threshold {
             continue;
@@ -727,25 +774,62 @@ pub(crate) fn build_read_set(
         let a = normalize_path(&tc.file_a);
         let b = normalize_path(partner);
         if !crate::impact::path_class::should_demote_pair(&a, &b, path_mode) {
-            temporal.push(b);
+            partners.push(b);
         }
     }
-    temporal.sort();
-    temporal.dedup();
-    for path in temporal {
-        if seen.insert(path.clone()) {
-            candidates.push(ReadSetEntry {
-                path,
-                reason: "temporal".to_string(),
-                priority: 3,
-            });
-        }
-    }
+    partners.sort();
+    partners.dedup();
+    let mut temporal: Vec<ReadSetEntry> = partners
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .map(|path| entry(path, "temporal", 3, None))
+        .collect();
 
-    let total = candidates.len();
-    let capped = total > max_files;
-    candidates.truncate(max_files);
-    (candidates, capped, total)
+    let (all_changed, all_dependents) = (changed.len(), dependents.len());
+    let total = all_changed + all_dependents + temporal.len();
+    let share = max_files.div_ceil(2).min(max_files - 1);
+    changed.truncate(max_files - all_dependents.min(share));
+    dependents.truncate(max_files - changed.len());
+    temporal.truncate(max_files - changed.len() - dependents.len());
+
+    let changed_left_out = all_changed - changed.len();
+    let dependents_left_out = all_dependents - dependents.len();
+    let mut entries = changed;
+    entries.append(&mut dependents);
+    entries.append(&mut temporal);
+    ReadSet {
+        entries,
+        capped: total > max_files,
+        total,
+        changed_left_out,
+        dependents_left_out,
+    }
+}
+
+/// Why each importer of [`gone_importers`] is listed: the first import or name
+/// that is gone, and how many others it has.
+fn gone_links(impact: &ImpactPacket) -> BTreeMap<String, ReadSetWhy> {
+    let basis = &impact.change_basis;
+    let imports = basis
+        .gone_imports
+        .iter()
+        .map(|gone| (&gone.importer, None, &gone.written));
+    let names = basis
+        .gone_names
+        .iter()
+        .map(|gone| (&gone.importer, Some(&gone.name), &gone.written));
+    let mut links: BTreeMap<String, ReadSetWhy> = BTreeMap::new();
+    for (importer, symbol, written) in imports.chain(names) {
+        links
+            .entry(importer.clone())
+            .and_modify(|why| why.more += 1)
+            .or_insert_with(|| ReadSetWhy {
+                symbol: symbol.cloned(),
+                written: Some(written.clone()),
+                ..Default::default()
+            });
+    }
+    links
 }
 
 /// The files that import a file or a name that is gone, each once, the first

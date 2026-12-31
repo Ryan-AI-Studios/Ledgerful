@@ -153,7 +153,7 @@ use super::git::{
     exact_oid, read_error as git_read_error, read_loose, resolve_head, visit_tree_entries,
 };
 use super::git_config::{
-    LocalGitConfigError, LocalGitPolicy, MAX_LOCAL_GIT_CONFIG_BYTES, admit_local_git_config_with,
+    LocalGitConfigError, LocalGitPolicy, MAX_LOCAL_GIT_CONFIG_BYTES, admit_local_git_config,
 };
 use super::inventory::{
     InventoryError, InventoryLimits, InventoryPass, InventoryRead, reason as inventory_error,
@@ -449,16 +449,11 @@ impl<'a> Observation<'a> {
     }
 
     pub(crate) fn observe_local_git_config(&mut self) -> PackResult<&LocalGitPolicy> {
-        self.observe_local_git_config_with(false)
-    }
-
-    fn observe_local_git_config_with(&mut self, proposal: bool) -> PackResult<&LocalGitPolicy> {
         self.work.charge(0)?;
         self.git_config
             .get_or_insert_with(|| {
                 let raw = read_local_git_config(&self.root, &mut self.io, &mut self.work)?;
-                let policy = admit_local_git_config_with(raw.as_ref(), proposal)
-                    .map_err(git_config_error)?;
+                let policy = admit_local_git_config(raw.as_ref()).map_err(git_config_error)?;
                 self.work.charge(0)?;
                 Ok(ObservedLocalGitConfig { raw, policy })
             })

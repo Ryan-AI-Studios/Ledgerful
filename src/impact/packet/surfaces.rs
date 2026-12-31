@@ -40,6 +40,14 @@ pub struct ApiRoute {
     pub framework: String,
     pub route_source: String,
     pub mount_prefix: Option<String>,
+    /// The part of `mount_prefix` that the file of the route gives itself. A
+    /// mount in another file can replace it (Flask).
+    #[serde(skip)]
+    pub own_prefix: Option<String>,
+    /// The name under which the router of the route leaves its file, when it
+    /// does. A mount in another file is of this router.
+    #[serde(skip)]
+    pub router: Option<String>,
     pub is_dynamic: bool,
     pub route_confidence: f64,
     pub evidence: String,
@@ -107,4 +115,23 @@ pub struct Service {
     pub topics: Vec<String>,
     #[serde(default)]
     pub rpc_endpoints: Vec<String>,
+}
+
+/// The address of a route below the prefix that it is mounted under.
+pub(crate) fn join_mount(prefix: &str, path: &str) -> String {
+    // Flask and FastAPI mount an empty path at the prefix itself (0882).
+    if path.is_empty() {
+        return prefix.to_string();
+    }
+    let prefix = prefix.trim_end_matches('/');
+    if path.starts_with('/') {
+        format!("{prefix}{path}")
+    } else {
+        format!("{prefix}/{path}")
+    }
+}
+
+/// [`join_mount`], or `path` itself without a prefix.
+pub(crate) fn route_address(prefix: Option<&str>, path: &str) -> String {
+    prefix.map_or_else(|| path.to_string(), |prefix| join_mount(prefix, path))
 }

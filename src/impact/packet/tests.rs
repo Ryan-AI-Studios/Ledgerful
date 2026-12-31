@@ -97,6 +97,8 @@ fn test_schema_stability_golden() {
                 framework: "axum".to_string(),
                 route_source: "file".to_string(),
                 mount_prefix: None,
+                own_prefix: None,
+                router: None,
                 is_dynamic: false,
                 route_confidence: 1.0,
                 evidence: "ev".to_string(),
@@ -153,6 +155,8 @@ fn test_schema_stability_golden() {
                 confidence_class:
                     crate::impact::enrichment::edge_confidence::ConfidenceClass::ScipBound,
                 callee_id: None,
+                from_line: None,
+                to_edited: false,
             }],
             must_touch_files: vec!["x.rs".to_string()],
             must_touch_symbols: vec!["x".to_string()],
@@ -165,6 +169,7 @@ fn test_schema_stability_golden() {
                 ..Default::default()
             },
             priority_files: Default::default(),
+            outside_uses: Default::default(),
         }),
         centrality_risks: vec![CentralityRisk {
             symbol_name: "main".to_string(),
@@ -1295,6 +1300,8 @@ fn test_nested_api_route_field_order() {
         framework: "axum".into(),
         route_source: "src/main.rs".into(),
         mount_prefix: None,
+        own_prefix: None,
+        router: None,
         is_dynamic: false,
         route_confidence: 1.0,
         evidence: "regex".into(),
@@ -2073,6 +2080,7 @@ fn test_finalize_sorts_affected_flows() {
                 AffectedFlowEntry {
                     method: "POST".to_string(),
                     path_pattern: "/b".to_string(),
+                    mount_prefix: None,
                     handler_symbol_name: Some("b".to_string()),
                     handler_file: None,
                     framework: "Axum".to_string(),
@@ -2084,6 +2092,7 @@ fn test_finalize_sorts_affected_flows() {
                 AffectedFlowEntry {
                     method: "GET".to_string(),
                     path_pattern: "/a".to_string(),
+                    mount_prefix: None,
                     handler_symbol_name: Some("a".to_string()),
                     handler_file: None,
                     framework: "Axum".to_string(),
@@ -2120,6 +2129,7 @@ fn test_affected_flows_present_exact_keys_when_some() {
                 flows: vec![AffectedFlowEntry {
                     method: "GET".to_string(),
                     path_pattern: "/x".to_string(),
+                    mount_prefix: None,
                     handler_symbol_name: Some("x".to_string()),
                     handler_file: Some("src/x.rs".to_string()),
                     framework: "Axum".to_string(),
@@ -3062,6 +3072,8 @@ fn test_public_facade_imports_work() {
         expandable: true,
         confidence_class: crate::impact::enrichment::edge_confidence::ConfidenceClass::ScipBound,
         callee_id: None,
+        from_line: None,
+        to_edited: false,
     };
     let _ = CentralityRisk {
         symbol_name: "main".to_string(),
@@ -3085,6 +3097,8 @@ fn test_public_facade_imports_work() {
         framework: "axum".to_string(),
         route_source: "file".to_string(),
         mount_prefix: None,
+        own_prefix: None,
+        router: None,
         is_dynamic: false,
         route_confidence: 1.0,
         evidence: "e".to_string(),

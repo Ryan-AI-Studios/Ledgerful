@@ -641,7 +641,7 @@ fn a_layer_or_prefix_of_the_router_expression_counts_for_its_routes() {
 
     let nested = "pub fn app() -> Router {\n    Router::new().nest(\"/v1\", Router::new().route(\"/users\", get(list_users)))\n}\n";
     let run = edit("routes.rs", nested, &replaced(nested, "/v1", "/v2"));
-    assert_eq!(run.reasons(), CHANGED_USERS);
+    assert_eq!(run.reasons(), ["Public API route change: GET /v2/users"]);
 }
 
 #[test]

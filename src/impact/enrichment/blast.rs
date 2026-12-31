@@ -10,8 +10,8 @@ use crate::impact::enrichment::edge_confidence::{
 };
 use crate::impact::enrichment::removed_callers::{REMOVED_EVIDENCE, RemovedCallers};
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
-    SymbolChange, TestCoverage, primary_changes,
+    BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, OutsideUse,
+    StructuralCoupling, SymbolChange, TestCoverage, primary_changes,
 };
 use crate::index::resolve::{Family, c_definitions, file_family};
 use crate::index::symbols::{META_IN_TESTS, Symbol};
@@ -458,6 +458,8 @@ pub(super) struct RawEdge {
     pub(super) resolution_status: String,
     pub(super) evidence: String,
     pub(super) confidence: Option<f64>,
+    /// First line of the caller, when the index has it.
+    pub(super) caller_line: Option<u32>,
 }
 
 fn query_callers_of(
@@ -485,7 +487,8 @@ fn query_callers_of(
     let sql = format!(
         "SELECT se.caller_symbol_id, {caller}, pf_caller.file_path,
                 se.callee_symbol_id, {callee}, pf_callee.file_path,
-                se.resolution_status, IFNULL(se.evidence, ''), se.confidence
+                se.resolution_status, IFNULL(se.evidence, ''), se.confidence,
+                ps_caller.line_start
          FROM structural_edges se
          JOIN project_symbols ps_caller ON se.caller_symbol_id = ps_caller.id
          JOIN project_files pf_caller ON se.caller_file_id = pf_caller.id
@@ -512,6 +515,7 @@ fn query_callers_of(
                 resolution_status: row.get(6)?,
                 evidence: row.get(7)?,
                 confidence: Some(conf),
+                caller_line: row.get(9)?,
             })
         })
         .into_diagnostic()?;
@@ -562,6 +566,7 @@ struct FileUseOf {
     callee_id: i64,
     callee_name: String,
     file: String,
+    line: Option<u32>,
 }
 
 fn query_file_uses_of(conn: &Connection, callee_ids: &[i64]) -> Result<Vec<FileUseOf>> {
@@ -570,7 +575,7 @@ fn query_file_uses_of(conn: &Connection, callee_ids: &[i64]) -> Result<Vec<FileU
     }
     let placeholders = vec!["?"; callee_ids.len()].join(", ");
     let sql = format!(
-        "SELECT u.callee_symbol_id, {callee}, pf.file_path
+        "SELECT u.callee_symbol_id, {callee}, pf.file_path, u.line
          FROM file_uses u
          JOIN project_symbols ps_callee ON ps_callee.id = u.callee_symbol_id
          JOIN project_files pf ON pf.id = u.file_id
@@ -584,6 +589,7 @@ fn query_file_uses_of(conn: &Connection, callee_ids: &[i64]) -> Result<Vec<FileU
             callee_id: row.get(0)?,
             callee_name: row.get(1)?,
             file: normalize_path(&row.get::<_, String>(2)?),
+            line: u32::try_from(row.get::<_, i64>(3)?).ok(),
         })
     })
     .into_diagnostic()?
@@ -647,6 +653,8 @@ fn raw_to_blast_edge(raw: &RawEdge, hop: u32) -> BlastEdge {
         expandable,
         confidence_class: class,
         callee_id: Some(raw.callee_id),
+        from_line: raw.caller_line,
+        to_edited: false,
     }
 }
 
@@ -702,6 +710,7 @@ pub(crate) fn compute_blast_with_removed(
         honesty_notes: Vec::new(),
         confidence_summary: EdgeConfidenceSummary::default(),
         priority_files: BTreeSet::new(),
+        outside_uses: BTreeMap::new(),
     };
 
     if seeds.is_empty() && removed.ids.is_empty() {
@@ -787,7 +796,8 @@ pub(crate) fn compute_blast_with_removed(
             ));
             break;
         }
-        let edge = raw_to_blast_edge(raw, 1);
+        let mut edge = raw_to_blast_edge(raw, 1);
+        edge.to_edited = compared && edited_ids.contains(&raw.callee_id);
         if edge.expandable {
             expandable_ids.insert(raw.caller_id);
             if edited_ids.contains(&raw.callee_id) {
@@ -913,6 +923,18 @@ pub(crate) fn compute_blast_with_removed(
     }
     for (file, edited) in using {
         files.insert(file.to_string());
+        let uses: Vec<&FileUseOf> = file_uses.iter().filter(|used| used.file == file).collect();
+        let first = uses
+            .iter()
+            .min_by_key(|used| (!edited_ids.contains(&used.callee_id), used.line));
+        if let Some(first) = first {
+            let used = OutsideUse {
+                symbol: first.callee_name.clone(),
+                line: first.line,
+                more: uses.len().saturating_sub(1),
+            };
+            result.outside_uses.insert(file.to_string(), used);
+        }
         if compared && edited {
             result.priority_files.insert(file.to_string());
         }
@@ -1825,6 +1847,7 @@ mod tests {
             PathBuf::from("src/seed.rs"),
             FileBasis {
                 previous: PreviousContent::Unknown,
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison {
                     symbol_changes,
@@ -2081,6 +2104,8 @@ mod tests {
                     confidence_class:
                         crate::impact::enrichment::edge_confidence::ConfidenceClass::Resolved,
                     callee_id: Some(1),
+                    from_line: None,
+                    to_edited: false,
                 },
                 BlastEdge {
                     hop: 2,
@@ -2096,6 +2121,8 @@ mod tests {
                     confidence_class:
                         crate::impact::enrichment::edge_confidence::ConfidenceClass::ScipBound,
                     callee_id: None,
+                    from_line: None,
+                    to_edited: false,
                 },
             ],
             ..Default::default()

@@ -27,4 +27,5 @@ pub mod selection_evidence;
 pub mod semantic_predictor;
 pub mod signatures;
 pub mod suggestions;
+pub(crate) mod summary;
 pub mod timeouts;

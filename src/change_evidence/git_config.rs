@@ -41,13 +41,6 @@ pub(crate) enum LocalGitConfigError {
 /// The caller supplies only the bounded contained `.git/config` snapshot.
 /// Successful admission establishes local policy for SHA-1 and files refs.
 pub(crate) fn admit_local_git_config(bytes: &[u8]) -> Result<LocalGitPolicy, LocalGitConfigError> {
-    admit_local_git_config_with(bytes, false)
-}
-
-pub(super) fn admit_local_git_config_with(
-    bytes: &[u8],
-    proposal: bool,
-) -> Result<LocalGitPolicy, LocalGitConfigError> {
     if bytes.len() > MAX_LOCAL_GIT_CONFIG_BYTES {
         return Err(LocalGitConfigError::Bytes);
     }
@@ -64,7 +57,7 @@ pub(super) fn admit_local_git_config_with(
         },
     )
     .map_err(|_| LocalGitConfigError::Invalid)?;
-    check_fields(&config, proposal)?;
+    check_fields(&config)?;
 
     let format_version = config
         .integer("core.repositoryformatversion")
@@ -169,7 +162,7 @@ pub(super) fn admit_discovery_home_config(bytes: &[u8]) -> bool {
     true
 }
 
-fn check_fields(config: &config::File, proposal: bool) -> Result<(), LocalGitConfigError> {
+fn check_fields(config: &config::File) -> Result<(), LocalGitConfigError> {
     let mut seen_core = [false; CORE.len()];
     let mut seen_extensions = [false; EXTENSIONS.len()];
     for section in config.sections() {
@@ -185,12 +178,12 @@ fn check_fields(config: &config::File, proposal: bool) -> Result<(), LocalGitCon
             }
             Some(sub) if !sub.is_empty() && name.eq_ignore_ascii_case("remote") => (&REMOTE, None),
             Some(sub) if !sub.is_empty() && name.eq_ignore_ascii_case("branch") => (&BRANCH, None),
-            // These fields only affect Git identity and commit creation, which
-            // the proposal neither calls nor uses to interpret stored source.
-            None if proposal && name.eq_ignore_ascii_case("user") => {
+            // These fields only affect Git identity and commit creation. No
+            // reader here makes commits or reads stored source by them.
+            None if name.eq_ignore_ascii_case("user") => {
                 (&["name", "email", "signingkey", "useconfigonly"], None)
             }
-            None if proposal && name.eq_ignore_ascii_case("commit") => (&["gpgsign"], None),
+            None if name.eq_ignore_ascii_case("commit") => (&["gpgsign"], None),
             _ => return Err(LocalGitConfigError::Unsupported),
         };
         for value_name in section.body().value_names() {
@@ -215,4 +208,35 @@ fn boolean(config: &config::File, key: &str) -> Result<Option<bool>, LocalGitCon
     config
         .boolean(key)
         .map_err(|_| LocalGitConfigError::Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CORE_ONLY: &str = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+
+    #[test]
+    fn a_git_identity_of_the_repository_is_accepted_and_nothing_else_new() {
+        let admit = |more: &str| admit_local_git_config(format!("{CORE_ONLY}{more}").as_bytes());
+        let plain = admit("").unwrap();
+        for identity in [
+            "[user]\n\tname = Sam\n\temail = sam@example.com\n\tsigningkey = AB12\n",
+            "[commit]\n\tgpgsign = true\n",
+        ] {
+            assert_eq!(admit(identity).as_ref(), Ok(&plain), "{identity}");
+        }
+        for refused in [
+            "[user]\n\tpassword = x\n",
+            "[commit]\n\ttemplate = x\n",
+            "[include]\n\tpath = other\n",
+            "[core]\n\thooksPath = other\n",
+        ] {
+            assert_eq!(
+                admit(refused),
+                Err(LocalGitConfigError::Unsupported),
+                "{refused}"
+            );
+        }
+    }
 }

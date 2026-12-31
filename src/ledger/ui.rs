@@ -1,5 +1,5 @@
 use crate::ledger::types::{Category, ChangeType};
-use crate::output::table::icons_use_nerd_glyphs;
+use crate::output::table::{human_unicode_ok, icons_use_nerd_glyphs};
 use owo_colors::{OwoColorize, Stream};
 
 #[derive(Debug, Clone, Copy)]
@@ -144,9 +144,8 @@ fn colorize_change(change_type: &ChangeType, raw: String) -> String {
 }
 
 pub fn get_status_icon(status: LedgerStatus) -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = status_icon_raw(status, use_nerd);
-    if use_nerd {
+    let raw = status_icon_raw(status, icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         colorize_status(status, raw)
     } else {
         raw
@@ -154,9 +153,8 @@ pub fn get_status_icon(status: LedgerStatus) -> String {
 }
 
 pub fn get_category_icon(category: &Category) -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = category_icon_raw(category, use_nerd);
-    if use_nerd {
+    let raw = category_icon_raw(category, icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         colorize_category(category, raw)
     } else {
         raw
@@ -164,9 +162,8 @@ pub fn get_category_icon(category: &Category) -> String {
 }
 
 pub fn get_change_type_icon(change_type: &ChangeType) -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = change_type_icon_raw(change_type, use_nerd);
-    if use_nerd {
+    let raw = change_type_icon_raw(change_type, icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         colorize_change(change_type, raw)
     } else {
         raw
@@ -174,9 +171,8 @@ pub fn get_change_type_icon(change_type: &ChangeType) -> String {
 }
 
 pub fn breaking_icon() -> String {
-    let use_nerd = icons_use_nerd_glyphs();
-    let raw = breaking_icon_raw(use_nerd);
-    if use_nerd {
+    let raw = breaking_icon_raw(icons_use_nerd_glyphs());
+    if human_unicode_ok() {
         raw.if_supports_color(Stream::Stdout, |s| s.red())
             .to_string()
     } else {
@@ -187,6 +183,25 @@ pub fn breaking_icon() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn public_icons_have_no_private_use_chars_without_the_variable() {
+        let _style = TempEnv::set("LEDGERFUL_TABLE_STYLE", "utf8");
+        let _font = TempEnv::remove("LEDGERFUL_NERD_FONT");
+        assert_no_private_use(&get_status_icon(LedgerStatus::Committed));
+        assert_no_private_use(&get_category_icon(&Category::Feature));
+        assert_no_private_use(&get_change_type_icon(&ChangeType::Modify));
+        assert_no_private_use(&breaking_icon());
+    }
 
     /// True for BMP PUA and Supplementary PUA-A/B (covers Nerd Font U+F0000+).
     /// Manual ranges — avoids depending on a recent `char::is_private_use` (0181-G).
