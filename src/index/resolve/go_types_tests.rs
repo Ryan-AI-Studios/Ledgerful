@@ -488,6 +488,26 @@ fn an_alias_is_its_target() {
     assert_eq!(found("stopped"), [stop, stop, run]);
 }
 
+/// Go refuses such packages, but the index reads them.
+#[test]
+fn aliases_of_two_packages_that_name_each_other_end_as_unknown() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "one/one.go",
+            "package one\n\nimport \"ex.com/m/two\"\n\ntype A = two.B\n\ntype Kept struct{}\n\nfunc (Kept) Run() {}\n\nfunc use(a A, k Kept) {\n\ta.Walk()\n\tk.Run()\n}\n",
+        ),
+        (
+            "two/two.go",
+            "package two\n\nimport \"ex.com/m/one\"\n\ntype B = one.A\n",
+        ),
+    ];
+    assert_eq!(
+        targets(project, "one/one.go", "use"),
+        ["UNRESOLVED Walk", "one/one.go:Kept.Run"]
+    );
+}
+
 #[test]
 fn the_variables_of_a_block_have_their_types() {
     let project: &[File] = &[
