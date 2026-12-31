@@ -22,6 +22,8 @@ mod cli_architecture_proposal;
 mod cli_ask;
 mod cli_attribute_functions;
 mod cli_audit;
+#[cfg(feature = "web")]
+mod cli_axum_mounts;
 mod cli_baseline;
 mod cli_before_init;
 mod cli_binary;

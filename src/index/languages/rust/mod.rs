@@ -17,7 +17,8 @@ pub(crate) mod use_places;
 
 pub use calls::extract_calls;
 pub use models::extract_data_models;
-pub use routes::extract_routes;
+pub(crate) use route_mounts::join as join_mount_prefix;
+pub use routes::{extract_file_routes, extract_routes};
 pub use symbols::extract_symbols;
 
 pub fn extract_logging_patterns(content: &str) -> Result<Vec<LoggingPattern>> {

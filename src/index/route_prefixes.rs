@@ -4,8 +4,9 @@
 //! only, so it does not depend on which file was indexed last. A prefix that is
 //! not sure is left out: the route keeps the prefix of its own file.
 
+use crate::index::languages::rust::join_mount_prefix;
 use crate::index::languages::typescript::join_prefix;
-use crate::index::resolve::ImportIndex;
+use crate::index::resolve::{FileBindings, ImportIndex, PathTarget};
 use crate::index::test_mapping::is_test_path;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
@@ -17,12 +18,19 @@ const MAX_DEPTH: usize = 32;
 /// A router: the file that holds it and the name under which it leaves it.
 type Router = (i64, String);
 
+/// How prefixes are joined: as written for Python, else as the reader of the
+/// language does within one file.
+#[derive(Debug, Clone, Copy)]
+enum Join {
+    Python,
+    Script,
+    Rust,
+}
+
 struct Mount {
     file_id: i64,
     parent: Option<String>,
-    /// How prefixes are joined: as written for Python, as the script reader
-    /// does otherwise.
-    python: bool,
+    style: Join,
     prefix: Option<String>,
     replaces: bool,
 }
@@ -34,11 +42,41 @@ struct Whole {
     replaces: bool,
 }
 
-fn join(python: bool, front: &str, prefix: &str) -> String {
-    if python {
-        format!("{front}{prefix}")
+fn join(style: Join, front: &str, prefix: &str) -> String {
+    match style {
+        Join::Python => format!("{front}{prefix}"),
+        Join::Script => join_prefix(front, prefix),
+        Join::Rust => join_mount_prefix(front, prefix),
+    }
+}
+
+/// The one file of the module `module`, a path from `crate`, `self` or `super`
+/// as `file_id` writes it, that can hold the function `name`.
+fn rust_module(index: &ImportIndex, file_id: i64, module: &str, name: &str) -> Option<i64> {
+    let supers = module
+        .split("::")
+        .take_while(|part| *part == "super")
+        .count();
+    // A `super` path is read from the module of the file alone. The reader of
+    // `use` also tries it from inside an inline module.
+    let module = if supers == 0 {
+        module.to_string()
     } else {
-        join_prefix(front, prefix)
+        let mut own: Vec<&str> = index.own_module(file_id)?.split("::").collect();
+        if supers >= own.len() {
+            return None;
+        }
+        own.truncate(own.len() - supers);
+        own.extend(module.split("::").skip(supers));
+        own.join("::")
+    };
+    let path = format!("{module}::{name}");
+    match index.rust_path(file_id, &path, &FileBindings::new()) {
+        PathTarget::Files { files, .. } => match files.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -80,7 +118,7 @@ fn outer(
             }
         };
         let whole = Whole {
-            prefix: join(mount.python, &front, mount.prefix.as_deref()?),
+            prefix: join(mount.style, &front, mount.prefix.as_deref()?),
             replaces: mount.replaces,
         };
         if found.as_ref().is_some_and(|other| *other != whole) {
@@ -126,11 +164,17 @@ fn read_mounts(conn: &Connection) -> Result<HashMap<Router, Vec<Mount>>> {
         let Some(from) = paths.get(&file_id) else {
             continue;
         };
-        let python = from.ends_with(".py");
+        let style = if from.ends_with(".py") {
+            Join::Python
+        } else if from.ends_with(".rs") {
+            Join::Rust
+        } else {
+            Join::Script
+        };
         let module: String = row.get(2).into_diagnostic()?;
         let name: String = row.get(3).into_diagnostic()?;
-        let (target, router) = if python {
-            match name.split_once('.') {
+        let (target, router) = match style {
+            Join::Python => match name.split_once('.') {
                 // `from a import orders` and `orders.router`: `orders` is a module.
                 Some((submodule, router)) => {
                     let dot = if module.ends_with('.') { "" } else { "." };
@@ -138,9 +182,9 @@ fn read_mounts(conn: &Connection) -> Result<HashMap<Router, Vec<Mount>>> {
                     (index.python_module(file_id, &module), router.to_string())
                 }
                 None => (index.python_module(file_id, &module), name),
-            }
-        } else {
-            (index.sole_script_module(file_id, &module), name)
+            },
+            Join::Script => (index.sole_script_module(file_id, &module), name),
+            Join::Rust => (rust_module(&index, file_id, &module, &name), name),
         };
         // A module that leads to no file says nothing about any router.
         let Some(target) = target else {
@@ -153,7 +197,7 @@ fn read_mounts(conn: &Connection) -> Result<HashMap<Router, Vec<Mount>>> {
         mounts.entry((target, router)).or_default().push(Mount {
             file_id,
             parent: row.get(1).into_diagnostic()?,
-            python,
+            style,
             prefix: row.get(4).into_diagnostic()?,
             replaces: row.get(5).into_diagnostic()?,
         });
@@ -193,7 +237,7 @@ pub(crate) fn compose(conn: &Connection) -> Result<()> {
         .prepare(
             "SELECT id, handler_file_id, path_pattern, framework, mount_prefix, own_prefix, \
              router, is_dynamic FROM api_routes \
-             WHERE framework IN ('express', 'fastify', 'flask', 'fastapi')",
+             WHERE framework IN ('express', 'fastify', 'flask', 'fastapi', 'Axum')",
         )
         .into_diagnostic()?;
     let routes: Vec<Route> = statement
@@ -220,7 +264,11 @@ pub(crate) fn compose(conn: &Connection) -> Result<()> {
             "fastapi" => &['{'],
             _ => &[':', '*'],
         };
-        let python = matches!(route.framework.as_str(), "flask" | "fastapi");
+        let style = match route.framework.as_str() {
+            "flask" | "fastapi" => Join::Python,
+            "Axum" => Join::Rust,
+            _ => Join::Script,
+        };
         let own = route.own_prefix.as_deref().unwrap_or("");
         let whole = route.router.as_ref().and_then(|router| {
             let router = (route.file_id, router.clone());
@@ -228,7 +276,7 @@ pub(crate) fn compose(conn: &Connection) -> Result<()> {
         });
         let composed = match whole {
             Some((whole, _)) if whole.replaces => whole.prefix,
-            Some((whole, _)) if !whole.prefix.is_empty() => join(python, &whole.prefix, own),
+            Some((whole, _)) if !whole.prefix.is_empty() => join(style, &whole.prefix, own),
             _ => own.to_string(),
         };
         let mount_prefix = Some(composed).filter(|prefix| !prefix.is_empty());
@@ -452,6 +500,131 @@ mod tests {
             );
             assert_eq!(stored(&storage), "", "{order:?}");
         }
+    }
+
+    fn save_rust(storage: &mut StorageManager, path: &str, content: &str) {
+        let file = ProjectFile {
+            id: None,
+            file_path: path.to_string(),
+            language: Some("Rust".to_string()),
+            content_hash: Some("h".to_string()),
+            git_blob_oid: None,
+            file_size: None,
+            mtime_ns: None,
+            parser_version: "1".to_string(),
+            parse_status: "OK".to_string(),
+            last_indexed_at: "now".to_string(),
+        };
+        let rows = derive_file_rows(path, Some("Rust"), Some(content), &[]);
+        upsert_batch_with_rows(storage, &[file], &[vec![]], &[vec![]], &[Some(rows)]).unwrap();
+    }
+
+    /// The prefix of each route of a Rust project, by path, after its files are
+    /// written one by one in this order.
+    fn rust_prefixes(files: &[(&str, &str)]) -> Vec<String> {
+        let conn = store(&["other.js"]);
+        // A project without a symbol has no routes.
+        conn.execute(
+            "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, \
+             symbol_kind, last_indexed_at) VALUES (1, 'f', 'f', 'Function', 'now')",
+            [],
+        )
+        .unwrap();
+        let mut storage = StorageManager::init_from_conn(conn);
+        for (path, content) in files {
+            save_rust(&mut storage, path, content);
+        }
+        let conn = storage.get_connection();
+        let mut statement = conn
+            .prepare(
+                "SELECT COALESCE(mount_prefix, '') || ' ' || path_pattern FROM api_routes \
+                 ORDER BY path_pattern",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    const USERS: &str = "pub fn router() -> Router { Router::new().route(\"/u\", get(list)) }\n";
+
+    #[test]
+    fn rust_mounts_across_three_files_in_any_order() {
+        let main = (
+            "src/main.rs",
+            "mod api;\nfn app() -> Router { Router::new().nest(\"/api/\", api::router()) }\n",
+        );
+        let api = (
+            "src/api/mod.rs",
+            "mod users;\nuse self::users::router as people;\n\
+             pub fn router() -> Router {\n\
+             Router::new().route(\"/h\", get(h)).nest(\"/v1\", people())\n}\n",
+        );
+        let users = ("src/api/users.rs", USERS);
+        for order in [[main, api, users], [users, api, main]] {
+            assert_eq!(
+                rust_prefixes(&order),
+                ["/api/ /h", "/api/v1 /u"],
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_paths_that_lead_to_one_file() {
+        let users = ("src/api/users.rs", USERS);
+        for (from, call) in [
+            ("src/lib.rs", "crate::api::users::router()"),
+            ("src/api/admin.rs", "super::users::router()"),
+            ("src/api/mod.rs", "self::users::router()"),
+            ("src/web.rs", "crate::api::users::router()"),
+        ] {
+            let mounting = format!(
+                "mod users;\nfn app() -> Router {{ Router::new().nest(\"/a\", {call}) }}\n"
+            );
+            assert_eq!(
+                rust_prefixes(&[users, (from, &mounting)]),
+                ["/a /u"],
+                "{from} {call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rust_mount_that_is_not_sure_changes_nothing() {
+        let users = ("src/users.rs", USERS);
+        let app = |body: &str| format!("mod users;\nfn app() -> Router {{ {body} }}\n");
+        for body in [
+            // Merged: no prefix.
+            "Router::new().merge(users::router())",
+            r#"Router::new().nest("/a", users::router()).nest("/b", users::router())"#,
+            r#"Router::new().merge(users::router()).nest("/b", users::router())"#,
+            r#"Router::new().nest(PREFIX, users::router())"#,
+            r#"Router::new().nest("/a", other::users::router())"#,
+            r#"Router::new().nest("/a", crate::nowhere::router())"#,
+        ] {
+            let main = app(body);
+            assert_eq!(
+                rust_prefixes(&[users, ("src/main.rs", &main)]),
+                [" /u"],
+                "{body}"
+            );
+        }
+        // A mount in a test says nothing about the program.
+        let test = app(r#"Router::new().nest("/t", crate::users::router())"#);
+        assert_eq!(
+            rust_prefixes(&[users, ("src/tests/app.rs", &test)]),
+            [" /u"]
+        );
+        // A module that two files can be.
+        let main = app(r#"Router::new().nest("/a", users::router())"#);
+        let twin = ("src/users/mod.rs", "");
+        assert_eq!(
+            rust_prefixes(&[users, twin, ("src/main.rs", &main)]),
+            [" /u"]
+        );
     }
 
     #[test]

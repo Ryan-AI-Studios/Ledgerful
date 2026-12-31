@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### An Axum route shows the prefix that another file mounts it under (0896)
+
+For Axum, `mountPrefix` and `mountedPath` now hold the prefix of a mount in another file, such as `.nest("/api", handlers::router())` in `main.rs`. So `endpoints`, `security`, the route keys and the `Public API` risk reasons can differ from before, and `isDynamic` follows the whole path, also a prefix of the same file. Run `ledgerful index --incremental` once after the update; it reads the Rust files again. The route `/` below a prefix now has the `mountedPath` `/users`, not `/users/`, also when the same file mounts it: Axum answers only there. No migration and no `schemaVersion` change. A library caller that builds `RouteChange` by literal must add `framework`. What is followed is under "Which Axum routes are read" in `docs/Features.md`.
+
 ### Routes of a range, failure output and text fixes (0888)
 
 - `scan --pr` and `review` read the symbols and callers of the range. With an index, `affectedFlows` (in `review`: `contracts`) can list routes where it listed none. With an index, the status is `incomplete` when the call graph or the symbols of a changed file cannot be read, also when a changed code file on disk is not as the head of the range holds it. The risk level of `scan --pr` is unchanged, and so is `schemaVersion`. The GitHub Action before the version that reads `matchKind` `inline_handler` refuses a report with such a row: update `ledgerful-action` before you pin this engine in it. It matters only in a workflow that keeps an index.
