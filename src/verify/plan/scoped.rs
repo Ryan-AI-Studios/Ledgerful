@@ -41,8 +41,9 @@ pub(crate) fn paths_not_examined(repo_root: &Path, packet: &ImpactPacket) -> Vec
         .iter()
         .flat_map(both_paths)
         .filter(|path| {
+            // A known type is mapped to tests or refused, but not below `docs/`.
             !is_document_or_image(path)
-                && !is_legacy_material_path(path)
+                && (!is_legacy_material_path(path) || is_non_code_cheap_path(path))
                 && !is_packaging_or_bump_script(path)
         })
         .map(normalize_cheap_path)

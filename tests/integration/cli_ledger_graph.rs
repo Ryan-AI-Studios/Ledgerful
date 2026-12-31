@@ -791,7 +791,7 @@ fn ledger_graph_shows_the_decision_of_the_transaction__slow() {
         assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
         stdout
     };
-    let record = |category: &str| {
+    let record = |category: &str, summary: &str| {
         let body = format!("def a():\n    return 1\n\n\ndef {category}():\n    return 2\n");
         let started = run(&["ledger", "start", "src/a.py", "-c", category, "-m", "work"]);
         let tx_id = started
@@ -806,7 +806,7 @@ fn ledger_graph_shows_the_decision_of_the_transaction__slow() {
             "commit",
             &tx_id,
             "--summary",
-            "Use queues for jobs",
+            summary,
             "--reason",
             "Decouple producers",
         ]);
@@ -823,10 +823,10 @@ fn ledger_graph_shows_the_decision_of_the_transaction__slow() {
     };
 
     run(&["init"]);
-    let decision = record("ARCHITECTURE");
+    let decision = record("ARCHITECTURE", "Use queues for jobs");
     // The ledger says it, so no index is needed; after one it is there once.
     assert_eq!(decisions(&decision).len(), 1);
-    let other = record("FEATURE");
+    let other = record("FEATURE", "Send a mail");
     run(&["index", "--analyze-graph"]);
 
     let found = decisions(&decision);

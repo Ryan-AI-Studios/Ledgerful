@@ -6,11 +6,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Breaking:** a Go function that is written once for each system, such as `Open` in `open_unix.go` and `open_windows.go`, now has a link from each caller to each version. Before, such a call was `AMBIGUOUS`, so a changed version named no caller. More callers can raise `riskLevel`. The next `ledgerful index` rebuilds the call graph. Details in `docs/breaking.md` (0880).
+**Breaking:** a Go function that is written once for each system, such as `Open` in `open_unix.go` and `open_windows.go`, now has a link from each caller in another file to each version. Before, such a call was `AMBIGUOUS`, so a changed version named no caller. More callers can raise `riskLevel`. The next `ledgerful index` rebuilds the call graph. Details in `docs/breaking.md` (0880).
 
-**Breaking:** a Go alias (`type A = B`) and each name of a `var (..)` block have a symbol. A change or removal of one is named in `riskReasons`, a method call follows its type, and symbol counts of a Go project change. `_` gets no symbol. Details in `docs/breaking.md` (0879).
+**Breaking:** a Go alias (`type A = B`) and each name of a `var (..)` block have a symbol. A change or removal of one is named in `riskReasons`, a method call follows its type, and symbol counts of a Go project change. `_` gets no symbol as a type, variable or constant. Details in `docs/breaking.md` (0879).
 
-**Breaking:** the full plan of a Node project now runs the `test` script when there is no `test:ci` and the script is exactly `node --test`, `vitest run`, `jest` or `mocha` (`mocha` only without Mocha settings). A project that passed with no test run can now fail. Details in `docs/breaking.md` (0878).
+**Breaking:** the full plan of a Node project now runs the `test` script when there is no `test:ci` and the script is exactly `node --test`, `vitest run`, `jest` or `mocha` (`mocha` only without Mocha settings and without `MOCHA_OPTIONS`). A project that passed with no test run can now fail. Details in `docs/breaking.md` (0878).
 
 **Breaking:** a passing full run of the automatic plan that ran no test now says `Verification passed: <n> checks ran, none of them is known to run tests.` and what to do, not `Verification passed`. A full run that the quick check starts keeps its lines and says it in a line after them. Details in `docs/breaking.md` (0878).
 
@@ -18,7 +18,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 **Breaking:** `verify --health` names a test runner only in a project with Rust; elsewhere the `Runner:` line is left out and `runner.selected` is `none`. Details in `docs/breaking.md` (0876).
 
-**Breaking:** on a database of a newer Ledgerful with a missing table, `ledger status`, `change-context` and the MCP tools say that it is newer. `change-context` and the MCP tools no longer advise to move `ledger.db` away there. Details in `docs/breaking.md` (0876).
+**Breaking:** on a database of a newer Ledgerful with a missing table, `ledger status`, `change-context` and the MCP tools say that it is newer, `ledger status` only where the missing table makes it fail. `change-context` and the MCP tools no longer advise to move `ledger.db` away there. Details in `docs/breaking.md` (0876).
 
 **Breaking:** a new route reads `Public API route added: ...` in `riskReasons`, not `Public API route change: ...`. Details in `docs/breaking.md` (0876).
 
@@ -85,11 +85,11 @@ A decision of this project, also one that team sync brought, is in the graph fro
 
 - A passing fast run of a Rust project names the changed files that no check covers: a `Not examined:` line, and `notExaminedCount` and `notExaminedPaths` in the JSON (0874).
 - `ledger status` on a database with a missing ledger table gives the advice of `doctor` (0874).
-- `security impact` says after `N of M policies match changed files` that this is declared coverage and no enforcement, also when nothing matches (0874).
+- `security impact` says that a match is declared coverage and no enforcement: under the title when a policy matches, after the count when none does (0874).
 - `index --incremental` now builds the call graph again when only a `Cargo.toml`, `package.json`, `tsconfig.json` or `jsconfig.json` changed in a way that moves a link, such as another `[lib] name`. Before, they said `Up to date, not built again` and kept the old links until `ledgerful index`. A new version number builds nothing (0872).
 - A `git commit` of a file with an open transaction was refused with "already has a PENDING transaction" when other transactions were open too, also in observe mode. The commit now records the transaction of its own file or folder, and the others stay open (0867).
 - `change-context` on a damaged `ledger.db` or graph store gives the same advice as `doctor` in `nextActions`, in place of `init` and `index --incremental`, which fail on it (0867).
-- In observe mode, when open transactions are the only reason, the would-block warning now says that it blocks nothing and what closes them, in place of the advice to change the gate mode (0867).
+- In observe mode, when open transactions are the only reason and `--strict-observe-signal` is not set, the would-block warning now says that it blocks nothing and what closes them, in place of the advice to change the gate mode (0867).
 - `ask` no longer warns that semantic context was skipped when no embedding backend is configured. A configured backend that fails still warns (0867).
 - A change in Java code now says what callers can be missing: those of a call on a value whose type is not written, through a method reference or reflection, or into a type from outside the project. `change-context` says it in `summary` and `blast.honestyNotes` (0867, 0870).
 - The post-commit hook offers `recover-orphan` only when there is a pending entry. Otherwise it says in one line that it was skipped and why, for example for a config file that cannot be read, and does no further work for that commit (0867).

@@ -579,7 +579,7 @@ On the same runs the quiet success line is no longer the bare `Verification pass
 
 ### `notExaminedCount` and `notExaminedPaths` (0874)
 
-Top-level, on `verify --scope fast --json` of a Rust project, both on an executed run that passed and on a dry run. They name the changed files that no check of the plan covers: a file type the fast check does not know (such as `app.rb`) that no Rust code reads. `notExaminedPaths` holds the first 20, `notExaminedCount` counts all. Both are omitted when there is none, on a run that fell back to the full plan, and on every other run; `fastCheck.uncheckedPaths` keeps naming the documents of the Deno, Python, Go and Node runs. `ok` and the exit code do not change. `schemaVersion` stays 1.
+Top-level, on `verify --scope fast --json` of a Rust project, both on an executed run that passed and on a dry run. They name the changed files that no check of the plan covers: a file type the fast check does not know (such as `app.rb`), or a script or setting below `docs/` (such as `docs/conf.py`), that no Rust code reads. `notExaminedPaths` holds the first 20, `notExaminedCount` counts all. Both are omitted when there is none, on a run that fell back to the full plan, and on every other run; `fastCheck.uncheckedPaths` keeps naming the documents of the Deno, Python, Go and Node runs. `ok` and the exit code do not change. `schemaVersion` stays 1.
 
 ### `selectionEvidence` (0600)
 

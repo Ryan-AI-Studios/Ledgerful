@@ -232,6 +232,7 @@ fn a_commit_records_its_own_transaction_out_of_several_open_ones() {
     project.write("src/b.js", "export function run(){ return 2; }\n");
     let message = "feat: change run\n\nLedger: 00000000-0000-4000-8000-000000000000\n";
     assert_eq!(commit_with_hooks(&project, &["src/b.js"], message), b);
+    assert!(!open().contains(&b), "{b} is recorded");
 }
 
 #[test]

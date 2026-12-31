@@ -14,7 +14,7 @@ pub enum LedgerError {
     #[diagnostic(
         code(ledger::conflict),
         help(
-            "Commit or roll back the existing transaction first: `ledgerful ledger commit` or `ledgerful ledger rollback`."
+            "Commit or roll back the existing transaction first: `ledgerful ledger commit <id> --summary <text> --reason <text>` or `ledgerful ledger rollback <id> --reason <text>`."
         )
     )]
     Conflict(String),
