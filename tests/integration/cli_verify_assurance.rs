@@ -2995,6 +2995,71 @@ fn cli_verify_node_fast_jest_project_refuses_and_fallback_runs_package_scripts()
     }
 }
 
+/// 0878: a full run that the quick check starts for a workflow change adds the
+/// two lines after its own when no step ran tests, and none when one did.
+#[test]
+fn cli_verify_fallback_full_run_says_when_no_step_ran_tests() {
+    let remedy = "For tests, add a `test:ci` script to package.json, or set verify.mode = \"explicit\" and [[verify.steps]] in config.";
+    for (case, tool, files, ran_tests) in [
+        (
+            "node_lint_only",
+            "npm",
+            vec![("package.json", "{\"scripts\":{\"lint\":\"x\"}}\n")],
+            false,
+        ),
+        (
+            "node_test_ci",
+            "npm",
+            vec![("package.json", "{\"scripts\":{\"test:ci\":\"x\"}}\n")],
+            true,
+        ),
+        (
+            "python_with_tests",
+            "python",
+            vec![
+                ("pyproject.toml", WORDING_PY_MARKER),
+                ("tests/test_a.py", "def test_a():\n    pass\n"),
+            ],
+            true,
+        ),
+    ] {
+        for verbose in [false, true] {
+            let mut files = files.clone();
+            files.push((".github/workflows/ci.yml", "on: push\n"));
+            let repo = wording_repo(&files);
+            fs::write(repo.path().join(".github/workflows/ci.yml"), "on: [push]\n").unwrap();
+            let shim = tempdir().unwrap();
+            let log = shim.path().join("cargo-invocations.log");
+            write_tool_shim(shim.path(), tool, &log, 0);
+            let mut args = vec!["verify", "--scope", "fast"];
+            if verbose {
+                args.push("--verbose");
+            }
+            let out = spawn_verify(repo.path(), &args, Some(shim.path()));
+            let stdout = stdout_text(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{case}: stdout={stdout:?} stderr={:?}",
+                stderr_text(&out)
+            );
+            let lines = nonempty_lines(&stdout);
+            if ran_tests {
+                assert!(
+                    !stdout.contains("is known to run tests") && !stdout.contains("For tests,"),
+                    "{case}: {stdout:?}"
+                );
+            } else {
+                assert_eq!(
+                    lines[lines.len().saturating_sub(2)..],
+                    ["None of these checks is known to run tests.", remedy],
+                    "{case} verbose={verbose}: {lines:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn cli_verify_node_full_plan_runs_a_test_script_that_ends_by_itself() {
     for (test, lockfile, expected) in [
@@ -3003,6 +3068,7 @@ fn cli_verify_node_full_plan_runs_a_test_script_that_ends_by_itself() {
         ("jest", "yarn.lock", Some("yarn run test")),
         ("mocha", "bun.lock", Some("bun run test")),
         ("vitest", "package-lock.json", None),
+        ("mocha", ".mocharc.json", None),
     ] {
         let package = format!(
             "{{\"name\":\"fx\",\"scripts\":{{\"test\":\"{test}\",\"pretest\":\"echo x\"}}}}\n"
@@ -4639,7 +4705,18 @@ fn cli_verify_node_probe_b13_full_fallback_whitespace_only_says_so() {
         "stdout={stdout:?} stderr={stderr:?}"
     );
     let lines = nonempty_lines(&stdout);
-    let expected = "Only whitespace checks ran and passed (git diff --cached --check; git diff --check). No Node scripts (lint, test:ci or build) were planned for this project.";
+    assert_eq!(
+        lines.last().copied(),
+        Some(
+            "For tests, add a `test:ci` script to package.json, or set verify.mode = \"explicit\" and [[verify.steps]] in config."
+        ),
+        "{lines:?}"
+    );
+    assert!(
+        !stdout.contains("is known to run tests"),
+        "the whitespace line says it already: {stdout:?}"
+    );
+    let expected = "Only whitespace checks ran and passed (git diff --cached --check; git diff --check). No Node scripts (lint, test:ci, test or build) were planned for this project.";
     assert!(
         lines.iter().any(|line| line.starts_with(expected)),
         "{lines:?} stdout={stdout:?} stderr={stderr:?}"

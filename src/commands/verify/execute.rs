@@ -1279,25 +1279,21 @@ fn execute_verify_inner(
         report.plan.as_ref().is_some_and(|p| p.refused),
     );
     // 0878: a full run of the automatic plan that ran no test says so.
-    let no_tests = fast_check
-        .is_none()
-        .then(|| {
-            fast_outcome::no_tests_lines(
-                report,
-                manual_requested,
-                config_plan_used,
-                scope.is_fast(),
-                || {
-                    crate::platform::repository::detect_repository(layout.root.as_std_path())
-                        .node
-                        .is_some_and(|node| {
-                            node.package_manager
-                                != crate::platform::repository::NodePackageManager::Ambiguous
-                        })
-                },
-            )
-        })
-        .flatten();
+    let no_tests = fast_outcome::no_tests_lines(
+        report,
+        manual_requested,
+        config_plan_used,
+        scope.is_fast(),
+        fast_check.as_ref(),
+        || {
+            crate::platform::repository::detect_repository(layout.root.as_std_path())
+                .node
+                .is_some_and(|node| {
+                    node.package_manager
+                        != crate::platform::repository::NodePackageManager::Ambiguous
+                })
+        },
+    );
     if !json {
         if !report.overall_pass
             && let Some(block) = crate::verify::fail_block::format_fail_block_from_report(report)
@@ -1316,7 +1312,7 @@ fn execute_verify_inner(
             );
             print_cheap_command_line(&report.results, report.overall_pass);
             fast_outcome::print_after_assurance(fast_check.as_ref(), report);
-            for line in no_tests.iter().flatten() {
+            for line in &no_tests {
                 println!("{line}");
             }
             if let Some(reason) = unowned_no_checks {
@@ -1343,22 +1339,24 @@ fn execute_verify_inner(
                     tests_ran.as_ref()
                 )
             );
-            if !print_cheap_command_line(&report.results, report.overall_pass)
-                && !fast_outcome::print_pass_lines(
+            if !print_cheap_command_line(&report.results, report.overall_pass) {
+                if fast_outcome::print_pass_lines(
                     fast_check.as_ref(),
                     report,
                     false,
                     tests_ran.as_ref(),
-                )
-            {
-                match unowned_no_checks {
-                    Some(reason) => {
-                        println!("{}", fast_outcome::no_checks_line(Some(reason), &[]))
+                ) {
+                    for line in &no_tests {
+                        println!("{line}");
                     }
-                    None => match &no_tests {
-                        Some(lines) => lines.iter().for_each(|line| println!("{line}")),
-                        None => println!("Verification passed"),
-                    },
+                } else if let Some(reason) = unowned_no_checks {
+                    println!("{}", fast_outcome::no_checks_line(Some(reason), &[]));
+                } else if no_tests.is_empty() {
+                    println!("Verification passed");
+                } else {
+                    for line in &no_tests {
+                        println!("{line}");
+                    }
                 }
             }
             if report.overall_pass

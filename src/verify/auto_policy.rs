@@ -421,6 +421,40 @@ mod tests {
     }
 
     #[test]
+    fn auto_policy_node_mocha_with_settings_is_not_run() {
+        let commands = |package: &str, settings: Option<&str>| {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(tmp.path().join("package.json"), package).unwrap();
+            if let Some(name) = settings {
+                std::fs::write(tmp.path().join(name), "{\"watch\": true}\n").unwrap();
+            }
+            let mut profile = empty_profile();
+            profile.node = Some(NodeProfile {
+                package_manager: NodePackageManager::Npm,
+                scripts: BTreeSet::from(["test".to_string()]),
+                workspaces_declared: false,
+            });
+            build_auto_policy(
+                &profile,
+                &default_config(),
+                tmp.path(),
+                crate::verify::plan::VerifyScope::Full,
+            )
+            .iter()
+            .any(|step| step.command == "npm run test")
+        };
+        let plain = "{\"scripts\":{\"test\":\"mocha\"}}";
+        assert!(commands(plain, None), "control");
+        for name in [".mocharc.json", ".mocharc.yml", ".mocharc.cjs"] {
+            assert!(!commands(plain, Some(name)), "{name}");
+        }
+        assert!(!commands(
+            "{\"scripts\":{\"test\":\"mocha\"},\"mocha\":{\"watch\":true}}",
+            None
+        ));
+    }
+
+    #[test]
     fn auto_policy_node_test_ci_takes_the_place_of_test() {
         assert_eq!(
             node_full_commands(
