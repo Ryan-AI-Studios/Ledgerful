@@ -43,7 +43,7 @@ impl GoProject {
         read: &impl Fn(&str) -> Option<String>,
     ) -> Self {
         let mut folders: HashMap<String, Vec<&str>> = HashMap::new();
-        for (_, path) in files {
+        for (_, path) in files.filter(|(_, path)| !ignored(path)) {
             folders
                 .entry(folder_of(path).to_string())
                 .or_default()
@@ -103,11 +103,16 @@ impl GoProject {
     /// In its own folder that is the caller's package, or the one that its
     /// `_test` package tests; elsewhere the package of the folder.
     fn reachable(&self, caller: &str, path: &str) -> bool {
+        let folder = folder_of(path);
+        let own_folder = folder == folder_of(caller);
+        // The test files of a folder are built with no other one.
+        if !own_folder && path.ends_with("_test.go") {
+            return false;
+        }
         let Some(package) = self.clauses.get(path) else {
             return true;
         };
-        let folder = folder_of(path);
-        if folder == folder_of(caller) {
+        if own_folder {
             self.clauses.get(caller).is_none_or(|own| {
                 own == package || own.strip_suffix("_test") == Some(package.as_str())
             })
@@ -387,8 +392,20 @@ fn functions<'a>(
 ) -> Vec<&'a ResolveCandidate> {
     let named = input.candidates_by_bare_name.get(name);
     let mut found = input.callable(named.map(Vec::as_slice).unwrap_or_default());
-    found.retain(|c| index.path_of(c.file_id).is_some_and(|path| keep(c, path)));
+    found.retain(|c| {
+        let path = index.path_of(c.file_id);
+        path.is_some_and(|path| {
+            (!ignored(path) || c.file_id == input.caller_file_id) && keep(c, path)
+        })
+    });
     found
+}
+
+/// Whether Go never builds the file, on no system: its name begins with `_`,
+/// as that of a disabled copy (`_open_darwin.go`), or with `.` (0880).
+pub(super) fn ignored(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with(['_', '.'])
 }
 
 /// The only target, or of several the only one of the calling file. Several

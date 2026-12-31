@@ -446,6 +446,52 @@ fn another_package_in_the_folder_is_no_twin() {
     assert_eq!(targets(&twins, "plat/use.go"), [BOTH]);
 }
 
+/// Go builds no file whose name begins with `_`.
+#[test]
+fn a_disabled_file_is_no_twin() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "main.go",
+            "package main\nimport \"ex.com/m/plat\"\nfunc main() {\n plat.Open()\n plat.Once()\n plat.Gone()\n}\n",
+            &[],
+        ),
+        ("plat/open_unix.go", "package plat\n", &["Open"]),
+        ("plat/open_windows.go", "package plat\n", &["Open", "Once"]),
+        (
+            "plat/_open_darwin.go",
+            "package other\nfunc again() { Open() }\n",
+            &["Open", "Once", "Gone"],
+        ),
+    ];
+    assert_eq!(
+        targets(project, "main.go"),
+        [BOTH, "plat/open_windows.go:Once", "UNRESOLVED plat.Gone"]
+    );
+    // Its own calls stay in it.
+    assert_eq!(
+        targets(project, "plat/_open_darwin.go"),
+        ["plat/_open_darwin.go:Open"]
+    );
+}
+
+/// By its name, a method in the test files of another folder is one candidate
+/// of many: nothing builds them with the caller.
+#[test]
+fn twins_in_the_test_files_of_another_folder_are_not_linked() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "q/q_test.go",
+            "package q\nfunc check(v T) { v.Reset() }\n",
+            &[],
+        ),
+        ("p/l_unix_test.go", "package p\n", &["L.Reset"]),
+        ("p/l_windows_test.go", "package p\n", &["L.Reset"]),
+    ];
+    assert_eq!(targets(project, "q/q_test.go"), ["AMBIGUOUS Reset"]);
+}
+
 #[test]
 fn twins_in_test_files_are_twins_of_their_package_alone() {
     let test = "package plat\nfunc check() {\n fixture()\n helper()\n}\n";

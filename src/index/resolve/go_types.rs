@@ -4,7 +4,7 @@
 //! in what it embeds, level by level, as Go does it. Where the type of the
 //! receiver is not known, the rule by name of [`super::go`] stays.
 
-use super::go::{GoProject, folder_of, one_of};
+use super::go::{GoProject, folder_of, ignored, one_of};
 use super::{Family, ImportIndex, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, unresolved};
 use crate::index::languages::go::facts::{
@@ -156,6 +156,7 @@ impl<'a> Lookup<'_, 'a> {
             .filter(|row| input.family(row.file_id) == Some(Family::Go))
             .filter_map(|row| Some((row, self.index.path_of(row.file_id)?)))
             .filter(|(_, path)| folder_of(path) == folder && (in_test(from) || !in_test(path)))
+            .filter(|(_, path)| !ignored(path) || *path == from)
             .collect()
     }
 

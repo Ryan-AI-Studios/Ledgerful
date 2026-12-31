@@ -1245,7 +1245,9 @@ by the type or by the name.
 - **Which count.** Valid Go has two functions of one qualified name (`Open`,
   `Lock.Hold`) in one package only behind build constraints. So they are those of one
   folder and one `package` line, in different files, all of them `_test.go` files or
-  none. The `//go:build` lines and the file name endings are not read.
+  none. The `//go:build` lines and the file name endings are not read. A file whose name
+  begins with `_`, such as a disabled `_open_darwin.go`, is built nowhere: what it
+  declares counts for its own calls alone.
 - **The calling file.** Its own function wins: it is the only one of that build. A call
   from a third file, such as `helper_windows.go`, is linked to each, also to those that
   are not built with it.

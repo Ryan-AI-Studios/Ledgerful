@@ -1032,6 +1032,22 @@ fn test_types_and_dot_imports() {
     );
 }
 
+/// A disabled copy of the file with another type for the field (0880).
+#[test]
+fn a_type_in_a_disabled_file_does_not_count() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "app/a.go",
+            "package main\ntype One struct{}\nfunc (One) Run() {}\ntype Two struct{}\n\
+             func (Two) Run() {}\ntype Holder struct{ in One }\n\
+             func use(h Holder) { h.in.Run() }\n",
+        ),
+        ("app/_a.go", "package main\ntype Holder struct{ in Two }\n"),
+    ];
+    assert_eq!(targets(project, "app/a.go", "use"), ["app/a.go:One.Run"]);
+}
+
 #[test]
 fn a_method_of_a_type_written_for_each_build_is_linked_in_each() {
     let lock = "package plat\ntype Lock struct{}\nfunc (l *Lock) Hold() {}\n";

@@ -21,7 +21,7 @@ This document tracks dependency and project-level compatibility concerns for the
 ### A Go function written once for each system is linked (0880)
 
 - A call of a function that is written in several files of one package, such as `Open` in `open_unix.go` and `open_windows.go`, is now stored as `RESOLVED` with a row for each of them. Before, it was one `AMBIGUOUS` row without a target. So a change of either names its callers, `ask "who calls"` finds them, and dead code, hotspots and counts of links can change. `riskLevel` can be higher.
-- A function of another package in the same folder, such as a generator with `package main`, is no longer a candidate, so a call that was `AMBIGUOUS` only because of it is linked too.
+- A function of another package in the same folder, such as a generator with `package main`, no longer makes a call `AMBIGUOUS`. A file whose name begins with `_`, which Go never builds, is no target of a call from another file.
 - The next `ledgerful index`, incremental or not, rebuilds the call graph. No migration and no `schemaVersion` change.
 - A library caller that builds `ResolveResult` by literal must add `also`.
 
