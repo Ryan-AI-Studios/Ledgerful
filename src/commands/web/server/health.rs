@@ -24,7 +24,7 @@ const UNKNOWN_RISK_PENALTY: i64 = 40;
 /// Inputs:
 /// - `risk_penalty` (0..=60), decided by the working tree first. The tree is
 ///   read live, with the changes that the impact scan counts (staged, unstaged
-///   and untracked, without `watch.ignore_patterns`):
+///   and untracked; `watch.ignore_patterns` are left out):
 ///   - clean: 0, whatever the report says, also when there is none;
 ///   - changed, and the latest report was made for the current HEAD and
 ///     analyzed exactly the files that are changed now: the report's risk. A

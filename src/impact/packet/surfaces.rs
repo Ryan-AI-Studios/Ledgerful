@@ -40,6 +40,10 @@ pub struct ApiRoute {
     pub framework: String,
     pub route_source: String,
     pub mount_prefix: Option<String>,
+    /// The part of `mount_prefix` that the file of the route gives itself. A
+    /// mount in another file can replace it (Flask).
+    #[serde(skip)]
+    pub own_prefix: Option<String>,
     pub is_dynamic: bool,
     pub route_confidence: f64,
     pub evidence: String,
