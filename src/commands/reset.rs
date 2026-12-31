@@ -2,6 +2,7 @@ use crate::state::layout::Layout;
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Result, miette};
 use owo_colors::{OwoColorize, Stream};
+use std::collections::BTreeSet;
 use std::fs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +150,12 @@ fn default_reset_items(
         ),
     ];
 
+    items.extend(
+        graph_store_paths(layout)
+            .into_iter()
+            .map(|path| maybe_preserve_or_remove(path, &layout.state_dir, include_ledger, dry_run)),
+    );
+
     items.push(maybe_preserve_or_remove(
         layout.config_file(),
         &layout.state_dir,
@@ -163,6 +170,24 @@ fn default_reset_items(
     ));
 
     items
+}
+
+/// The graph store and the files beside it whose names start with its name. It
+/// holds summaries, reasons and IDs of the ledger, so it goes where `ledger.db` goes.
+fn graph_store_paths(layout: &Layout) -> Vec<Utf8PathBuf> {
+    const STORE: &str = "ledger.cozo";
+    let folder = layout.state_subdir();
+    let mut names = BTreeSet::from([STORE.to_string()]);
+    // A folder that cannot be listed still has its store removed, or says why not.
+    if let Ok(entries) = fs::read_dir(&folder) {
+        names.extend(
+            entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.starts_with(STORE)),
+        );
+    }
+    names.into_iter().map(|name| folder.join(name)).collect()
 }
 
 fn reset_plan_items(
@@ -214,6 +239,13 @@ fn default_plan_items(
         &layout.state_dir,
         include_ledger,
     ));
+    for path in graph_store_paths(layout) {
+        items.extend(maybe_preserve_or_plan(
+            path,
+            &layout.state_dir,
+            include_ledger,
+        ));
+    }
     items.extend(maybe_preserve_or_plan(
         layout.config_file(),
         &layout.state_dir,
@@ -398,6 +430,33 @@ mod tests {
         let state_root = Utf8Path::new("repo/.ledgerful");
         let other = Utf8Path::new("repo/src");
         assert!(validate_target(other, state_root).is_err());
+    }
+
+    #[test]
+    fn include_ledger_plan_lists_the_graph_store_and_its_companions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8PathBuf::from_path_buf(tmp.path().to_path_buf()).unwrap();
+        let layout = Layout::new(&root);
+        layout.ensure_state_dir().unwrap();
+        let names = [
+            "ledger.cozo",
+            "ledger.cozo-journal",
+            "ledger.cozo.open.lock",
+        ];
+        for name in names {
+            fs::write(layout.state_subdir().join(name), "graph").unwrap();
+        }
+
+        for (include_ledger, wanted) in [
+            (true, RemovalOutcome::Removed),
+            (false, RemovalOutcome::Preserved),
+        ] {
+            let plan = reset_plan_items(&layout, false, false, include_ledger, false);
+            for name in names {
+                let item = plan.iter().find(|item| item.path.file_name() == Some(name));
+                assert_eq!(item.map(|item| &item.outcome), Some(&wanted), "{name}");
+            }
+        }
     }
 
     #[test]

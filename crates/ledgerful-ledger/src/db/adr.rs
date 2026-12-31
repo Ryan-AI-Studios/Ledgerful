@@ -1,3 +1,4 @@
+use crate::adr::DECISION_CONDITION;
 use crate::error::LedgerError;
 use crate::types::*;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -6,12 +7,13 @@ pub fn get_adr_entries(
     conn: &Connection,
     days: Option<u64>,
 ) -> Result<Vec<LedgerEntry>, LedgerError> {
-    let mut sql = "SELECT id, tx_id, category, entry_type, entity, entity_normalized,
+    let mut sql = format!(
+        "SELECT id, tx_id, category, entry_type, entity, entity_normalized,
             change_type, summary, reason, is_breaking, committed_at,
             verification_status, verification_basis, outcome_notes,
             origin, trace_id, signature, public_key, risk, related_tickets, author, observed, prev_hash, sig_version
-     FROM ledger_entries WHERE (entry_type = 'ARCHITECTURE' OR is_breaking = 1)"
-        .to_string();
+     FROM ledger_entries WHERE {DECISION_CONDITION}"
+    );
 
     if let Some(d) = days {
         sql.push_str(&format!(
@@ -29,6 +31,15 @@ pub fn get_adr_entries(
         entries.push(entry?);
     }
     Ok(entries)
+}
+
+/// Whether the transaction has a ledger entry that is a decision.
+pub fn is_decision(conn: &Connection, tx_id: &str) -> Result<bool, LedgerError> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE tx_id = ?1 AND {DECISION_CONDITION})"
+    );
+    conn.query_row(&sql, [tx_id], |row| row.get(0))
+        .map_err(LedgerError::from)
 }
 
 pub fn get_oldest_adr(conn: &Connection) -> Result<Option<LedgerEntry>, LedgerError> {

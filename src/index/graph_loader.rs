@@ -1,3 +1,4 @@
+use crate::ledger::adr::DECISION_CONDITION;
 use crate::platform::urn::{SYMBOL_URN_PREFIX, symbol_urn};
 use crate::state::graph_kinds::{EdgeKind, NodeKind};
 use crate::state::storage::StorageManager;
@@ -87,6 +88,26 @@ pub(crate) fn symbol_node(
             "file_path": file_path.replace('\\', "/"),
             "qualified_name": qualified_name,
             "schema_version": "v1"
+        })),
+    }
+}
+
+/// The node of one transaction, the same from a commit and from a graph build.
+pub(crate) fn transaction_node(
+    tx_id: &str,
+    category: &str,
+    summary: &str,
+    reason: &str,
+) -> GraphNode {
+    GraphNode {
+        id: crate::platform::urn::build_urn(NodeKind::LedgerTransaction, tx_id),
+        label: tx_id.to_string(),
+        category: NodeKind::LedgerTransaction,
+        risk_score: 0.0,
+        metadata: Some(json!({
+            "summary": summary,
+            "reason": reason,
+            "category": category,
         })),
     }
 }
@@ -260,12 +281,14 @@ const REMOVE_SYMBOL_NODES: &str = r#"
 :rm node {id}
 "#;
 
-/// Edges of any owner whose symbol or test is gone.
+/// Edges of any owner whose symbol or test is gone, and the edges of older
+/// builds to a transaction id that no node has.
 const REMOVE_EDGES_WITHOUT_SYMBOL: &str = r#"
 ?[source, target, relation] := *edge{source, target, relation}, starts_with(source, "urn:ledgerful:symbol:"), not *node{id: source}
 ?[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:symbol:"), not *node{id: target}
 ?[source, target, relation] := *edge{source, target, relation}, starts_with(source, "urn:ledgerful:test:"), not *node{id: source}
 ?[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:test:"), not *node{id: target}
+?[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:transaction:")
 :rm edge {source, target, relation}
 "#;
 
@@ -556,12 +579,16 @@ fn phase_routes(ctx: &mut GraphLoadContext) -> Result<()> {
 // ---------------------------------------------------------------------------
 fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
     let conn = ctx.storage.get_connection();
+    // Every decision, with or without metadata: the list shows one as proposed
+    // at once. One of a linked project is here only with metadata of its own.
     let mut adr_stmt = conn
-        .prepare(
-            "SELECT am.adr_id, am.status, am.owner, am.supersedes, am.affected_entities, le.summary \
-             FROM adr_metadata am \
-             JOIN ledger_entries le ON am.adr_id = le.tx_id",
-        )
+        .prepare(&format!(
+            "SELECT le.tx_id, COALESCE(am.status, 'proposed'), am.owner, am.supersedes, \
+                    am.affected_entities, le.summary, le.reason, le.category \
+             FROM ledger_entries le \
+             LEFT JOIN adr_metadata am ON am.adr_id = le.tx_id \
+             WHERE {DECISION_CONDITION} AND (am.adr_id IS NOT NULL OR le.origin != 'SIBLING')"
+        ))
         .into_diagnostic()?;
 
     #[allow(clippy::type_complexity)]
@@ -572,6 +599,8 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
         Option<String>,
         Option<String>,
         String,
+        String,
+        String,
     )> = adr_stmt
         .query_map([], |row| {
             Ok((
@@ -581,6 +610,8 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
                 row.get(3)?,
                 row.get(4)?,
                 row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
             ))
         })
         .into_diagnostic()?
@@ -590,8 +621,9 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
 
     let mut adr_nodes = Vec::new();
     let mut adr_edges = Vec::new();
+    let mut tx_nodes = Vec::new();
 
-    for (adr_id, status, owner, supersedes, affected, summary) in &adr_rows {
+    for (adr_id, status, owner, supersedes, affected, summary, reason, category) in &adr_rows {
         let urn = format!("urn:ledgerful:adr:{}", adr_id);
         adr_nodes.push(GraphNode {
             id: urn.clone(),
@@ -601,14 +633,16 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
             metadata: Some(json!({"status": status, "owner": owner, "schema_version": "v1"})),
         });
 
-        let tx_urn = format!("urn:ledgerful:transaction:{}", adr_id);
+        // A commit writes this node, but a store that was made again lacks it.
+        let tx_node = transaction_node(adr_id, category, summary, reason);
         adr_edges.push(GraphEdge {
             source: urn.clone(),
-            target: tx_urn,
+            target: tx_node.id.clone(),
             relation: EdgeKind::Governs,
             confidence: 1.0,
             provenance_id: ctx.provenance_id.to_string(),
         });
+        tx_nodes.push(tx_node);
 
         if let Some(old_adr_id) = supersedes {
             let old_urn = format!("urn:ledgerful:adr:{}", old_adr_id);
@@ -663,6 +697,7 @@ fn phase_dependencies(ctx: &mut GraphLoadContext) -> Result<()> {
     }
 
     ctx.cozo.insert_nodes(&adr_nodes)?;
+    ctx.cozo.insert_nodes(&tx_nodes)?;
     ctx.cozo.insert_edges(&adr_edges)?;
 
     ctx.counters.dependencies_nodes = adr_nodes.len();

@@ -85,7 +85,7 @@ pub enum AdrSubcommands {
     },
     /// Update lifecycle status of an ADR
     UpdateStatus {
-        /// ADR ID (transaction ID or prefix)
+        /// Transaction ID of a decision, or its start, as `ledger adr list` shows it
         adr_id: String,
         /// New status
         #[arg(value_enum)]
@@ -93,15 +93,15 @@ pub enum AdrSubcommands {
     },
     /// Link an ADR as superseding another
     Link {
-        /// Current ADR ID
+        /// Transaction ID of the decision that supersedes, or its start
         adr_id: String,
-        /// ID of the ADR being superseded
+        /// Transaction ID of the decision being superseded, or its start
         #[arg(short, long)]
         supersedes: String,
     },
     /// Record a review for an ADR
     Review {
-        /// ADR ID
+        /// Transaction ID of a decision, or its start
         adr_id: String,
         /// Optional review notes
         #[arg(short, long, allow_hyphen_values = true, value_parser = FreeTextValueParser)]

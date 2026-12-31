@@ -8,8 +8,9 @@
 //! The lock is an exclusive `fs4` lock (`flock` on Unix, `LockFileEx` on
 //! Windows) on a sidecar file `<store file name>.open.lock` beside the store,
 //! never on the store itself: `LockFileEx` is a mandatory range lock and would
-//! block Cozo's own reads and writes. Production code never deletes, renames
-//! or truncates the sidecar, so two openers can never be split onto two files.
+//! block Cozo's own reads and writes. No opener deletes, renames or truncates
+//! the sidecar, so two openers can never be split onto two files. Only an asked
+//! for `reset --include-ledger` or `reset --all` removes it, with the store.
 //!
 //! **Scope.** The guarantee holds between `ledgerful` processes on one host
 //! whose state directory is on a local filesystem that gives every participant

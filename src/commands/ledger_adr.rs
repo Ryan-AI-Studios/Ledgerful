@@ -5,7 +5,7 @@ use std::fs;
 
 use crate::cli::AdrSubcommands;
 use crate::commands::helpers::{get_layout, load_ledger_config};
-use crate::ledger::adr::{generate_madr_content, slugify_summary};
+use crate::ledger::adr::{DECISION_CONDITION, generate_madr_content, slugify_summary};
 use crate::ledger::db::LedgerDb;
 use crate::ledger::federation::is_own_entry;
 use crate::ledger::transaction::TransactionManager;
@@ -18,6 +18,51 @@ use crate::state::storage::StorageManager;
 use serde::Serialize;
 use std::io::Write;
 
+/// How much of a transaction ID the table of `ledger adr list` shows.
+const SHOWN_ID_LEN: usize = 8;
+
+/// The decision that `given` names: its transaction ID or the start of it.
+fn resolve_decision_id(conn: &rusqlite::Connection, given: &str) -> Result<String> {
+    let db = LedgerDb::new(conn);
+    let refused = || {
+        miette::miette!(
+            "'{given}' is not the ID of a decision. Nothing was changed. \
+             `ledgerful ledger adr list` shows the decisions and their IDs."
+        )
+    };
+    // A short number is a row number, which the list showed before. It names no
+    // decision, also where a transaction ID happens to start with it.
+    if given.len() < SHOWN_ID_LEN && given.chars().all(|c| c.is_ascii_digit()) {
+        return Err(refused());
+    }
+    let exact = db
+        .get_transaction(given)
+        .map_err(|e| miette::miette!("{}", e))?;
+    let tx_id = match exact {
+        Some(tx) => tx.tx_id,
+        None => {
+            let mut matches = db
+                .resolve_tx_id_fuzzy(given)
+                .map_err(|e| miette::miette!("{}", e))?;
+            if matches.len() > 1 {
+                return Err(miette::miette!(
+                    "Ambiguous transaction ID prefix '{given}': matched {}. Nothing was changed. \
+                     `ledgerful ledger adr list` shows the decisions and their IDs.",
+                    matches.join(", ")
+                ));
+            }
+            matches.pop().ok_or_else(refused)?
+        }
+    };
+    if !db
+        .is_decision(&tx_id)
+        .map_err(|e| miette::miette!("{}", e))?
+    {
+        return Err(refused());
+    }
+    Ok(tx_id)
+}
+
 pub fn execute_ledger_adr(subcommand: AdrSubcommands) -> Result<()> {
     let layout = get_layout()?;
     let mut storage = StorageManager::init_with_layout(&layout)?;
@@ -29,9 +74,7 @@ pub fn execute_ledger_adr(subcommand: AdrSubcommands) -> Result<()> {
             execute_export(&manager, Some(Utf8PathBuf::from(output)), days, &layout)
         }
         AdrSubcommands::UpdateStatus { adr_id, status } => {
-            let full_id = manager
-                .resolve_tx_id(&adr_id)
-                .map_err(|e| miette::miette!("{}", e))?;
+            let full_id = resolve_decision_id(manager.get_connection(), &adr_id)?;
             manager
                 .update_adr_metadata(
                     &full_id,
@@ -45,12 +88,8 @@ pub fn execute_ledger_adr(subcommand: AdrSubcommands) -> Result<()> {
             Ok(())
         }
         AdrSubcommands::Link { adr_id, supersedes } => {
-            let full_id = manager
-                .resolve_tx_id(&adr_id)
-                .map_err(|e| miette::miette!("{}", e))?;
-            let full_supersedes = manager
-                .resolve_tx_id(&supersedes)
-                .map_err(|e| miette::miette!("{}", e))?;
+            let full_id = resolve_decision_id(manager.get_connection(), &adr_id)?;
+            let full_supersedes = resolve_decision_id(manager.get_connection(), &supersedes)?;
             manager
                 .link_adr_supersedes(&full_id, &full_supersedes)
                 .map_err(|e| miette::miette!("{}", e))?;
@@ -58,9 +97,7 @@ pub fn execute_ledger_adr(subcommand: AdrSubcommands) -> Result<()> {
             Ok(())
         }
         AdrSubcommands::Review { adr_id, message } => {
-            let full_id = manager
-                .resolve_tx_id(&adr_id)
-                .map_err(|e| miette::miette!("{}", e))?;
+            let full_id = resolve_decision_id(manager.get_connection(), &adr_id)?;
             let now = chrono::Utc::now().to_rfc3339();
             manager
                 .update_adr_metadata(
@@ -224,8 +261,10 @@ fn build_ledger_adr_table(
     prepare_width_aware_table(&mut table, style);
     for row in rows {
         table.add_row(vec![
-            row.id
-                .to_string()
+            row.tx_id
+                .chars()
+                .take(SHOWN_ID_LEN)
+                .collect::<String>()
                 .if_supports_color(Stream::Stdout, |s| s.yellow())
                 .to_string(),
             row.entity
@@ -256,14 +295,14 @@ fn load_adr_list_rows(
 ) -> Result<Vec<AdrListRow>> {
     let conn = storage.get_connection();
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT le.id, le.tx_id, le.entity, COALESCE(am.status, 'proposed'), le.summary,
                     le.committed_at, am.supersedes, am.superseded_by
              FROM ledger_entries le
              LEFT JOIN adr_metadata am ON le.tx_id = am.adr_id
-             WHERE le.entry_type = 'ARCHITECTURE' OR le.is_breaking = 1
-             ORDER BY le.committed_at DESC, le.tx_id DESC",
-        )
+             WHERE {DECISION_CONDITION}
+             ORDER BY le.committed_at DESC, le.tx_id DESC"
+        ))
         .map_err(|e| miette::miette!("Failed to query ADRs: {}", e))?;
 
     let mut rows = stmt
@@ -440,6 +479,74 @@ mod tests {
         );
         assert!(rendered.contains("2026-07-28 22:42:33"), "{rendered}");
         assert!(!rendered.contains("471971900"), "{rendered}");
+    }
+
+    #[test]
+    fn ledger_adr_table__id_column__is_what_the_commands_take() {
+        let rows = vec![AdrListRow {
+            id: 7,
+            tx_id: "0123abcd-1111-2222-3333-444455556666".into(),
+            entity: "docs/arch.md".into(),
+            status: "proposed".into(),
+            title: "Decide".into(),
+            committed_at: "2026-01-01T00:00:00Z".into(),
+            supersedes: None,
+            superseded_by: None,
+        }];
+        let mut table = build_ledger_adr_table(&rows, TableStyleKind::Ascii);
+        table.force_no_tty();
+        table.set_width(120);
+        let rendered = table.to_string();
+        assert!(rendered.contains("0123abcd"), "{rendered}");
+        assert!(!rendered.contains("0123abcd-"), "{rendered}");
+    }
+
+    fn insert_entry(conn: &rusqlite::Connection, tx_id: &str, category: &str, entry_type: &str) {
+        conn.execute(
+            "INSERT INTO transactions (tx_id, status, category, entity, entity_normalized, session_id, source, started_at) \
+             VALUES (?1, 'COMMITTED', ?2, 'a.md', 'a.md', 's', 'CLI', '2026-01-01T00:00:00Z')",
+            [tx_id, category],
+        )
+        .expect("transaction");
+        conn.execute(
+            "INSERT INTO ledger_entries (tx_id, category, entry_type, entity, entity_normalized, change_type, summary, reason, committed_at) \
+             VALUES (?1, ?2, ?3, 'a.md', 'a.md', 'MODIFY', 's', 'r', '2026-01-01T00:00:00Z')",
+            [tx_id, category, entry_type],
+        )
+        .expect("entry");
+    }
+
+    #[test]
+    fn resolve_decision_id__only_a_decision__never_a_row_number() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = StorageManager::init(&dir.path().join("ledger.db")).expect("storage");
+        let conn = storage.get_connection();
+        let decision = "4abcdef0-0000-0000-0000-000000000000";
+        let numbered = "12345678-0000-0000-0000-000000000000";
+        let chore = "5abcdef0-0000-0000-0000-000000000000";
+        insert_entry(conn, decision, "ARCHITECTURE", "ARCHITECTURE");
+        insert_entry(conn, numbered, "ARCHITECTURE", "ARCHITECTURE");
+        insert_entry(conn, chore, "CHORE", "IMPLEMENTATION");
+        insert_entry(conn, "6a000000-1", "ARCHITECTURE", "ARCHITECTURE");
+        insert_entry(conn, "6a000000-2", "CHORE", "IMPLEMENTATION");
+
+        for (given, wanted) in [
+            (decision, decision),
+            ("4abcdef0", decision),
+            ("4a", decision),
+            // Digits only, but as long as the list shows: an ID.
+            ("12345678", numbered),
+        ] {
+            assert_eq!(resolve_decision_id(conn, given).expect(given), wanted);
+        }
+        // "4" and "1234567" each start one decision, and are row numbers.
+        for given in ["4", "1234567", "5abcdef0", chore, "ffff", ""] {
+            let error = resolve_decision_id(conn, given).expect_err(given);
+            let error = error.to_string();
+            assert!(error.contains("ledger adr list"), "{given}: {error}");
+        }
+        let error = resolve_decision_id(conn, "6a").expect_err("two matches");
+        assert!(error.to_string().contains("Ambiguous"), "{error}");
     }
 
     #[test]

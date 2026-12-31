@@ -462,6 +462,35 @@ fn a_removed_database_is_said_once() {
 }
 
 #[test]
+fn reset_with_the_ledger_removes_the_graph_store_and_gets_no_notice() {
+    let project = Project::new();
+    let graph = project.db.with_file_name("ledger.cozo");
+    assert!(graph.is_file());
+
+    let plan = project.stdout(&["reset", "--include-ledger", "--dry-run"]);
+    assert!(
+        plan.lines()
+            .any(|line| line.contains("would remove") && line.ends_with("ledger.cozo")),
+        "{plan}"
+    );
+    // Control: without the option the store stays.
+    let kept = project.stdout(&["reset"]);
+    assert!(
+        kept.lines()
+            .any(|line| line.starts_with("preserved: ") && line.ends_with("ledger.cozo")),
+        "{kept}"
+    );
+    assert!(graph.is_file());
+
+    project.stdout(&["reset", "--include-ledger", "--yes"]);
+    assert!(!project.db.exists());
+    assert!(!graph.exists());
+    let (code, stderr) = project.run(&["index"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains("was gone"), "{stderr}");
+}
+
+#[test]
 fn a_clone_that_shares_only_its_configuration_gets_no_notice() {
     let project = Project::new();
     let clone = project.tmp.path().join("clone");

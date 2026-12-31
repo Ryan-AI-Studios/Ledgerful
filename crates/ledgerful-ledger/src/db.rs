@@ -149,6 +149,10 @@ impl<'a> LedgerDb<'a> {
         adr::get_adr_entries(self.conn, days)
     }
 
+    pub fn is_decision(&self, tx_id: &str) -> Result<bool, LedgerError> {
+        adr::is_decision(self.conn, tx_id)
+    }
+
     #[allow(clippy::too_many_arguments)] // include_rollback is a required extra filter (0213)
     pub fn search_ledger(
         &self,

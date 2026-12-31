@@ -44,7 +44,7 @@ contract and follows `LEDGERFUL_TABLE_STYLE`. Purity inventory unchanged
 | `ledger search --json` | yes | yes | **Bare array** of ledger entries (0213 freeze; not a `schemaVersion` object). Additive omit-empty item keys `reason_kind` (`"trailer"` only) and `risk_source` (`category` \| `explicit`). Does not rename `reason` / `related_tickets` / `risk`. Human table has no Reason column. |
 | `ledger audit --json` | yes | yes | Object `{exact, related}` camelCase items. Additive omit-empty `reasonKind` / `riskSource` / `matchBasis` (`entity` \| `changed_files` on exact; `directory` on related). File-path exact unions entity-string matches with `changed_files.path` equality. |
 | `ledger graph --json` | yes | no (truncate on stderr when completeness present) | Object `{exact, derived, heuristic}` (no `schemaVersion`). Additive omit-empty `completeness` `{stop: "cap", maxDepth, maxNodes}` only when assemble hid a further hop or node. `--compact` refused with `--json`. Truncation warning is stderr. Human assemble-empty buckets name the reason and `ledgerful ledger audit <entity>` (0426); `--layer` hide stays `None.`. JSON keys stay the three arrays + omit-empty `completeness` (no `entity` / `emptyReason` / `next`). |
-| `ledger adr list --json` | yes (0320) | yes | schemaVersion 1 object `kind: "ledgerAdr"`; `items[].id` is JSON number (`ledger_entries.id`). Omit-empty `supersedes` / `supersededBy`. Not a bare array. |
+| `ledger adr list --json` | yes (0320) | yes | schemaVersion 1 object `kind: "ledgerAdr"`; `items[].id` is JSON number (`ledger_entries.id`), which no command takes; pass `items[].txId` to `update-status`, `link` and `review` (0873). Omit-empty `supersedes` / `supersededBy`. Not a bare array. |
 | `ledger adr export` | no (writes MADR files) | yes (human SUCCESS on stdout) | Default dest `docs/adr`; files stamp lifecycle Status (proposed..superseded) and Change type (Display: CREATE..DELETE); no `--json`. |
 | `ledger export-provenance` | no `--json` (always JSON array) | no (truncate on stderr) | **Bare array** of `LedgerEntry` (oldest first). `--limit`/`--offset` page that array; `truncated: offset=… limit=… total=…` on stderr when more rows remain. Do not wrap in `schemaVersion`. |
 | `export head --stdout` / `-o -` | n/a | yes | 0182: exact `serialize_chain_head` bytes. File mode prints SUCCESS (checkpoint write, not a verification) on stdout and writes the same JSON body to the file. |
@@ -1014,7 +1014,8 @@ shared and does not distinguish them. `create` and `compare` never auto-index.
 **"Immutable" means** refuse-overwrite by name plus SQLite triggers that abort
 direct `UPDATE`/`DELETE`; `INSERT OR REPLACE` is never issued, but anyone with
 database access can still drop the triggers. Baseline rows are deleted by
-`ledgerful reset --include-ledger`. They are not signed, not ledger-chain
+`ledgerful reset --include-ledger`, which also removes the graph store
+`ledger.cozo`. They are not signed, not ledger-chain
 bound and not tamper-evident. Names match `^[a-z0-9][a-z0-9._-]{0,63}$`;
 re-creating a name exits 1 with `BASELINE_EXISTS`, and an unknown name exits 1
 with `BASELINE_NOT_FOUND` (an error, not an incomparable result).

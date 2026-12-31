@@ -450,24 +450,15 @@ impl<'a> TransactionManager<'a> {
             }
         };
 
-        let tx_urn = crate::platform::urn::build_urn(
-            crate::state::graph_kinds::NodeKind::LedgerTransaction,
+        let tx_node = crate::index::graph_loader::transaction_node(
             tx_id,
+            &category.to_string(),
+            summary,
+            reason,
         );
-        let mut nodes = Vec::new();
+        let tx_urn = tx_node.id.clone();
+        let nodes = vec![tx_node];
         let mut edges = Vec::new();
-
-        nodes.push(crate::state::storage_cozo::GraphNode {
-            id: tx_urn.clone(),
-            label: tx_id.to_string(),
-            category: crate::state::graph_kinds::NodeKind::LedgerTransaction,
-            risk_score: 0.0,
-            metadata: Some(serde_json::json!({
-                "summary": summary,
-                "reason": reason,
-                "category": category.to_string(),
-            })),
-        });
 
         for file in changed_files {
             if !is_real_file_path(&file) {

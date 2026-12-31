@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### `ledger adr` takes only decisions (0873)
+
+`ledger adr update-status`, `link` and `review` accept only the entries that `ledger adr list` shows: those of the type `ARCHITECTURE` and those marked breaking. Both IDs of `link` must be one. Anything else exits with an error and changes nothing. The `ID` column of the list is the first 8 characters of the transaction ID, not the row number. A script that passed the row number, also `items[].id` of `--json`, must pass `items[].txId`. An argument of fewer than 8 characters that is all digits is refused as a row number.
+
+An earlier version could write decision metadata to an entry that is no decision. The metadata stays in the database; `list`, `export` and the SOC 2 export do not show that entry. Where such a command also changed a decision, set the decision again: `ledger adr update-status <ID> <status>` for its status, and `ledger adr link <ID> --supersedes <ID>` with the right decisions for a wrong link. A wrong "superseded by" cannot be cleared, only replaced by the right link. A graph that already has an ADR node for such an entry keeps that node.
+
+### `reset --include-ledger` removes the graph store (0873)
+
+It removes `ledger.cozo` and every file beside it whose name starts with `ledger.cozo`, and `--dry-run` lists them. The graph holds copies of ledger records. Run `ledgerful index --analyze-graph` to build a new one. Without the option the store is preserved.
+
 ### `go.mod` requirements are named (0872)
 
 For a changed `go.mod`, `riskReasons` names each `require` that is added, changed or removed, and says when the file is new or deleted. Before, such a change could read `Minimal changes detected`. These reasons add the same weight as those of `Cargo.toml` and `package.json` (0769), so `riskLevel` can be higher than before for the same change. No `schemaVersion` change.

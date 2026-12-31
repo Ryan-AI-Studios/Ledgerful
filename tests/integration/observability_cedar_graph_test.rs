@@ -456,8 +456,8 @@ permit(
             [],
         ).unwrap();
         conn.execute(
-            "INSERT INTO ledger_entries (tx_id, category, entity, entity_normalized, change_type, summary, reason, committed_at) \
-             VALUES ('adr-tx-001', 'ARCHITECTURE', 'src/auth.rs', 'src/auth.rs', 'MODIFY', \
+            "INSERT INTO ledger_entries (tx_id, category, entry_type, entity, entity_normalized, change_type, summary, reason, committed_at) \
+             VALUES ('adr-tx-001', 'ARCHITECTURE', 'ARCHITECTURE', 'src/auth.rs', 'src/auth.rs', 'MODIFY', \
              'Adopt JWT-based security policy for all API endpoints', \
              'Compliance requirement', '2026-01-01T00:00:00Z')",
             [],
