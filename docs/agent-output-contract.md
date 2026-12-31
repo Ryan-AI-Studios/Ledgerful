@@ -2803,6 +2803,12 @@ does not create a database.
 | observe (default) | `0` + stderr warning |
 | observe + `--strict-observe-signal` or `LEDGERFUL_STRICT_OBSERVE_SIGNAL=1` | `2` |
 
+**0874:** the ledger gate hook sets `LEDGERFUL_LEDGER_GATE=1`. Under it, where the
+command would end with `1` or `2`, it ends with `1` when transactions are open or
+drift is unaudited, and with `3` for every other reason: an unreadable
+configuration, a bad signature, a damaged database or a signal without open work.
+A default observe run that only warns still ends with `0`.
+
 ---
 
 ## Three outcomes agents must distinguish
