@@ -88,6 +88,42 @@ fn ruby_project_refuses_a_change_it_cannot_judge__slow() {
 
     fs::remove_file(root.join("app.rb")).expect("remove");
     assert_refused(&root, "deleted");
+    write(&root, "app.rb", "puts 1\n");
+
+    // A rename removes the source, also where the new name is a document.
+    git_mv(&root, "app.rb", "notes.txt");
+    assert_refused(&root, "renamed to a document");
+    git_mv(&root, "notes.txt", "app.rb");
+    git_mv(&root, "README.md", "GUIDE.md");
+    assert_passes(&root, "control: a renamed document");
+}
+
+fn git_mv(root: &Path, from: &str, to: &str) {
+    let status = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["mv", from, to])
+        .status()
+        .expect("git mv");
+    assert!(status.success(), "git mv {from} {to}");
+}
+
+/// Python and Node together have no planner. Documents and images of every kind
+/// pass there too, alone and beside each other.
+#[test]
+#[allow(non_snake_case)]
+fn documents_together_pass_in_a_project_of_two_languages__slow() {
+    let (_tmp, root) = project(&[
+        ("pyproject.toml", "[project]\nname = \"p\"\n"),
+        ("package.json", "{\"name\":\"p\",\"version\":\"1.0.0\"}\n"),
+        ("a.py", "x = 1\n"),
+        ("README.md", "a\n"),
+    ]);
+    write(&root, "README.md", "b\n");
+    write(&root, "logo.png", "a\n");
+    write(&root, "docs/guide.md", "a\n");
+    assert_passes(&root, "documents only");
+    write(&root, "a.py", "x = 2\n");
+    assert_refused(&root, "a source beside them");
 }
 
 #[test]
@@ -132,6 +168,12 @@ fn a_rust_run_names_the_file_it_did_not_examine__slow() {
         serde_json::json!(["app.rb"]),
         "{json}"
     );
+
+    // A folder of documents makes no script a document.
+    write(&root, "docs/x.mts", "export {}\n");
+    let stdout = assert_passes(&root, "script below docs");
+    assert!(stdout.contains("docs/x.mts"), "{stdout}");
+    fs::remove_file(root.join("docs/x.mts")).expect("remove");
 
     write(&root, "app.rb", "puts 1\n");
     write(&root, "README.md", "b\n");
