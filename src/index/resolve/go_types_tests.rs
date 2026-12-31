@@ -488,6 +488,35 @@ fn an_alias_is_its_target() {
     assert_eq!(found("stopped"), [stop, stop, run]);
 }
 
+/// The parameter of an alias hides a type of the package.
+#[test]
+fn the_type_parameter_of_an_alias_is_no_type_of_the_package() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "app/a.go",
+            r#"package main
+
+type T struct{}
+
+func (T) Run() {}
+
+type Other struct{}
+
+func (Other) Run() {}
+
+type A[T any] = T
+type B = T
+
+func hidden(a A[Other]) { a.Run() }
+func control(b B)       { b.Run() }
+"#,
+        ),
+    ];
+    assert_eq!(targets(project, "app/a.go", "hidden"), ["AMBIGUOUS Run"]);
+    assert_eq!(targets(project, "app/a.go", "control"), ["app/a.go:T.Run"]);
+}
+
 /// Go refuses such packages, but the index reads them.
 #[test]
 fn aliases_of_two_packages_that_name_each_other_end_as_unknown() {

@@ -258,10 +258,14 @@ fn extract_type_specs(
             continue;
         }
 
+        // `type _ int` declares no name.
+        if name == "_" {
+            continue;
+        }
         // `type A = B` gets a row only at package level (0879).
         let alias = spec_node.filter(|spec| spec.kind() == "type_alias");
         if let Some(spec) = alias
-            && (name == "_" || is_nested_in_function_scope(spec, &around.above(spec)))
+            && is_nested_in_function_scope(spec, &around.above(spec))
         {
             continue;
         }
@@ -574,6 +578,7 @@ type (
     I = interface{ M() }
 )
 type _ = int
+type _ struct{}
 
 var Single = 1
 var _ = 2

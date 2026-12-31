@@ -20,8 +20,8 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Go aliases and `var (..)` blocks have symbols (0879)
 
-- A package-level alias `type A = B` now has a symbol of kind `Type`, and each name of a `var (..)` block one of kind `Variable`, as a single declaration has. `_` gets no symbol, also in `var _ I = x` and in a constant, which had one before. Symbol lists and counts of a Go project change.
-- A change or removal of an exported one is named in `riskReasons`, such as `Public symbol removed: Cache`, where before only `Code outside known symbols changed` could say so. `riskLevel` can differ.
+- A package-level alias `type A = B` now has a symbol of kind `Type`, and each name of a `var (..)` block one of kind `Variable`, as a single declaration has. `_` gets no symbol as a type, variable or constant; `var _ I = x` had one before. Symbol lists and counts of a Go project change.
+- A change or removal of an exported one is named in `riskReasons`, such as `Public symbol removed: Store` for `type Store = Repo`, where before only `Code outside known symbols changed` could say so. `riskLevel` can differ.
 - A method call on a value of an alias or of a variable of a block follows the type, so links can change or go.
 - The next `ledgerful index`, incremental or not, reads the Go files of an index of an earlier release again. Nothing else needs to be done.
 

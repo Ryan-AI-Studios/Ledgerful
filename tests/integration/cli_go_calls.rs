@@ -274,28 +274,34 @@ fn a_go_method_call_follows_the_type_of_its_receiver__slow() {
     ledgerful(&root, &["index", "--analyze-graph"]);
     assert_eq!(method_links(&root), expected("Cache"), "full");
 
-    // An index of before the facts reads the Go files again.
-    let conn = rusqlite::Connection::open(root.join(".ledgerful").join("state").join("ledger.db"))
-        .unwrap();
-    conn.execute_batch(
-        "PRAGMA foreign_keys = OFF; \
-         DELETE FROM index_metadata WHERE key = 'go_facts'; \
-         DELETE FROM project_symbols WHERE symbol_name IN ('Store', 'Default'); \
+    // An index of before the facts, and one with those of 0877, read the Go
+    // files again.
+    for older in [
+        "DELETE FROM index_metadata WHERE key = 'go_facts'; \
          UPDATE project_symbols SET metadata = NULL",
-    )
-    .unwrap();
-    drop(conn);
-    ledgerful(&root, &["index", "--incremental"]);
-    assert_eq!(method_links(&root), expected("Cache"), "read again");
-    // 0879: with the rows of an alias and of a variable of a block.
-    assert_eq!(
-        rows(
-            &root,
-            "SELECT symbol_name || ' ' || symbol_kind FROM project_symbols \
-             WHERE symbol_name IN ('Store', 'Default')",
-        ),
-        ["Default Variable", "Store Type"]
-    );
+        "UPDATE index_metadata SET value = '1' WHERE key = 'go_facts'",
+    ] {
+        let state = root.join(".ledgerful").join("state");
+        let conn = rusqlite::Connection::open(state.join("ledger.db")).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF; {older}; \
+             DELETE FROM project_symbols WHERE symbol_name IN ('Store', 'Default')"
+        ))
+        .unwrap();
+        drop(conn);
+        ledgerful(&root, &["index", "--incremental"]);
+        assert_eq!(method_links(&root), expected("Cache"), "{older}");
+        // 0879: with the rows of an alias and of a variable of a block.
+        assert_eq!(
+            rows(
+                &root,
+                "SELECT symbol_name || ' ' || symbol_kind FROM project_symbols \
+                 WHERE symbol_name IN ('Store', 'Default')",
+            ),
+            ["Default Variable", "Store Type"],
+            "{older}"
+        );
+    }
 }
 
 const DECLARED: &str = r#"package store
