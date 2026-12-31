@@ -169,11 +169,16 @@ fn a_rust_run_names_the_file_it_did_not_examine__slow() {
         "{json}"
     );
 
-    // A folder of documents makes no script a document.
-    write(&root, "docs/x.mts", "export {}\n");
-    let stdout = assert_passes(&root, "script below docs");
-    assert!(stdout.contains("docs/x.mts"), "{stdout}");
-    fs::remove_file(root.join("docs/x.mts")).expect("remove");
+    // A folder of documents makes no script or setting a document.
+    for path in ["docs/x.mts", "docs/conf.py", "docs/conf.yml"] {
+        write(&root, path, "a = 1\n");
+        let stdout = assert_passes(&root, path);
+        assert!(
+            stdout.contains(&format!("Not examined: {path}")),
+            "{stdout}"
+        );
+        fs::remove_file(root.join(path)).expect("remove");
+    }
 
     write(&root, "app.rb", "puts 1\n");
     write(&root, "README.md", "b\n");
