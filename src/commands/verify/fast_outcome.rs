@@ -372,6 +372,76 @@ fn check_count_phrase(count: usize) -> String {
     }
 }
 
+/// 0878: true for a command of the automatic plan that runs tests.
+fn runs_tests(command: &str) -> bool {
+    [
+        "cargo test ",
+        "cargo nextest run",
+        "deno test ",
+        "python -m pytest",
+        "go test ",
+    ]
+    .iter()
+    .any(|prefix| command.starts_with(prefix))
+        || command == "deno task test:ci"
+        || ["npm", "pnpm", "yarn", "bun"].iter().any(|manager| {
+            command
+                .strip_prefix(manager)
+                .is_some_and(|rest| matches!(rest, " run test" | " run test:ci"))
+        })
+}
+
+/// 0878: the result lines of a passing full run of the automatic plan that ran
+/// no test, in place of `Verification passed`. `None` for a quick check, a
+/// manual command, configured steps and steps from `rules.toml`. `node` says
+/// whether a `test:ci` script would be run; it is read only when the lines apply.
+pub(super) fn no_tests_lines(
+    report: &VerificationReport,
+    manual: bool,
+    config_plan: bool,
+    fast_scope: bool,
+    node: impl FnOnce() -> bool,
+) -> Option<[String; 2]> {
+    use crate::verify::plan::PlanSource;
+    let plan = report.plan.as_ref()?;
+    let full = !fast_scope
+        || plan
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("; running full"));
+    let automatic = matches!(
+        plan.source,
+        Some(PlanSource::AutoPolicy | PlanSource::HistoricalRulesFallback)
+    ) && !plan.steps.iter().any(|step| {
+        step.description.contains("From rules: ") || step.description.contains("Predicted impact (")
+    });
+    if manual
+        || config_plan
+        || !full
+        || !automatic
+        || !report.overall_pass
+        || report.results.is_empty()
+        || report
+            .results
+            .iter()
+            .any(|result| runs_tests(&result.command))
+    {
+        return None;
+    }
+    let remedy = if node() {
+        "For tests, add a `test:ci` script to package.json, or set verify.mode = \"explicit\" and [[verify.steps]] in config."
+    } else {
+        "For tests, set verify.mode = \"explicit\" and [[verify.steps]] in config."
+    };
+    Some([
+        format!(
+            "Verification passed: {} ran, none of them is known to run tests.",
+            check_count_phrase(report.results.len())
+        ),
+        remedy.to_string(),
+    ])
+}
+
 /// `unchecked_paths` is read only for `DocumentsOnly`.
 pub(super) fn no_checks_line(reason: Option<NoChecksReason>, unchecked_paths: &[String]) -> String {
     match reason {
@@ -1779,6 +1849,106 @@ mod tests {
         );
         assert_eq!(no_checks.kind, FastKind::NoChecks);
         assert!(no_checks_marker(Some(&no_checks), true).is_none());
+    }
+
+    fn full_run_report(commands: &[&str], source: PlanSource) -> VerificationReport {
+        let steps = commands
+            .iter()
+            .map(|command| VerificationStep {
+                command: command.to_string(),
+                description: "step".to_string(),
+                timeout_secs: 1,
+                shell: false,
+                budget_source: None,
+            })
+            .collect();
+        let results = commands
+            .iter()
+            .map(|command| sample_result(command, 0))
+            .collect();
+        VerificationReport::new(
+            Some(VerificationPlan {
+                source: Some(source),
+                steps,
+                fallback_reason: None,
+                refused: false,
+            }),
+            results,
+        )
+    }
+
+    #[test]
+    fn a_full_run_without_a_test_step_says_so() {
+        let report = full_run_report(
+            &["git diff --check", "npm run lint", "npm run build"],
+            PlanSource::AutoPolicy,
+        );
+        assert_eq!(
+            no_tests_lines(&report, false, false, false, || false),
+            Some([
+                "Verification passed: 3 checks ran, none of them is known to run tests."
+                    .to_string(),
+                "For tests, set verify.mode = \"explicit\" and [[verify.steps]] in config."
+                    .to_string(),
+            ])
+        );
+        let node = no_tests_lines(&report, false, false, false, || true).unwrap();
+        assert!(node[1].contains("`test:ci` script"), "{node:?}");
+        // Controls: a manual command, configured steps, a quick check.
+        assert_eq!(no_tests_lines(&report, true, false, false, || true), None);
+        assert_eq!(no_tests_lines(&report, false, true, false, || true), None);
+        assert_eq!(no_tests_lines(&report, false, false, true, || true), None);
+    }
+
+    #[test]
+    fn a_full_fallback_of_a_fast_run_is_a_full_run() {
+        let mut report = full_run_report(&["git diff --check"], PlanSource::AutoPolicy);
+        if let Some(plan) = report.plan.as_mut() {
+            plan.fallback_reason = Some("fast scope unavailable; running full".to_string());
+        }
+        assert!(no_tests_lines(&report, false, false, true, || false).is_some());
+    }
+
+    #[test]
+    fn a_full_run_with_tests_or_own_steps_keeps_its_line() {
+        for command in [
+            "cargo test --workspace --all-features",
+            "cargo nextest run --workspace --all-features",
+            "deno test --cached-only",
+            "deno task test:ci",
+            "python -m pytest",
+            "go test ./...",
+            "npm run test",
+            "pnpm run test:ci",
+            "yarn run test",
+            "bun run test",
+        ] {
+            let report = full_run_report(&["git diff --check", command], PlanSource::AutoPolicy);
+            assert_eq!(
+                no_tests_lines(&report, false, false, false, || false),
+                None,
+                "{command}"
+            );
+        }
+        let explicit = full_run_report(&["git diff --check"], PlanSource::ExplicitConfig);
+        assert_eq!(
+            no_tests_lines(&explicit, false, false, false, || false),
+            None
+        );
+        for description in ["From rules: x", "Predicted impact (y) on z"] {
+            let mut rules = full_run_report(&["git diff --check"], PlanSource::AutoPolicy);
+            if let Some(plan) = rules.plan.as_mut() {
+                plan.steps[0].description = description.to_string();
+            }
+            assert_eq!(
+                no_tests_lines(&rules, false, false, false, || false),
+                None,
+                "{description}"
+            );
+        }
+        let mut failed = full_run_report(&["git diff --check"], PlanSource::AutoPolicy);
+        failed.overall_pass = false;
+        assert_eq!(no_tests_lines(&failed, false, false, false, || false), None);
     }
 
     #[cfg(feature = "web")]

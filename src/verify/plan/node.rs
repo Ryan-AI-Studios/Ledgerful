@@ -49,7 +49,7 @@ const NODE_DOC_EXTS: &[&str] = &[
 ];
 const REMEDY: &str = concat!(
     own_checks_remedy!(),
-    " (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)"
+    " (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci, test and build, `test` only when there is no test:ci and it is exactly `node --test`, `vitest run`, `mocha` or `jest`; none if package.json cannot be parsed or the package manager is ambiguous)"
 );
 
 /// True when the entry exists and is not a directory, or cannot be inspected
@@ -719,7 +719,22 @@ pub(super) fn plan_fast_steps_for_host(
 
 const MOCHA_SCRIPT: &str = "mocha";
 const JEST_SCRIPT: &str = "jest";
-const VITEST_SCRIPTS: [&str; 2] = ["vitest run", "vitest"];
+const VITEST_RUN_SCRIPT: &str = "vitest run";
+const VITEST_SCRIPTS: [&str; 2] = [VITEST_RUN_SCRIPT, "vitest"];
+
+/// 0878: true when the root `package.json` has a `test` script that the quick
+/// check recognizes and that ends by itself, so the full plan may run it. Bare
+/// `vitest` starts a watcher in a terminal and is not one.
+pub(crate) fn test_script_ends_by_itself(repo_root: &Path) -> bool {
+    read_project_scripts(repo_root)
+        .and_then(|project| project.test)
+        .is_some_and(|script| {
+            matches!(
+                script.trim(),
+                NODE_TEST_COMMAND | VITEST_RUN_SCRIPT | MOCHA_SCRIPT | JEST_SCRIPT
+            )
+        })
+}
 const MAX_RUNNER_FILES: usize = 4;
 const RELATED_STEP_TIMEOUT_SECS: u64 = 100;
 const RELATED_CODE_EXTS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];

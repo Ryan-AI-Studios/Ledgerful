@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** the full plan of a Node project now runs the `test` script when there is no `test:ci` and the script is exactly `node --test`, `vitest run`, `jest` or `mocha`. A project that passed with no test run can now fail. Details in `docs/breaking.md` (0878).
+
+**Breaking:** a passing full run of the automatic plan that ran no test now says `Verification passed: <n> checks ran, none of them is known to run tests.` and what to do, not `Verification passed`. Details in `docs/breaking.md` (0878).
+
 **Breaking:** a Go method call follows the written type of its receiver. `f.Close()` on an `*os.File` no longer links a `Close` of the project, and `r.Fetch()` on a `*store.Repo` links `Repo.Fetch` also when an interface declares `Fetch`. Links can change or go, so `riskLevel` can differ. Details in `docs/breaking.md` (0877).
 
 **Breaking:** `verify --health` names a test runner only in a project with Rust; elsewhere the `Runner:` line is left out and `runner.selected` is `none`. Details in `docs/breaking.md` (0876).

@@ -111,6 +111,7 @@ pub(crate) use full::build_plan_with_scope;
 #[cfg(test)]
 pub(crate) use full::{append_full_tier_commands, nextest_has_profile};
 pub(crate) use go::go_full_step;
+pub(crate) use node::test_script_ends_by_itself;
 #[cfg(test)]
 pub(crate) use non_code::INCLUDE_STR_MATERIAL;
 pub(crate) use non_code::{is_document_or_image, is_legacy_material_path, is_non_code_cheap_path};

@@ -2883,7 +2883,7 @@ fn cli_verify_node_live_zero_step_cases() {
 
 // ---- 0696: red probe for the Node fast planner ----
 
-const NODE_CLI_REMEDY: &str = "set verify.mode = \"explicit\" and [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+const NODE_CLI_REMEDY: &str = "set verify.mode = \"explicit\" and [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci, test and build, `test` only when there is no test:ci and it is exactly `node --test`, `vitest run`, `mocha` or `jest`; none if package.json cannot be parsed or the package manager is ambiguous)";
 
 const NODE_CLI_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 
@@ -2995,6 +2995,41 @@ fn cli_verify_node_fast_jest_project_refuses_and_fallback_runs_package_scripts()
     }
 }
 
+#[test]
+fn cli_verify_node_full_plan_runs_a_test_script_that_ends_by_itself() {
+    for (test, lockfile, expected) in [
+        ("node --test", "package-lock.json", Some("npm run test")),
+        ("vitest run", "pnpm-lock.yaml", Some("pnpm run test")),
+        ("jest", "yarn.lock", Some("yarn run test")),
+        ("mocha", "bun.lock", Some("bun run test")),
+        ("vitest", "package-lock.json", None),
+    ] {
+        let package = format!(
+            "{{\"name\":\"fx\",\"scripts\":{{\"test\":\"{test}\",\"pretest\":\"echo x\"}}}}\n"
+        );
+        let repo = wording_repo(&[("package.json", package.as_str()), (lockfile, "{}\n")]);
+        let out = spawn_verify(
+            repo.path(),
+            &["verify", "--scope", "full", "--dry-run", "--json"],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", stdout_text(&out));
+        let value = parse_json(&out);
+        let tests: Vec<&str> = value["steps"]
+            .as_array()
+            .expect("steps array")
+            .iter()
+            .filter_map(|step| step["command"].as_str())
+            .filter(|command| !command.starts_with("git "))
+            .collect();
+        assert_eq!(
+            tests,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{test}: {value}"
+        );
+    }
+}
+
 // ---- 0698: honest result wording for the Deno, Python and Go fast check ----
 
 const WORDING_PY_MARKER: &str = "[project]\nname = \"fx\"\n";
@@ -3017,38 +3052,6 @@ fn wording_go_files() -> [(&'static str, &'static str); 3] {
         ("a/a.go", "package x\n"),
         ("a/a_test.go", "package x\n"),
     ]
-}
-
-/// Quiet human run, then a separate JSON run in an identical repository: exit 0,
-/// the last human line is exactly `Verification passed`, and the JSON has no
-/// `fastCheck` key.
-fn assert_bare_pass_and_no_fast_check(files: &[(&str, &str)], scope: &str, case: &str) {
-    let human = wording_repo(files);
-    let out = spawn_verify(human.path(), &["verify", "--scope", scope], None);
-    let stdout = stdout_text(&out);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{case}: stdout={stdout:?} stderr={:?}",
-        stderr_text(&out)
-    );
-    let lines = nonempty_lines(&stdout);
-    assert_eq!(
-        lines.last().copied(),
-        Some("Verification passed"),
-        "{case}: {lines:?}"
-    );
-
-    let machine = wording_repo(files);
-    let out = spawn_verify(
-        machine.path(),
-        &["verify", "--scope", scope, "--json"],
-        None,
-    );
-    assert_eq!(out.status.code(), Some(0), "{case}: {}", stdout_text(&out));
-    let value = parse_json(&out);
-    assert_eq!(value["ok"], true, "{case}: {value}");
-    assert!(value.get("fastCheck").is_none(), "{case}: {value}");
 }
 
 // Push 1: pins. Each passes on the base and must pass unchanged after the change.
@@ -3132,14 +3135,51 @@ fn cli_verify_wording_pin_p4_rust_marked_dry_run_json_has_no_fast_check() {
     assert!(value.get("fastCheck").is_none(), "{value}");
 }
 
+/// 0878: a full run without a test step ends with the two lines that say so,
+/// and the JSON still has no `fastCheck` key.
+fn assert_full_run_without_tests(files: &[(&str, &str)], remedy: &str, case: &str) {
+    let human = wording_repo(files);
+    let out = spawn_verify(human.path(), &["verify", "--scope", "full"], None);
+    let stdout = stdout_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{case}: stdout={stdout:?} stderr={:?}",
+        stderr_text(&out)
+    );
+    let lines = nonempty_lines(&stdout);
+    assert_eq!(
+        lines[lines.len().saturating_sub(2)..],
+        [
+            "Verification passed: 2 checks ran, none of them is known to run tests.",
+            remedy
+        ],
+        "{case}: {lines:?}"
+    );
+
+    let machine = wording_repo(files);
+    let out = spawn_verify(
+        machine.path(),
+        &["verify", "--scope", "full", "--json"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{case}: {}", stdout_text(&out));
+    let value = parse_json(&out);
+    assert_eq!(value["ok"], true, "{case}: {value}");
+    assert!(value.get("fastCheck").is_none(), "{case}: {value}");
+}
+
+const NO_TESTS_REMEDY: &str =
+    "For tests, set verify.mode = \"explicit\" and [[verify.steps]] in config.";
+
 #[test]
-fn cli_verify_wording_pin_p5_python_full_scope_keeps_the_bare_pass_line() {
-    assert_bare_pass_and_no_fast_check(
+fn cli_verify_full_python_without_tests_says_none_runs_tests() {
+    assert_full_run_without_tests(
         &[
             ("pyproject.toml", WORDING_PY_MARKER),
             ("src/pkg/mod.py", "def value():\n    return 1\n"),
         ],
-        "full",
+        NO_TESTS_REMEDY,
         "python_full",
     );
 }
@@ -4028,10 +4068,10 @@ fn node_stop_case(case: &str, files: &[(&str, &str)], edit: &dyn Fn(&Path), caus
 }
 
 #[test]
-fn cli_verify_node_pin_full_scope_clean_keeps_the_bare_pass_line() {
-    assert_bare_pass_and_no_fast_check(
+fn cli_verify_full_node_without_tests_says_none_runs_tests() {
+    assert_full_run_without_tests(
         &[("package.json", WORDING_NODE_MARKER)],
-        "full",
+        "For tests, add a `test:ci` script to package.json, or set verify.mode = \"explicit\" and [[verify.steps]] in config.",
         "node_full",
     );
 }
@@ -4578,7 +4618,7 @@ fn cli_verify_node_probe_b12_clean_tree_dry_run_json_says_coverage_none() {
 #[test]
 fn cli_verify_node_probe_b13_full_fallback_whitespace_only_says_so() {
     let repo = wording_repo(&[
-        ("package.json", NODE_CLI_PACKAGE),
+        ("package.json", WORDING_NODE_MARKER),
         ("src/a.cts", "module.exports = {};\n"),
     ]);
     fs::write(

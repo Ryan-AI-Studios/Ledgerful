@@ -1278,6 +1278,26 @@ fn execute_verify_inner(
         false,
         report.plan.as_ref().is_some_and(|p| p.refused),
     );
+    // 0878: a full run of the automatic plan that ran no test says so.
+    let no_tests = fast_check
+        .is_none()
+        .then(|| {
+            fast_outcome::no_tests_lines(
+                report,
+                manual_requested,
+                config_plan_used,
+                scope.is_fast(),
+                || {
+                    crate::platform::repository::detect_repository(layout.root.as_std_path())
+                        .node
+                        .is_some_and(|node| {
+                            node.package_manager
+                                != crate::platform::repository::NodePackageManager::Ambiguous
+                        })
+                },
+            )
+        })
+        .flatten();
     if !json {
         if !report.overall_pass
             && let Some(block) = crate::verify::fail_block::format_fail_block_from_report(report)
@@ -1296,6 +1316,9 @@ fn execute_verify_inner(
             );
             print_cheap_command_line(&report.results, report.overall_pass);
             fast_outcome::print_after_assurance(fast_check.as_ref(), report);
+            for line in no_tests.iter().flatten() {
+                println!("{line}");
+            }
             if let Some(reason) = unowned_no_checks {
                 println!("{}", fast_outcome::no_checks_line(Some(reason), &[]));
             }
@@ -1332,7 +1355,10 @@ fn execute_verify_inner(
                     Some(reason) => {
                         println!("{}", fast_outcome::no_checks_line(Some(reason), &[]))
                     }
-                    None => println!("Verification passed"),
+                    None => match &no_tests {
+                        Some(lines) => lines.iter().for_each(|line| println!("{line}")),
+                        None => println!("Verification passed"),
+                    },
                 }
             }
             if report.overall_pass

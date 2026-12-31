@@ -96,7 +96,7 @@ pub fn build_auto_policy(
                 NodePackageManager::Ambiguous => "npm run", // never reached: guarded above
             };
 
-            // Prefer predefined scripts in order: lint, test:ci, build
+            // Prefer predefined scripts in order: lint, test:ci or test, build
             let try_add = |target: &str, steps: &mut Vec<VerifyStep>| {
                 if node.scripts.contains(target) {
                     steps.push(VerifyStep {
@@ -111,7 +111,15 @@ pub fn build_auto_policy(
             };
 
             try_add("lint", &mut steps);
-            try_add("test:ci", &mut steps);
+            // 0878: without `test:ci`, the `test` script runs only in a form
+            // that ends by itself. The manager treats `pretest` and `posttest`
+            // as it does for any script.
+            if !try_add("test:ci", &mut steps)
+                && node.scripts.contains("test")
+                && crate::verify::plan::test_script_ends_by_itself(repo_root)
+            {
+                try_add("test", &mut steps);
+            }
             try_add("build", &mut steps);
         }
     }
@@ -326,6 +334,102 @@ mod tests {
         assert_eq!(plan[2].command, "npm run lint");
         assert_eq!(plan[3].command, "npm run test:ci");
         assert_eq!(plan[4].command, "npm run build");
+    }
+
+    fn node_full_commands(
+        package_json: &str,
+        scripts: &[&str],
+        manager: NodePackageManager,
+    ) -> Vec<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("package.json"), package_json).unwrap();
+        let mut profile = empty_profile();
+        profile.node = Some(NodeProfile {
+            package_manager: manager,
+            scripts: scripts.iter().map(|name| name.to_string()).collect(),
+            workspaces_declared: false,
+        });
+        build_auto_policy(
+            &profile,
+            &default_config(),
+            tmp.path(),
+            crate::verify::plan::VerifyScope::Full,
+        )
+        .into_iter()
+        .skip(2)
+        .map(|step| step.command)
+        .collect()
+    }
+
+    #[test]
+    fn auto_policy_node_runs_a_test_script_that_ends_by_itself() {
+        for form in [
+            "node --test",
+            "vitest run",
+            "jest",
+            "mocha",
+            "  node --test ",
+        ] {
+            let package = format!("{{\"scripts\":{{\"test\":\"{form}\"}}}}");
+            for (manager, runner) in [
+                (NodePackageManager::Npm, "npm"),
+                (NodePackageManager::Pnpm, "pnpm"),
+                (NodePackageManager::Yarn, "yarn"),
+                (NodePackageManager::Bun, "bun"),
+            ] {
+                assert_eq!(
+                    node_full_commands(&package, &["lint", "test", "build"], manager),
+                    vec![
+                        format!("{runner} run lint"),
+                        format!("{runner} run test"),
+                        format!("{runner} run build"),
+                    ],
+                    "{form}"
+                );
+            }
+            assert!(
+                node_full_commands(&package, &["test"], NodePackageManager::Ambiguous).is_empty(),
+                "{form}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_policy_node_leaves_every_other_test_script_out() {
+        for form in [
+            "vitest",
+            "echo \\\"Error: no test specified\\\" && exit 1",
+            "jest --watch",
+            "jest --ci",
+            "node --test test/",
+            "tsc",
+        ] {
+            let package = format!("{{\"scripts\":{{\"test\":\"{form}\"}}}}");
+            serde_json::from_str::<serde_json::Value>(&package).unwrap();
+            assert!(
+                node_full_commands(&package, &["test"], NodePackageManager::Npm).is_empty(),
+                "{form}"
+            );
+        }
+        // No `test` script, and a manifest that cannot be read.
+        for package in ["{\"scripts\":{}}", "{"] {
+            assert!(
+                node_full_commands(package, &["test"], NodePackageManager::Npm).is_empty(),
+                "{package}"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_policy_node_test_ci_takes_the_place_of_test() {
+        assert_eq!(
+            node_full_commands(
+                "{\"scripts\":{\"test\":\"jest\",\"test:ci\":\"x\"}}",
+                &["test", "test:ci"],
+                NodePackageManager::Npm
+            ),
+            vec!["npm run test:ci".to_string()]
+        );
     }
 
     #[test]

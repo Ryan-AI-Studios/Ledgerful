@@ -18,6 +18,11 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Node tests in the full plan, and a full run without tests (0878)
+
+- Without a `test:ci` script, the automatic full plan now runs `<manager> run test` when the `test` script is exactly `node --test`, `vitest run`, `jest` or `mocha`. It applies to every project with a root `package.json`, also a Rust, Deno or mixed one, and wherever that plan is built: `--scope full`, a plain `verify`, `--allow-full-fallback`, the shared-infrastructure route (so also the pre-push hook on such a change), `verify --health`, MCP `verify_plan` and `init`. Such a run takes longer and can now fail. The quick check plans are unchanged. To leave tests out, list your own `[[verify.steps]]` with `verify.mode = "explicit"`.
+- A passing full run of the automatic plan that ran no test prints `Verification passed: <n> checks ran, none of them is known to run tests.` and one line with what to do, not `Verification passed`. A script that matches the whole line must also match this one. Exit codes, `ok` and the JSON are unchanged.
+
 ### Health runner, newer database and added routes (0876)
 
 - `verify --health` prints no `Runner:` line for a project without Rust, and `runner.selected` of `verify --health --json` is `none` there. Before, both named `cargo test` or nextest. A script that reads `selected` must accept `none`. `nextestAvailable` and `preferNextest` are unchanged.
