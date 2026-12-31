@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** `change-context`, `impact`, `scan --impact`, `scan --pr` and `review` now say when the call graph was built at another commit whose code differs, and `change-context` has a `freshness[]` row `calls`. Callers in files that do not exist are then left out, so lists can be shorter. Details in `docs/breaking.md` (0893).
+
 **Breaking:** `scan --pr` and `review` now name the routes of the callers of a change, as `change-context --base-ref` does. With an index but without a readable call graph or symbols, `affectedFlows.status` (in `review`: `contracts.status`) is `incomplete`, not `available` with 0; without an index it is `unavailable`. Details in `docs/breaking.md` (0888).
 
 **Breaking:** a failed verify step keeps up to about 4,600 characters of each output stream, with the end and the first failure report, not the first 500. `failureDetail` shows both streams when both have text. Details in `docs/breaking.md` (0888).

@@ -13,6 +13,7 @@ use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, OutsideUse,
     StructuralCoupling, SymbolChange, TestCoverage, primary_changes,
 };
+use crate::index::graph_commit::CallerFiles;
 use crate::index::resolve::{Family, c_definitions, file_family};
 use crate::index::symbols::{META_IN_TESTS, Symbol};
 use crate::index::unnamed_tests;
@@ -690,6 +691,29 @@ pub(crate) fn compute_blast_with_removed(
     caps: BlastCaps,
     augment: &BlastAugment,
 ) -> Result<BlastRadius> {
+    compute_blast_of_files(
+        conn,
+        seeds,
+        removed,
+        (depth_requested, depth_max),
+        caps,
+        augment,
+        &mut CallerFiles::unchecked(),
+    )
+}
+
+/// [`compute_blast_with_removed`] without the callers in files that
+/// `caller_files` does not keep. `depth` is the requested and the largest depth.
+pub(crate) fn compute_blast_of_files(
+    conn: &Connection,
+    seeds: &[Seed],
+    removed: &RemovedCallers,
+    depth: (u32, u32),
+    caps: BlastCaps,
+    augment: &BlastAugment,
+    caller_files: &mut CallerFiles,
+) -> Result<BlastRadius> {
+    let (depth_requested, depth_max) = depth;
     let mut honesty_notes: Vec<String> = Vec::new();
 
     let ceiling = depth_max.clamp(1, BLAST_ABSOLUTE_CEILING);
@@ -743,6 +767,7 @@ pub(crate) fn compute_blast_with_removed(
         }
     }
     found.extend(removed.edges.iter().cloned());
+    found.retain(|raw| caller_files.keeps(&raw.caller_file));
     let mut hop1_raw = collapse_pairs(found);
     // A reader has the changed files open already.
     let changed_files: BTreeSet<&str> = seeds
@@ -827,9 +852,9 @@ pub(crate) fn compute_blast_with_removed(
             if frontier.is_empty() || all_edges.len() >= total_budget {
                 break;
             }
-            let mut hop_raw = collapse_pairs(query_callers_of(
-                conn, &frontier, true, /* high conf only */
-            )?);
+            let mut found = query_callers_of(conn, &frontier, true /* high conf only */)?;
+            found.retain(|raw| caller_files.keeps(&raw.caller_file));
+            let mut hop_raw = collapse_pairs(found);
             put_first(&mut hop_raw, &reached_ids, &changed_files);
             let hop_capped =
                 apply_fanout(hop_raw, caps.fanout_per_hop, &mut honesty_notes, hop, "");
@@ -863,6 +888,7 @@ pub(crate) fn compute_blast_with_removed(
     }
 
     let mut file_uses = query_file_uses_of(conn, &called_ids)?;
+    file_uses.retain(|used| caller_files.keeps(&used.file));
     for used in &mut file_uses {
         if let Some(&declaration) = defined.get(&used.callee_id) {
             used.callee_id = declaration;
@@ -1031,11 +1057,13 @@ pub(crate) fn file_use_couplings(
     packet: &ImpactPacket,
     fanout: usize,
     notes: &mut Vec<String>,
+    caller_files: &mut CallerFiles,
 ) -> Result<Vec<(i64, StructuralCoupling)>> {
     let touched: Vec<i64> = touched_seeds(seeds, packet).into_iter().collect();
     let defined = defined_elsewhere(conn, seeds)?;
     let called: Vec<i64> = touched.iter().chain(defined.keys()).copied().collect();
     let mut uses = query_file_uses_of(conn, &called)?;
+    uses.retain(|used| caller_files.keeps(&used.file));
     for used in &mut uses {
         if let Some(&declaration) = defined.get(&used.callee_id) {
             used.callee_id = declaration;

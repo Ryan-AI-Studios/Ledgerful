@@ -3,6 +3,7 @@
 
 use super::{ChangedFile, ImpactPacket};
 use crate::index::env_schema::EnvVarDep;
+use crate::index::graph_commit::CallGraphCommit;
 use crate::index::symbols::Symbol;
 use crate::index::test_mapping::is_test_path;
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,18 @@ pub struct ChangeBasis {
     /// (file, name) by which a file with a route handler written in place
     /// imports a function that is gone.
     pub removed_imports: BTreeSet<(String, String)>,
+    /// The call graph against the examined commit. `None` when the index holds
+    /// no call.
+    pub call_graph: Option<CallGraphCommit>,
+    /// Caller files of a stale call graph that do not exist and are not listed.
+    pub callers_left_out: usize,
+}
+
+impl ChangeBasis {
+    /// What to say when the call graph is of another commit.
+    pub(crate) fn call_graph_warning(&self) -> Option<String> {
+        self.call_graph.as_ref()?.warning(self.callers_left_out)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

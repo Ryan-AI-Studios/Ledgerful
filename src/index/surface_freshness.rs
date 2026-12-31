@@ -31,8 +31,8 @@ pub const REFRESH_INDEX_INCREMENTAL: &str = "ledgerful index --incremental";
 pub const REFRESH_INDEX_SEMANTIC: &str = "ledgerful index --semantic";
 pub const REFRESH_SCAN_IMPACT: &str = "ledgerful scan --impact";
 
-const COMPARED_HEAD_UNKNOWN: &str = "compared head unknown; not force-stale";
-const INDEX_HEAD_UNKNOWN: &str = "index head unknown; not force-stale";
+pub(crate) const COMPARED_HEAD_UNKNOWN: &str = "compared head unknown; not force-stale";
+pub(crate) const INDEX_HEAD_UNKNOWN: &str = "index head unknown; not force-stale";
 
 /// Shared 0135 head-pair matrix (verify wraps this as `MappingFreshness`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
