@@ -18,6 +18,13 @@ Change evidence works in a repository whose own `.git/config` holds a `[user]` n
 
 The `readSet` of `change-context` and `session` keeps room for dependents and says why. Changed files can no longer use up the limit: when everything does not fit, the files that import something gone or call into the change get up to half of the places. Each of them has a new field `why` with the used symbol, the caller and its first line (or the line of a use outside any function) and whether the link is sure, or the import that is gone. Sure callers of changed symbols come first, also in `agentSummary.mustTouchSample`. The warning for a capped list says how many changed files and dependents were left out (0885).
 **Breaking:** a route now shows the prefix that another file mounts it under: Express `use`, Fastify `register`, FastAPI `include_router` and Flask `register_blueprint` with an imported router or plugin. A prefix is shown only when it is sure. A migration takes `ledger.db` to schema 66; run `ledgerful index --incremental` once. Details in `docs/breaking.md` (0889).
+**Breaking:** the health score of `/api/projects` no longer counts the last impact report when the working tree is clean, and counts it as unknown (40 points) when the tree has changes that no report for the current HEAD analyzed. Doctor findings count as before. Details in `docs/breaking.md` (0890).
+
+**Breaking:** `riskLevel` of a hotspot in the API is limited by the complexity of the file: below 10 it is at most `MEDIUM`, below 20 at most `HIGH`. The score and the rank are unchanged. Details in `docs/breaking.md` (0890).
+
+`/api/compliance/signatures` now names the key of each entry: `signerFingerprint`, and `signerKnown` for a key in `intent.trusted_public_keys` (0890).
+
+The embedded dashboard shows the signer key of each ledger entry, says "Not recorded" where nothing was measured, draws a trend of a single day, and offers a wider window when the Changes page is empty (0890).
 
 **Breaking:** Gin and `net/http` routes are read from the syntax of the file. The handler of a Gin route is its last argument, not a middleware before it, `Handle`, `Match` and groups with their prefixes are read, and a route that cannot be told is no longer guessed. The next `ledgerful index --incremental` reads the Go files again. Details in `docs/breaking.md` (0883).
 

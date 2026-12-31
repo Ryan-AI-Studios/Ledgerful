@@ -5,6 +5,7 @@
 //! impact, security boundaries, and the CozoDB knowledge-graph subgraph.
 
 use crate::commands::helpers::load_ledger_config;
+use crate::commands::ledger_re_sign::key_fingerprint;
 use crate::commands::web::error::WebError;
 use crate::commands::web::state::AppState;
 use crate::commands::web::types::*;
@@ -13,6 +14,7 @@ use crate::contracts::AffectedContract;
 use crate::git::repo::open_repo;
 use crate::git::status::get_repo_status;
 use crate::impact::hotspots::query_file_complexities;
+use crate::ledger::crypto::{is_trusted_public_key, normalize_trusted_public_key};
 use crate::ledger::db::LedgerDb;
 use crate::ledger::types::LedgerEntry;
 use crate::state::layout::Layout;
@@ -1110,6 +1112,8 @@ fn fetch_compliance_signatures(layout: &Layout) -> Result<Vec<ComplianceSignatur
         .take(COMPLIANCE_SIGNATURES_LIMIT)
         .map(|entry| {
             let status = classify_signature(&entry, require_signing, trusted_keys, min_sig_version);
+            let (signer_fingerprint, signer_known) =
+                signer_of(entry.public_key.as_deref(), trusted_keys);
             ComplianceSignatureEntry {
                 tx_id: entry.tx_id,
                 entity: display_entity(&entry.entity),
@@ -1117,10 +1121,25 @@ fn fetch_compliance_signatures(layout: &Layout) -> Result<Vec<ComplianceSignatur
                 committed_at: entry.committed_at,
                 status: status.as_str().to_string(),
                 category: entry.category.to_string(),
+                signer_fingerprint,
+                signer_known,
             }
         })
         .collect();
     Ok(out)
+}
+
+/// The fingerprint of an entry's stored key, and whether that key is pinned.
+/// Both are `None` without a key. A stored value that is not a key has no
+/// fingerprint and is not known.
+fn signer_of(public_key: Option<&str>, trusted_keys: &[String]) -> (Option<String>, Option<bool>) {
+    let Some(key) = public_key else {
+        return (None, None);
+    };
+    let fingerprint = normalize_trusted_public_key(key)
+        .ok()
+        .map(|hex| key_fingerprint(&hex));
+    (fingerprint, Some(is_trusted_public_key(key, trusted_keys)))
 }
 
 /// Classification of a ledger entry's signature status, mirroring
@@ -1304,6 +1323,25 @@ mod tests {
         assert_eq!(effective_trends_days(Some(365)), 365);
         assert_eq!(effective_trends_days(Some(366)), 365);
         assert_eq!(effective_trends_days(Some(u64::MAX)), 365);
+    }
+
+    #[test]
+    fn signer_of_pinned_unpinned_missing_and_broken_keys() {
+        let pinned = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let trusted = vec![pinned.to_ascii_uppercase()];
+        assert_eq!(
+            signer_of(Some(&pinned), &trusted),
+            (Some("abababababababab".to_string()), Some(true))
+        );
+        assert_eq!(
+            signer_of(Some(&other), &trusted),
+            (Some("cdcdcdcdcdcdcdcd".to_string()), Some(false))
+        );
+        assert_eq!(signer_of(None, &trusted), (None, None));
+        for broken in ["", "abcd", "not a key"] {
+            assert_eq!(signer_of(Some(broken), &trusted), (None, Some(false)));
+        }
     }
 
     #[test]

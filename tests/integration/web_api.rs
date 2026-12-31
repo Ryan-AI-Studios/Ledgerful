@@ -3452,6 +3452,70 @@ async fn test_compliance_unsigned_invalid_when_required__slow() {
     handle.abort();
 }
 
+/// Signer fields: a pinned key, a key that is not pinned, and no key.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_compliance_signatures_name_the_signer_key__slow() {
+    let guard = temp_layout();
+    let layout = guard.layout();
+    let pinned = "ab".repeat(32);
+    let other = "cd".repeat(32);
+    layout.ensure_state_dir().unwrap();
+    std::fs::write(
+        layout.config_file(),
+        format!("[intent]\ntrusted_public_keys = [\"{pinned}\"]\n"),
+    )
+    .unwrap();
+    for (tx_id, key) in [
+        ("tx-signer-pinned", Some(pinned.as_str())),
+        ("tx-signer-other", Some(other.as_str())),
+        ("tx-signer-none", None),
+    ] {
+        seed_ledger_entry_with_ts(
+            &layout,
+            tx_id,
+            "summary",
+            "reason",
+            "2026-06-20T14:00:00Z",
+            key.map(|_| "00"),
+            key,
+        );
+    }
+
+    let (url, token, handle) = spawn_server(layout).await;
+    let sigs = fetch_compliance_signatures(&url, &token).await;
+    let entry = |tx_id: &str| {
+        sigs.as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["txId"].as_str() == Some(tx_id))
+            .unwrap()
+            .clone()
+    };
+    let pinned_entry = entry("tx-signer-pinned");
+    assert_eq!(
+        pinned_entry["signerFingerprint"].as_str(),
+        Some("abababababababab")
+    );
+    assert_eq!(pinned_entry["signerKnown"].as_bool(), Some(true));
+    // The made-up signature does not verify: a known key is not a valid entry.
+    assert_eq!(pinned_entry["status"].as_str(), Some("INVALID"));
+    let other_entry = entry("tx-signer-other");
+    assert_eq!(
+        other_entry["signerFingerprint"].as_str(),
+        Some("cdcdcdcdcdcdcdcd")
+    );
+    assert_eq!(other_entry["signerKnown"].as_bool(), Some(false));
+    let unsigned = entry("tx-signer-none");
+    let fields = unsigned.as_object().unwrap();
+    assert_eq!(
+        fields.get("signerFingerprint"),
+        Some(&serde_json::Value::Null)
+    );
+    assert_eq!(fields.get("signerKnown"), Some(&serde_json::Value::Null));
+    handle.abort();
+}
+
 /// Empty state (no DB): `summary` is the zero/null payload and `signatures`
 /// is `[]`. Must be HTTP 200, not an error.
 #[tokio::test]
