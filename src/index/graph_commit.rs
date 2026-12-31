@@ -138,9 +138,9 @@ impl CallGraphCommit {
                 "{} between index head {indexed} and compared head {compared}",
                 differing(files)
             ),
-            GraphCommit::UnknownCommit => format!(
-                "git cannot compare index head {indexed} with compared head {compared}: it does not know both commits"
-            ),
+            GraphCommit::UnknownCommit => {
+                format!("git cannot compare index head {indexed} with compared head {compared}")
+            }
             GraphCommit::NotRecorded if self.indexed.is_none() => INDEX_HEAD_UNKNOWN.to_string(),
             GraphCommit::NotRecorded => COMPARED_HEAD_UNKNOWN.to_string(),
         };

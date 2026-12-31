@@ -21,9 +21,10 @@ This document tracks dependency and project-level compatibility concerns for the
 ### A call graph of another commit (0893)
 
 - When the commit of the index and the examined commit differ in a code file, or git cannot compare them, `blastRadius`, `readSet`, `agentSummary.mustTouchSample` and the `Structurally coupled:` risk reasons leave out callers in files that do not exist. These lists can be shorter than before.
-- `analysisWarnings` of `change-context`, `impact`, `scan --impact` and `scan --pr`, and `blast.honestyNotes` of `review`, then hold one sentence with the command `ledgerful index --incremental`. `analysisWarnings` of `scan --pr` was always `[]` before. Human output of `change-context`, `impact` and `scan --impact` prints it on standard error.
+- `analysisWarnings` of `change-context`, `impact`, `scan --impact` and `scan --pr`, and `blast.honestyNotes` of `review`, then hold one entry that names the commit of the call graph and the command `ledgerful index --incremental`. `analysisWarnings` of `scan --pr` was always `[]` before. Human output of `change-context`, `impact` and `scan --impact` prints it on standard error.
 - `change-context` `freshness[]` has a new row `calls` when the index holds calls.
 - Risk level rules, `completeness`, exit codes and `schemaVersion` are unchanged. A level can differ when a left out caller was the only ground for it.
+- A library caller that builds `ChangeBasis` by literal must add `call_graph` and `callers_left_out`.
 
 ### Routes of a range, failure output and text fixes (0888)
 
