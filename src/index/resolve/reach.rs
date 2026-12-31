@@ -30,7 +30,7 @@ pub(crate) const META_CALL_MODULE: &str = "callModule";
 
 /// `index_metadata` key and value that say the Rust rows carry these facts.
 pub(crate) const RUST_FACTS_KEY: &str = "rust_call_facts";
-pub(crate) const RUST_FACTS: &str = "5";
+pub(crate) const RUST_FACTS: &str = "6";
 
 #[derive(Debug, Default)]
 struct Declared {

@@ -88,6 +88,7 @@ fn endpoint_keys(rows: &[EndpointRow]) -> Vec<RouteKey> {
         .map(|row| RouteRef {
             method: &row.method,
             path: &row.path_pattern,
+            prefix: row.mount_prefix.as_deref(),
             framework: &row.framework,
             file: row.file_path.as_deref(),
         })
@@ -422,8 +423,9 @@ fn endpoints_json_empty_reason(
         (
             EmptyReason::NoIndexedData,
             "No endpoints indexed. Endpoints are extracted from HTTP route registrations \
-             (Axum, Express, etc.). Run `ledgerful index --incremental` if routes exist, \
-             or confirm your framework is supported."
+             (Axum, Actix, Rocket, Express, Fastify, FastAPI, Flask, Gin, net/http). \
+             Run `ledgerful index --incremental` if routes exist, or confirm your framework is \
+             supported."
                 .to_string(),
         )
     } else if changed {
@@ -509,6 +511,10 @@ fn slash_normalize(path: &str) -> String {
 }
 
 pub(crate) fn join_mount(prefix: &str, path: &str) -> String {
+    // Flask and FastAPI mount an empty path at the prefix itself (0882).
+    if path.is_empty() {
+        return prefix.to_string();
+    }
     let prefix = prefix.trim_end_matches('/');
     if path.starts_with('/') {
         format!("{prefix}{path}")

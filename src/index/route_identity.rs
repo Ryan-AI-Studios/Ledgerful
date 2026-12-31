@@ -1,11 +1,11 @@
-//! What makes two `api_routes` rows one route: method, path, framework and the
-//! registration file (0858). `endpoints` and `affectedFlows` share the rule.
+//! What makes two `api_routes` rows one route: method, path with its mount
+//! prefix (0882), framework and the registration file (0858). `endpoints` and `affectedFlows` share the rule.
 
 use crate::index::test_mapping::is_test_path;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-/// (method in upper case, path, framework, file the route is listed under).
+/// (method in upper case, path with its mount prefix, framework, file the route is listed under).
 pub(crate) type RouteKey = (String, String, String, Option<String>);
 
 /// The columns of a route that say which one it is.
@@ -13,9 +13,17 @@ pub(crate) type RouteKey = (String, String, String, Option<String>);
 pub(crate) struct RouteRef<'a> {
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
+    /// Two routers of one file can both have `/`.
+    pub(crate) prefix: Option<&'a str>,
     pub(crate) framework: &'a str,
     /// The registration file.
     pub(crate) file: Option<&'a str>,
+}
+
+impl RouteRef<'_> {
+    fn full_path(&self) -> String {
+        format!("{}{}", self.prefix.unwrap_or(""), self.path)
+    }
 }
 
 const TYPESCRIPT: [&str; 4] = ["ts", "tsx", "mts", "cts"];
@@ -31,7 +39,7 @@ pub(crate) fn route_keys(routes: &[RouteRef<'_>]) -> Vec<RouteKey> {
     let twins = |route: &RouteRef<'_>, stem: &str, file: &str| {
         (
             route.method.to_uppercase(),
-            route.path.to_string(),
+            route.full_path(),
             route.framework.to_string(),
             stem.to_string(),
             is_test_path(file),
@@ -61,7 +69,7 @@ pub(crate) fn route_keys(routes: &[RouteRef<'_>]) -> Vec<RouteKey> {
             });
             (
                 route.method.to_uppercase(),
-                route.path.to_string(),
+                route.full_path(),
                 route.framework.to_string(),
                 source.or(route.file).map(|file| file.replace('\\', "/")),
             )
@@ -129,6 +137,7 @@ mod tests {
             .map(|file| RouteRef {
                 method: "get",
                 path: "/health",
+                prefix: None,
                 framework: "express",
                 file: Some(file),
             })
@@ -143,6 +152,20 @@ mod tests {
     fn each_registration_file_has_its_own_route() {
         let files = ["api/src/index.ts", "worker/src/index.ts", "worker/main.go"];
         assert_eq!(listed(&files), files);
+    }
+
+    #[test]
+    fn a_route_of_another_router_is_another_route() {
+        let route = |prefix| RouteRef {
+            method: "GET",
+            path: "/",
+            prefix,
+            framework: "fastapi",
+            file: Some("app.py"),
+        };
+        let keys = route_keys(&[route(Some("/users")), route(Some("/items")), route(None)]);
+        let paths: Vec<&str> = keys.iter().map(|key| key.1.as_str()).collect();
+        assert_eq!(paths, ["/users/", "/items/", "/"]);
     }
 
     #[test]

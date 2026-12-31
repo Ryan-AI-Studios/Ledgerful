@@ -263,6 +263,7 @@ fn probe_table(conn: &Connection, opts: &AffectedFlowsOpts) -> Option<AffectedFl
 struct RouteRow {
     method: String,
     path_pattern: String,
+    mount_prefix: Option<String>,
     framework: String,
     handler_symbol_id: Option<i64>,
     handler_symbol_name: Option<String>,
@@ -289,7 +290,7 @@ fn load_routes(conn: &Connection) -> Result<Vec<RouteRow>, rusqlite::Error> {
         "SELECT ar.method, ar.path_pattern, ar.framework,
                 ar.handler_symbol_id, ar.handler_symbol_name,
                 pf.file_path, ar.route_confidence, ar.evidence,
-                impl_pf.file_path
+                impl_pf.file_path, ar.mount_prefix
          FROM api_routes ar
          JOIN project_files pf ON ar.handler_file_id = pf.id
          LEFT JOIN project_symbols ps ON ar.handler_symbol_id = ps.id
@@ -303,6 +304,7 @@ fn load_routes(conn: &Connection) -> Result<Vec<RouteRow>, rusqlite::Error> {
         Ok(RouteRow {
             method: row.get(0)?,
             path_pattern: row.get(1)?,
+            mount_prefix: row.get(9)?,
             framework: row.get(2)?,
             handler_symbol_id: row.get(3)?,
             handler_symbol_name: row.get(4)?,
@@ -853,6 +855,7 @@ fn match_affected_flows_uncapped(
         .map(|route| RouteRef {
             method: &route.method,
             path: &route.path_pattern,
+            prefix: route.mount_prefix.as_deref(),
             framework: &route.framework,
             file: Some(&route.registration_file),
         })
@@ -1366,6 +1369,51 @@ mod tests {
             assert_eq!(flow.evidence.as_deref(), Some("call_expr:greet()"));
             assert_eq!(flow.confidence_class, None);
         }
+    }
+
+    /// The evidence that the route reader writes for the other forms (0884).
+    #[test]
+    fn inline_handler_of_each_script_route_form_is_found() {
+        let conn = setup_conn();
+        let (greet, _, _) = inline_symbols(&conn);
+        let server = insert_file(&conn, "src/server.ts");
+        insert_use(&conn, server, greet, "call_expr:greet()");
+        let text = "const app = require('express')();\n\
+            const f = require('fastify')();\n\
+            app.route('/chain').get((q, r) => r.send(greet())).post(named);\n\
+            app.all('/all', (q, r) => r.send(greet()));\n\
+            f.route({ method: 'GET', url: '/object', handler: async () => greet() });\n\
+            f.route({ method: 'GET', url: '/method', async handler(q, r) { greet(); } });\n\
+            f.get('/options', { handler: () => greet() });\n";
+        let routes = crate::index::languages::extract_routes(
+            std::path::Path::new("src/server.ts"),
+            text,
+            &[],
+        )
+        .unwrap();
+        for route in routes {
+            conn.execute(
+                "INSERT INTO api_routes
+                 (method, path_pattern, handler_symbol_name, handler_file_id, framework,
+                  route_source, is_dynamic, route_confidence, evidence, last_indexed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'APP_METHOD', 0, 0.5, ?6,
+                         '2026-01-01T00:00:00Z')",
+                rusqlite::params![
+                    route.method,
+                    route.path_pattern,
+                    route.handler_name,
+                    server,
+                    route.framework,
+                    route.evidence
+                ],
+            )
+            .unwrap();
+        }
+
+        let report = greet_report(&conn, None);
+        let mut found = listed(&report);
+        found.sort_unstable();
+        assert_eq!(found, ["/all", "/chain", "/method", "/object", "/options"]);
     }
 
     #[test]
