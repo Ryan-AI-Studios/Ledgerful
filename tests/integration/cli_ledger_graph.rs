@@ -824,11 +824,14 @@ fn ledger_graph_shows_the_decision_of_the_transaction__slow() {
 
     run(&["init"]);
     let decision = record("ARCHITECTURE");
+    // The ledger says it, so no index is needed; after one it is there once.
+    assert_eq!(decisions(&decision).len(), 1);
     let other = record("FEATURE");
     run(&["index", "--analyze-graph"]);
 
     let found = decisions(&decision);
     assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["label"], "ADR: Use queues for jobs");
     assert_eq!(
         found[0]["entity_id"],
         format!("urn:ledgerful:adr:{decision}")

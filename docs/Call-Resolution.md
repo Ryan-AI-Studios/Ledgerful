@@ -1256,13 +1256,22 @@ call on a `B` goes, and an embedded `A` is a field of the name `A`. A method dec
 `A` is one of `B`. Each name of a `var (..)` block is a package variable like a single
 `var`.
 
+A call through an interface goes to the method of the interface. Which types implement it
+is not followed, so a changed `Repo.Fetch` does not name a caller that has a `Loader`.
+
 **No link.** The type of `value` is from outside the project or built in, or it is a type
-of the project that has no such method.
+of the project that has no such method. What any other function or method from outside
+gives counts as outside too.
 
 **The type is not known.** The method is matched by its name, as before, but a method of
 an interface is not counted when a method of another type has the name. This is so for:
 
 - a type parameter, also as the target of an alias (`type A[T any] = T`);
+- what a type from outside with type arguments gives, such as `p.Load()` of an
+  `atomic.Pointer[T]` (the call of `Load` itself is not linked);
+- the result of a function from outside that is written with type arguments, or that is of
+  `slices`, `maps`, `iter`, `cmp`, `unique`, `weak` or `golang.org/x/exp/slices` or
+  `maps`, and of a call of a function value from outside;
 - a struct or interface that an alias writes without a name (`type A = struct{..}`), and
   aliases that name each other;
 - a type that a function declares, and a struct or interface written without a name;

@@ -86,20 +86,25 @@ impl GoNames {
     ) -> Self {
         let mut names = Self::default();
         let mut cursor = root.walk();
-        // Without recursion. With each node, where the block around it ends;
-        // `None` outside every function.
-        let mut nodes = vec![(root, None::<usize>)];
-        while let Some((node, end)) = nodes.pop() {
-            names.take(node, end, content);
+        // Without recursion, in the order of the source. With each node, where
+        // the block around it starts and ends; `None` outside every function.
+        let mut nodes = vec![(root, None::<(usize, usize)>)];
+        while let Some((node, scope)) = nodes.pop() {
+            names.take(node, scope.map(|scope| scope.1), content);
             if let Some(declared) = declared.as_deref_mut() {
-                declared.take(node, end, content);
+                declared.take(node, scope, content);
             }
             let inner = if opens_scope(node.kind()) {
-                Some(node.end_byte())
+                Some((node.start_byte(), node.end_byte()))
             } else {
-                end
+                scope
             };
+            let first = nodes.len();
             nodes.extend(node.children(&mut cursor).map(|child| (child, inner)));
+            nodes[first..].reverse();
+        }
+        if let Some(declared) = declared {
+            declared.sort();
         }
         names.sort_imports();
         for ranges in names.local.values_mut() {
@@ -174,8 +179,15 @@ impl GoNames {
             return;
         };
         let range = (body.start_byte(), body.end_byte());
+        // A type parameter counts from the signature on.
+        let whole = (function.start_byte(), body.end_byte());
         let mut cursor = function.walk();
         for field in ["type_parameters", "receiver", "parameters", "result"] {
+            let range = if field == "type_parameters" {
+                whole
+            } else {
+                range
+            };
             let Some(list) = function.child_by_field_name(field) else {
                 continue;
             };
@@ -186,7 +198,7 @@ impl GoNames {
         // `T` of `func (s *Stack[T])` is a type parameter too.
         if let Some(receiver) = function.child_by_field_name("receiver") {
             for name in receiver_arguments(receiver, content) {
-                self.add(name, range);
+                self.add(name, whole);
             }
         }
     }
