@@ -1469,7 +1469,7 @@ pub(crate) fn resolve_value(input: ResolveInput<'_>) -> ResolveResult {
             input.family(input.caller_file_id),
             Some(Family::Python | Family::Script)
         ) {
-            return super::module_calls::resolve_module_call(&input)
+            return super::module_calls::resolve_module_call(&input, false)
                 .unwrap_or_else(|| unresolved(original));
         }
         return super::resolve_callee(input);

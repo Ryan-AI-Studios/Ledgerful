@@ -574,11 +574,11 @@ fn resolve_written(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
         // `<UI.Box />` goes where `UI.Box()` does when an import says which `UI`
         // it is, else nowhere (0817).
         _ if call.evidence.starts_with("jsx:") => {
-            resolve_module_call(&input).unwrap_or_else(|| unlinked_call(&call.callee_name))
+            resolve_module_call(&input, false).unwrap_or_else(|| unlinked_call(&call.callee_name))
         }
         CallKind::MethodCall if call.evidence.starts_with("method_call:") => {
             // A module of the project says where the call goes (0803).
-            resolve_module_call(&input)
+            resolve_module_call(&input, constructed(&call.evidence).is_some())
                 .or_else(|| resolve_loaded(&input, &call.evidence))
                 .or_else(|| resolve_constructed(&input, constructed(&call.evidence)?))
                 .or_else(|| resolve_script_method(&input))

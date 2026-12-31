@@ -167,8 +167,23 @@ impl<'c> PythonClasses<'c> {
     }
 }
 
-/// The names of the bases of a `class_definition` without `object`, `Base` for
-/// `Base[T]`, and whether it names a metaclass.
+/// Whether the base `name` of a class of Python gives it no method that code
+/// calls: `object`, and `ABC`, `Generic` and `Protocol` of Python itself (0898).
+fn gives_no_method(name: &str, content: &str) -> bool {
+    match name {
+        "object" | "abc.ABC" | "typing.Generic" | "typing.Protocol" => true,
+        "ABC" => content.contains("from abc import"),
+        "Generic" | "Protocol" => {
+            content.contains("from typing import")
+                || content.contains("from typing_extensions import")
+        }
+        _ => false,
+    }
+}
+
+/// The names of the bases of a `class_definition` without those that
+/// [`gives_no_method`] names, `Base` for `Base[T]`, and whether it names a
+/// metaclass.
 pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, bool) {
     let mut bases = Vec::new();
     let mut metaclass = false;
@@ -180,7 +195,10 @@ pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, 
                     .child_by_field_name("name")
                     .is_some_and(|name| text(name, content) == "metaclass");
             }
-            "identifier" if text(base, content) == "object" => {}
+            _ if gives_no_method(
+                text(base.child_by_field_name("value").unwrap_or(base), content),
+                content,
+            ) => {}
             "identifier" => bases.push(text(base, content)),
             // `Base[T]` is `Base` to the order of the classes (0823).
             "subscript" => bases.push(
@@ -242,6 +260,78 @@ struct Members<'c> {
     body: BTreeSet<&'c str>,
     /// What is written on the prototype.
     prototype: BTreeSet<&'c str>,
+}
+
+/// A class of a script with a base.
+pub(super) struct Based<'c> {
+    pub(super) name: &'c str,
+    pub(super) base: &'c str,
+    /// The names that the class declares for itself or its objects.
+    pub(super) holds: BTreeSet<&'c str>,
+}
+
+/// The classes that a script declares outside any block and that extend a plain
+/// name (0898).
+pub(super) fn script_bases<'c>(root: Node, content: &'c str) -> Vec<Based<'c>> {
+    let mut found = Vec::new();
+    if !content.contains("extends") {
+        return found;
+    }
+    for statement in parts(root) {
+        let class = match statement.kind() {
+            "export_statement" => statement.child_by_field_name("declaration"),
+            _ => Some(statement),
+        };
+        let Some(class) = class.filter(|class| {
+            matches!(
+                class.kind(),
+                "class_declaration" | "abstract_class_declaration"
+            )
+        }) else {
+            continue;
+        };
+        let base = parts(class)
+            .into_iter()
+            .filter(|part| part.kind() == "class_heritage")
+            .flat_map(parts)
+            .filter(|clause| clause.kind() == "extends_clause")
+            .find_map(|clause| clause.child_by_field_name("value"))
+            .filter(|base| base.kind() == "identifier");
+        let (Some(name), Some(base), Some(body)) = (
+            class.child_by_field_name("name"),
+            base,
+            class.child_by_field_name("body"),
+        ) else {
+            continue;
+        };
+        let mut holds = BTreeSet::new();
+        for member in parts(body) {
+            if let Some(name) = member.child_by_field_name("name") {
+                holds.insert(text(name, content).trim_matches(['"', '\'']));
+            }
+            // `constructor(private save: F)` makes a field.
+            for parameter in member
+                .child_by_field_name("parameters")
+                .into_iter()
+                .flat_map(parts)
+            {
+                let makes_field = parts(parameter)
+                    .iter()
+                    .any(|part| part.kind() == "accessibility_modifier")
+                    || text(parameter, content).starts_with("readonly");
+                if makes_field && let Some(pattern) = parameter.child_by_field_name("pattern") {
+                    holds.insert(text(pattern, content));
+                }
+            }
+        }
+        holds.retain(|name| !name.contains(['\t', '\n']));
+        found.push(Based {
+            name: text(name, content),
+            base: text(base, content),
+            holds,
+        });
+    }
+    found
 }
 
 /// By class or function of a script, the names that a call on an object of it

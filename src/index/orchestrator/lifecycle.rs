@@ -1276,9 +1276,10 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// class as `X.name = Y` (0846), and with what a written type can take from them (0847),
 /// with Flask and FastAPI routes that are read from the syntax tree (0882), and
 /// with the routes that the syntax of Express and Fastify gives (0884), and with
-/// the mounts of routers of other files (0889).
+/// the mounts of routers of other files (0889), and with the classes above each
+/// class (0898).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "18";
+const SCRIPT_FACTS: &str = "19";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

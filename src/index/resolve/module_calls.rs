@@ -15,12 +15,15 @@ use crate::index::call_graph::{
     this_mark,
 };
 use crate::index::module_exports::{
-    GIVEN, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_STAR, GIVEN_TYPE,
+    GIVEN, GIVEN_ABOVE, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT,
+    GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
 };
 use std::collections::HashSet;
 
 /// How many files are followed behind one name.
 const MAX_DEPTH: usize = 8;
+/// So many classes are asked above one.
+const MAX_ABOVE: usize = 16;
 
 /// A module as the import of a file writes it: `a.b` of `import a.b` or
 /// `./a` of a script, and for `from pkg import lib` the module `pkg` with the
@@ -51,6 +54,9 @@ pub struct Made {
     pub(crate) within: Option<String>,
     /// The call is on the class itself, not on an object of it (0850).
     pub(crate) on_class: bool,
+    /// Only the classes `from` themselves are asked, not those above them: a
+    /// class of Python has others beside them (0898).
+    pub(crate) only: bool,
     /// What to try when this gives no method: the written type behind the call
     /// of a function (0847).
     pub(crate) otherwise: Option<Box<Made>>,
@@ -98,6 +104,9 @@ struct Search<'s, 'a> {
     /// Where the method of a class is asked for, what `X.name = Y` gave that
     /// name is taken instead (0846). With whether the call makes an object.
     member: Option<bool>,
+    /// How many classes above one may still be asked for the method that it
+    /// lacks (0898). 0: only the class itself is asked.
+    climbs: usize,
 }
 
 /// The module `member` below the Python module `module`.
@@ -326,8 +335,83 @@ impl<'a> Search<'_, 'a> {
         }
     }
 
-    /// The method `owner.method` of the file `file_id`.
+    /// The method `owner.method` of the file `file_id`, or that of a class above
+    /// `owner`.
     fn method_in(&mut self, file_id: i64, owner: &str, method: &str) -> Answer<'a> {
+        let lacked = self.lacks;
+        let own = self.method_of_class(file_id, owner, method);
+        if self.climbs == 0
+            || self.constructs
+            || self.member.is_some()
+            || !matches!(own, Answer::Nothing)
+        {
+            return own;
+        }
+        // What a class above has is asked for an object, by the same rules.
+        let object = std::mem::replace(&mut self.object, true);
+        self.climbs -= 1;
+        let above = self.method_above(file_id, owner, method);
+        self.object = object;
+        if !matches!(above, Answer::Nothing) {
+            self.lacks = lacked;
+        }
+        above
+    }
+
+    /// The method that the class `owner` of the file `file_id` has from above
+    /// (0898).
+    fn method_above(&mut self, file_id: i64, owner: &str, method: &str) -> Answer<'a> {
+        // A private name is of its own class only.
+        if self.climbs == 0
+            || method.starts_with('#')
+            || (self.python && method.starts_with("__") && !method.ends_with("__"))
+        {
+            return Answer::Doubt;
+        }
+        let Some(row) = self.row(file_id, &format!("{GIVEN_ABOVE}{owner}")) else {
+            return Answer::Nothing;
+        };
+        for line in row.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            let answer = match parts.as_slice() {
+                ["holds", names @ ..] if names.contains(&method) => Answer::Doubt,
+                ["holds", ..] => Answer::Nothing,
+                // The lines of Python name all classes of the file in their order.
+                ["class", name] if self.python => self.method_of_class(file_id, name, method),
+                ["class" | "def", name] => return self.method_in(file_id, name, method),
+                ["base", name] => {
+                    if self
+                        .row(file_id, &format!("{GIVEN_SEVERAL}{name}"))
+                        .is_some()
+                    {
+                        self.climbs = 0;
+                    }
+                    return self.method_given(file_id, name, method, 0);
+                }
+                ["from", module, member] => {
+                    return match self.file_of(file_id, module) {
+                        Some(file) => self.method_given(file, member, method, 0),
+                        None => self.outside(),
+                    };
+                }
+                ["mod", module] => {
+                    return match self.file_of(file_id, module) {
+                        Some(file) => self.method_of_itself(file, method),
+                        None => self.outside(),
+                    };
+                }
+                _ => Answer::Doubt,
+            };
+            if !matches!(answer, Answer::Nothing) {
+                return answer;
+            }
+        }
+        Answer::Nothing
+    }
+
+    /// The method `method` that the class `owner` of the file `file_id` itself
+    /// declares.
+    fn method_of_class(&mut self, file_id: i64, owner: &str, method: &str) -> Answer<'a> {
         self.settled = true;
         // Only a class without that method has a row, so none is passed by.
         if let Some(constructs) = self.member {
@@ -446,8 +530,8 @@ impl<'a> Search<'_, 'a> {
 }
 
 /// The method of the class that the object of the call is made of (0845), or
-/// that the call names (0850): that of the class itself, or of one above a class
-/// of the calling file. `None` unless that is one sure method.
+/// that the call names (0850): that of the class itself, or of one above it
+/// (0898). `None` unless that is one sure method.
 pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
     let mut made = input.reach?.made?;
     loop {
@@ -475,6 +559,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         written: made.typed,
         object: true,
         member: None,
+        climbs: 0,
     };
     let caller = input.caller_file_id;
     let mut answer = Answer::Nothing;
@@ -488,6 +573,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         search.lacks = false;
         for of in &made.from {
             search.asked.clear();
+            search.climbs = if made.only { 0 } else { MAX_ABOVE };
             let given = match made.within.as_deref() {
                 Some(class) => match search.module(caller, of, 0) {
                     Some(file) => search.method_given(file, class, &made.method, 0),
@@ -549,6 +635,7 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
         written: false,
         object: false,
         member: None,
+        climbs: 0,
     };
     let caller = input.caller_file_id;
     let mut answer = Answer::Nothing;
@@ -570,8 +657,12 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
 /// The target of `receiver.name` when the receiver is a module of the project
 /// that has the function `name`, or in a script a class or function that it
 /// imports with the method `name`; also of `new Receiver().name` there (0818).
-/// `None` for every other call.
-pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveResult> {
+/// `None` for every other call. `on_object` says that it is one on `new
+/// Receiver()`, which also has the methods of the classes above (0898).
+pub(crate) fn resolve_module_call(
+    input: &ResolveInput<'_>,
+    on_object: bool,
+) -> Option<ResolveResult> {
     let receiver = input.reach?.receiver;
     if receiver.is_empty() {
         return None;
@@ -596,6 +687,7 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         written: false,
         object: false,
         member: None,
+        climbs: 0,
     };
     let mut answer = Answer::Nothing;
     // Several places, as with `try: import fast as m`: one function at most.
@@ -606,8 +698,11 @@ pub(crate) fn resolve_module_call(input: &ResolveInput<'_>) -> Option<ResolveRes
         }
     }
     if !python && matches!(answer, Answer::Nothing) {
+        // `new Kit().run()` is a call on an object (0898).
+        let climbs = if on_object { MAX_ABOVE } else { 0 };
         for of in receiver {
             search.asked.clear();
+            search.climbs = climbs;
             answer = answer.and(search.method_of(input.caller_file_id, of, function));
         }
     }
@@ -638,6 +733,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         written: false,
         object: false,
         member: None,
+        climbs: 0,
     };
     let mut answer = Answer::Nothing;
     for of in given {
@@ -661,8 +757,13 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
 
 /// `this.name` or `super.name` in a script whose class extends an imported one
 /// (0816), or `self.name` and `super().name` of such a class of Python (0823):
-/// the method of that class. Never a function of a module.
-pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<ResolveResult> {
+/// the method of that class, or of one above it (0898). Never a function of a
+/// module. `base` is the name under which the file imports the class.
+pub(crate) fn resolve_super(
+    input: &ResolveInput<'_>,
+    base: &str,
+    method: &str,
+) -> Option<ResolveResult> {
     let receiver = input.reach?.receiver;
     let python = match input.family(input.caller_file_id)? {
         Family::Python => true,
@@ -680,10 +781,14 @@ pub(crate) fn resolve_super(input: &ResolveInput<'_>, method: &str) -> Option<Re
         written: false,
         object: false,
         member: None,
+        climbs: 0,
     };
     let mut answer = Answer::Nothing;
+    let several = search.row(input.caller_file_id, &format!("{GIVEN_SEVERAL}{base}"));
+    let climbs = if several.is_some() { 0 } else { MAX_ABOVE };
     for of in receiver {
         search.asked.clear();
+        search.climbs = climbs;
         answer = answer.and(search.method_of(input.caller_file_id, of, method));
     }
     match answer {
@@ -711,6 +816,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         written: false,
         object: false,
         member: None,
+        climbs: 0,
     };
     for of in reach.receiver {
         search.asked.clear();
@@ -720,7 +826,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
 }
 
 /// `new Owner(..).name()` in a script, where the file declares `Owner` (0818):
-/// its method. `None` when the file has none, as for one that a base class has,
+/// its method, or that of a class above it (0898). `None` when there is none,
 /// and when a parameter, a local or an import has the name `Owner` there.
 pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Option<ResolveResult> {
     if input.reach.is_some_and(|reach| reach.hidden.class) {
@@ -728,11 +834,29 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
     }
     let named = input
         .candidates_by_qualified
-        .get(&format!("{owner}.{}", input.callee_name))?;
-    let mut found = input.callable(named);
+        .get(&format!("{owner}.{}", input.callee_name));
+    let mut found = named.map(|all| input.callable(all)).unwrap_or_default();
     found.retain(|c| c.file_id == input.caller_file_id);
     match found.as_slice() {
-        [] => None,
+        [] => {
+            let mut search = Search {
+                input,
+                imports: input.imports?,
+                python: false,
+                asked: HashSet::new(),
+                settled: false,
+                lacks: false,
+                constructs: false,
+                written: false,
+                object: true,
+                member: None,
+                climbs: MAX_ABOVE,
+            };
+            match search.method_above(input.caller_file_id, owner, input.callee_name) {
+                Answer::One(target) => Some(resolved(target)),
+                _ => None,
+            }
+        }
         [one] => Some(resolved(one)),
         _ => Some(ambiguous(input.callee_name)),
     }
@@ -789,6 +913,7 @@ pub(crate) fn resolve_constructor(
         written: false,
         object: false,
         member: None,
+        climbs: 0,
     };
     let mut answer = Answer::Nothing;
     for of in classes {

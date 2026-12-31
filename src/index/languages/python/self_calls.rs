@@ -548,6 +548,57 @@ impl<'c> SelfClasses<'c> {
         found
     }
 
+    /// What is surely above the class `class`, one line for each in the order in
+    /// which Python asks them (0898): `class` and the name for one of the file,
+    /// then `base` and the name for an imported one, or `other`. Empty for a
+    /// class without bases.
+    pub(crate) fn lines_above(&self, class: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        let Some(&Some(class)) = self.named.get(class) else {
+            return lines;
+        };
+        let Some(line) = self.lines.get(class) else {
+            return lines;
+        };
+        for step in line.steps.iter().take(line.sure).skip(1) {
+            match *step {
+                Step::File(index)
+                    if self.named.get(self.classes[index].name) == Some(&Some(index)) =>
+                {
+                    lines.push(format!("class\t{}", self.classes[index].name));
+                }
+                Step::Imported(base) => {
+                    lines.push(format!("base\t{base}"));
+                    return lines;
+                }
+                _ => {
+                    lines.push("other".to_string());
+                    return lines;
+                }
+            }
+        }
+        if line.sure < line.steps.len() {
+            lines.push("other".to_string());
+        }
+        lines
+    }
+
+    /// The imported names that some class has as a base beside others (0898).
+    pub(crate) fn beside_others(&self) -> BTreeSet<&'c str> {
+        self.classes
+            .iter()
+            .filter(|class| class.bases.len() > 1)
+            .flat_map(|class| class.bases.iter().copied())
+            .filter(|base| !base.is_empty() && !self.named.contains_key(base))
+            .collect()
+    }
+
+    /// Whether some class has `name` as a base beside others (0898).
+    pub(crate) fn is_beside_others(&self, name: &str) -> bool {
+        let mut classes = self.classes.iter();
+        classes.any(|class| class.bases.len() > 1 && class.bases.contains(&name))
+    }
+
     /// The mark of `self.name()` in a method of the class `start`, or with
     /// `above` that of `super().name()`. None in doubt.
     pub(super) fn mark(&self, start: usize, name: &str, above: bool) -> Option<String> {

@@ -22,6 +22,7 @@ mod cli_architecture_proposal;
 mod cli_ask;
 mod cli_attribute_functions;
 mod cli_audit;
+mod cli_base_methods;
 mod cli_baseline;
 mod cli_before_init;
 mod cli_binary;

@@ -708,9 +708,9 @@ pub(crate) fn resolve_this(input: &ResolveInput<'_>, evidence: &str) -> ResolveR
             }
         }
         // The callee of `super().name` of Python is the name alone (0823).
-        Some(ThisMark::Base(_)) => {
+        Some(ThisMark::Base(base)) => {
             let method = callee.rsplit_once('.').map_or(callee, |(_, method)| method);
-            resolve_super(input, method).unwrap_or_else(|| unresolved(callee))
+            resolve_super(input, base, method).unwrap_or_else(|| unresolved(callee))
         }
         None => unresolved(callee),
     }

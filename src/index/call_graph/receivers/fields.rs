@@ -219,7 +219,8 @@ fn unquoted(written: &str) -> &str {
 
 /// The class that a written type of Python names: `Kit`, `Kit | None`,
 /// `None | Kit` and `Optional[Kit]`, as a whole or the name in it also as a
-/// string. Nothing for any other form.
+/// string, each also with arguments, `Repo[User]` (0898). Nothing for any other
+/// form.
 fn python_type(written: &str) -> Option<&str> {
     let written = unquoted(written);
     let optional = written.strip_prefix("typing.").unwrap_or(written);
@@ -227,7 +228,7 @@ fn python_type(written: &str) -> Option<&str> {
         .strip_prefix("Optional[")
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        return Some(unquoted(inner)).filter(|name| identifier(name));
+        return Some(without_arguments(unquoted(inner))).filter(|name| identifier(name));
     }
     let mut parts = written.split('|').map(unquoted);
     let name = match (parts.next(), parts.next(), parts.next()) {
@@ -235,11 +236,20 @@ fn python_type(written: &str) -> Option<&str> {
         (Some("None"), Some(other), None) | (Some(other), Some("None"), None) => other,
         _ => return None,
     };
+    let name = without_arguments(name);
     identifier(name).then_some(name)
 }
 
-/// The class that a `type_annotation` of a script names: `Kit`, also with `null`
-/// and `undefined`. Nothing for any other form.
+/// `Repo` of `Repo[User]`.
+fn without_arguments(written: &str) -> &str {
+    written
+        .strip_suffix(']')
+        .and_then(|rest| rest.split_once('['))
+        .map_or(written, |(name, _)| name.trim_end())
+}
+
+/// The class that a `type_annotation` of a script names: `Kit`, also with
+/// arguments, `Repo<User>` (0898), and with `null` and `undefined`. Nothing for any other form.
 fn script_type<'c>(annotation: Node, content: &'c str) -> Option<(&'c str, usize)> {
     if annotation.kind() != "type_annotation" {
         return None;
@@ -250,6 +260,7 @@ fn script_type<'c>(annotation: Node, content: &'c str) -> Option<(&'c str, usize
         match node.kind() {
             _ if matches!(text(node, content), "null" | "undefined") => {}
             "union_type" => nodes.extend(parts(node)),
+            "generic_type" => nodes.push(node.child_by_field_name("name")?),
             "type_identifier" if found.is_none() => {
                 found = Some((text(node, content), node.start_byte()));
             }
@@ -1307,6 +1318,7 @@ impl<'c> Receivers<'c> {
             from,
             within: Some(class.to_string()),
             on_class: true,
+            only: false,
             typed: false,
             otherwise: None,
         })

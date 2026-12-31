@@ -18,6 +18,17 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A method that an imported class inherits is linked (0898)
+
+`kit.run()` in Python, TypeScript and JavaScript is now linked also when the class of `kit` is imported and gets `run` from a class above it, in the same file as the class or in a further one. The same holds for `self.run()`, `this.run()` and `super().run()` in a class with an imported base. Before, these calls had no sure target, so a change of a base method could miss its callers.
+
+- A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
+- A written type with arguments, `Repo[User]` or `Repo<User>`, now names its class.
+- `ABC`, `Generic[T]` and `Protocol` of Python no longer count as a further base, so the classes above the other base are asked too.
+- `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method from a class above an imported one".
+
 ### A call graph of another commit (0893)
 
 - When the commit of the index and the examined commit differ in a code file, or git cannot compare them, `blastRadius`, `readSet`, `agentSummary.mustTouchSample` and the `Structurally coupled:` risk reasons leave out callers in files that do not exist. These lists can be shorter than before.
