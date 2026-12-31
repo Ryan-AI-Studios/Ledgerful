@@ -1253,6 +1253,9 @@ there is no link. An interface has its own methods and those of the interfaces t
 embeds. `type A B` has the fields of a struct `B`, or the methods of an interface `B`,
 not the other methods of `B`.
 
+A call through an interface goes to the method of the interface. Which types implement it
+is not followed, so a changed `Repo.Fetch` does not name a caller that has a `Loader`.
+
 **No link.** The type of `value` is from outside the project or built in, or it is a type
 of the project that has no such method.
 
