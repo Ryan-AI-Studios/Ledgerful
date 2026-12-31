@@ -10,7 +10,7 @@ pub fn m61_route_mounts() -> Vec<M<'static>> {
         UPDATE api_routes SET own_prefix = mount_prefix;
         CREATE TABLE IF NOT EXISTS route_mounts (
             id          INTEGER PRIMARY KEY,
-            file_id     INTEGER NOT NULL REFERENCES project_files(id) ON DELETE CASCADE,
+            file_id     INTEGER NOT NULL REFERENCES project_files(id),
             parent      TEXT,
             module      TEXT NOT NULL,
             name        TEXT NOT NULL,
