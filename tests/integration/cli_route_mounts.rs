@@ -166,6 +166,42 @@ fn change_reports_show_the_prefix_of_the_mount__slow() {
 
 #[test]
 #[allow(non_snake_case)]
+fn change_reports_show_the_prefix_that_replaces_a_blueprints_own__slow() {
+    let router = "from flask import Blueprint\n\
+         bp = Blueprint(\"orders\", __name__, url_prefix=\"/old\")\n\n\n\
+         @bp.post(\"/new\")\n\
+         def create_order():\n    return {}\n\n\n\
+         @bp.get(\"/gone\")\n\
+         def gone():\n    return {}\n";
+    let (_tmp, root) = indexed(&[
+        (
+            "app.py",
+            "from flask import Flask\n\
+             from routes.orders import bp\n\
+             app = Flask(__name__)\n\
+             app.register_blueprint(bp, url_prefix=\"/orders\")\n",
+        ),
+        ("routes/orders.py", router),
+    ]);
+    let edited = router
+        .replacen("return {}", "return {\"id\": 1}", 1)
+        .replace("@bp.get(\"/gone\")\n", "");
+    write(&root, "routes/orders.py", &edited);
+
+    let report: Value =
+        serde_json::from_str(&ledgerful(&root, &["change-context", "--json"])).unwrap();
+    let reasons = report["riskReasons"].to_string();
+    for reason in [
+        "Public API route change: POST /orders/new",
+        "Public API removal: GET /orders/gone",
+    ] {
+        assert!(reasons.contains(reason), "{reason}: {report:#}");
+    }
+    assert!(!reasons.contains("/old"), "{report:#}");
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn a_fastify_plugin_of_another_file_has_its_prefix__slow() {
     Project {
         app_path: "app.js",

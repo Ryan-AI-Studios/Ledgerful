@@ -77,8 +77,10 @@ fn clip(line: &str) -> String {
 /// a word of one can be of a test that passes; it counts when no line begins
 /// a report.
 fn first_report(lines: &[String]) -> Option<usize> {
-    let holds_word =
-        |line: &String| line.contains("panicked at") || line.contains("AssertionError");
+    let holds_word = |line: &String| {
+        !line.trim_start().starts_with(['\u{2714}', '\u{2713}'])
+            && (line.contains("panicked at") || line.contains("AssertionError"))
+    };
     lines
         .iter()
         .position(|line| begins_report(line))
@@ -219,6 +221,15 @@ mod tests {
             word = "--- PASS: TestAssertionError (0.00s)\n"
         );
         assert_keeps(&go, &["a_test.go:8: got 499, want 0"]);
+
+        // Mocha has no line that begins its reports.
+        let mocha = format!(
+            "  \u{2714} throws AssertionError on bad input\n{}  1) ships:\n\n      \
+             AssertionError [ERR_ASSERTION]: 499 == 0\n      + actual - expected\n{}",
+            passing("  \u{2714}", 200),
+            "      at run (a.test.js:5:20)\n".repeat(200)
+        );
+        assert_keeps(&mocha, &["499 == 0", "+ actual - expected"]);
     }
 
     #[test]
