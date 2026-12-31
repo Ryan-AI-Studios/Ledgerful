@@ -213,7 +213,11 @@ impl<'a> Lookup<'_, 'a> {
     /// The type that `written` means in the file `from`.
     fn type_of(&self, written: &GoType, from: &str) -> Value {
         match written {
-            GoType::Name { name, dots } => {
+            GoType::Name {
+                name,
+                dots,
+                generic,
+            } => {
                 if let Some(own) = self.of_folder(folder_of(from), name, from) {
                     return own;
                 }
@@ -226,6 +230,13 @@ impl<'a> Lookup<'_, 'a> {
                 match dotted {
                     Some(found) => found,
                     None if BUILTIN_TYPES.contains(&name.as_str()) => Value::Outside,
+                    None if self.from_outside_dot(from, name, dots) => {
+                        if *generic {
+                            Value::OutsideGeneric
+                        } else {
+                            Value::Outside
+                        }
+                    }
                     None => Value::Unknown,
                 }
             }
@@ -270,6 +281,25 @@ impl<'a> Lookup<'_, 'a> {
             };
             HANDING_BACK.contains(&path)
         })
+    }
+
+    /// Whether `name`, which the file `from` does not declare, can only come
+    /// from a dot import of a package from outside: there is one, and neither
+    /// the folder nor a dot-imported folder of the project has the name.
+    fn from_outside_dot(&self, from: &str, name: &str, dots: &[String]) -> bool {
+        const DECLARING: [&str; 5] = ["Function", "Variable", "Struct", "Interface", "Type"];
+        let mut folders = vec![(folder_of(from).to_string(), from)];
+        let mut outside = false;
+        for path in dots {
+            match self.go().package(from, path).1 {
+                Some(folder) => folders.push((folder, "")),
+                None => outside = true,
+            }
+        }
+        outside
+            && folders
+                .iter()
+                .all(|(folder, seen)| self.named_rows(name, &DECLARING, folder, seen).is_empty())
     }
 
     /// The members `name` of the type, by Go's rule of depth.
@@ -478,7 +508,7 @@ impl<'a> Lookup<'_, 'a> {
             .is_empty()
         {
             let held = self.package_name(name, folder, from, depth);
-            return self.invoke(held, i);
+            return self.invoke(held, i, from);
         }
         Value::Unknown
     }
@@ -497,16 +527,17 @@ impl<'a> Lookup<'_, 'a> {
         Value::Unknown
     }
 
-    fn invoke(&self, value: Value, i: usize) -> Value {
+    /// The result number `i` of a call of `value`, in the file `from`.
+    fn invoke(&self, value: Value, i: usize, from: &str) -> Value {
         match value {
             Value::Written(GoType::Func(results), path) => results
                 .get(i)
                 .map_or(Value::Unknown, |written| self.type_of(written, &path)),
             Value::Of { .. } => {
-                let shape = self.shape(value, "");
+                let shape = self.shape(value, from);
                 match shape {
                     Value::Of { .. } => Value::Unknown,
-                    other => self.invoke(other, i),
+                    other => self.invoke(other, i, from),
                 }
             }
             // Also a function value from outside: `sync.OnceValue(..)`.
@@ -530,7 +561,9 @@ impl<'a> Lookup<'_, 'a> {
             (GoStep::Method(name, i), Value::Of { folder, name: ty }) => {
                 match self.member(&folder, &ty, name, from) {
                     Member::Methods(rows) => self.result(&rows, *i),
-                    Member::Field(written, path) => self.invoke(self.type_of(&written, path), *i),
+                    Member::Field(written, path) => {
+                        self.invoke(self.type_of(&written, path), *i, from)
+                    }
                     _ => Value::Unknown,
                 }
             }
@@ -548,7 +581,7 @@ impl<'a> Lookup<'_, 'a> {
                     _ => Value::Unknown,
                 }
             }
-            (GoStep::Call(i), value) => self.invoke(value, *i),
+            (GoStep::Call(i), value) => self.invoke(value, *i, from),
             _ => Value::Unknown,
         }
     }
@@ -572,7 +605,12 @@ impl<'a> Lookup<'_, 'a> {
                     self.step(held, &GoStep::Field(name.clone()), from)
                 }
             },
-            GoStart::Call { name, dots, result } => {
+            GoStart::Call {
+                name,
+                dots,
+                result,
+                generic,
+            } => {
                 let mut found = self.call(name, folder, from, *result, depth);
                 if matches!(found, Value::Unknown) && name.starts_with(char::is_uppercase) {
                     let dotted = dots.iter().filter_map(|path| self.go().folder(from, path));
@@ -583,11 +621,15 @@ impl<'a> Lookup<'_, 'a> {
                         }
                     }
                 }
-                if matches!(found, Value::Unknown) && BUILTIN_TYPES.contains(&name.as_str()) {
-                    Value::Outside
-                } else {
-                    found
-                }
+                let unknown = matches!(found, Value::Unknown);
+                // A function of a dot import from outside, unless it can hand
+                // back a type of the project.
+                let outside = unknown
+                    && (BUILTIN_TYPES.contains(&name.as_str())
+                        || (!*generic
+                            && !dots.iter().any(|dot| HANDING_BACK.contains(&dot.as_str()))
+                            && self.from_outside_dot(from, name, dots)));
+                if outside { Value::Outside } else { found }
             }
             GoStart::QualifiedCall {
                 x,

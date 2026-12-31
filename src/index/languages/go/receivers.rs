@@ -5,7 +5,7 @@
 use super::common::node_text;
 use super::facts::{GoExpr, GoStart, GoStep, GoType, Written, import_words, inner};
 use super::names::GoNames;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// The longest chain, also over local names.
@@ -16,10 +16,11 @@ const TEXT_LIMIT: usize = 2_000;
 /// What a local name is given where it is declared.
 #[derive(Debug, Clone, Copy)]
 enum Given<'t> {
-    /// Its written type.
-    Type(Node<'t>),
+    /// Its written type, and the byte where the names of that are looked up: a
+    /// variable can have the name of its type.
+    Type(Node<'t>, usize),
     /// `...T`
-    Variadic(Node<'t>),
+    Variadic(Node<'t>, usize),
     /// An expression, and which of its values.
     Value(Node<'t>, usize),
     /// What is ranged over, and whether it is the first or the second name.
@@ -39,7 +40,12 @@ struct Declaration<'t> {
 
 /// The local declarations of a file, by name.
 #[derive(Debug, Default)]
-pub(crate) struct Declarations<'t>(HashMap<String, Vec<Declaration<'t>>>);
+pub(crate) struct Declarations<'t> {
+    /// Once [`Declarations::sort`] ran, in the order of `from`.
+    by_name: HashMap<String, Vec<Declaration<'t>>>,
+    /// The names that a block declares, by where it starts and ends.
+    in_scope: HashSet<((usize, usize), String)>,
+}
 
 /// The named children in the field `field` of `node`.
 fn fields<'t>(node: Node<'t>, field: &str) -> Vec<Node<'t>> {
@@ -78,27 +84,47 @@ fn paired<'t>(names: &[Node<'t>], values: Option<Node<'t>>) -> Vec<(Node<'t>, Gi
 }
 
 impl<'t> Declarations<'t> {
-    fn add(&mut self, name: Node, content: &str, (from, to): (usize, usize), given: Given<'t>) {
+    /// Declares `name` in the block `scope`, from the byte `from` on.
+    fn add(
+        &mut self,
+        name: Node,
+        content: &str,
+        scope: (usize, usize),
+        from: usize,
+        given: Given<'t>,
+    ) {
         let name = node_text(name, content);
         if name != "_" {
-            let declaration = Declaration { from, to, given };
-            self.0.entry(name).or_default().push(declaration);
+            self.in_scope.insert((scope, name.clone()));
+            let declaration = Declaration {
+                from,
+                to: scope.1,
+                given,
+            };
+            self.by_name.entry(name).or_default().push(declaration);
         }
     }
 
-    /// What `node` declares, in the block that ends at `end`; `None` outside
-    /// every function. The ranges are those of [`GoNames`].
-    pub(super) fn take(&mut self, node: Node<'t>, end: Option<usize>, content: &str) {
+    pub(super) fn sort(&mut self) {
+        for declarations in self.by_name.values_mut() {
+            declarations.sort_by_key(|declaration| declaration.from);
+        }
+    }
+
+    /// What `node` declares, in the block `scope`; `None` outside every
+    /// function. The nodes come in the order of the source. The ranges are those
+    /// of [`GoNames`].
+    pub(super) fn take(&mut self, node: Node<'t>, scope: Option<(usize, usize)>, content: &str) {
         match node.kind() {
             "function_declaration" | "method_declaration" | "func_literal" => {
                 self.parameters(node, content);
             }
             _ => {}
         }
-        let Some(end) = end else {
+        let Some(scope) = scope else {
             return;
         };
-        let after = (node.end_byte(), end);
+        let after = node.end_byte();
         match node.kind() {
             "short_var_declaration" | "receive_statement" | "range_clause" => {
                 let mut cursor = node.walk();
@@ -116,29 +142,36 @@ impl<'t> Declarations<'t> {
                 let names = listed(left);
                 if node.kind() == "range_clause" {
                     for (i, name) in names.into_iter().enumerate() {
-                        self.add(name, content, after, Given::Range(right, i));
+                        self.add(name, content, scope, after, Given::Range(right, i));
                     }
                 } else {
+                    let short = node.kind() == "short_var_declaration";
                     for (name, given) in paired(&names, Some(right)) {
-                        self.add(name, content, after, given);
+                        // `:=` only assigns a name that the block declares
+                        // already, which keeps its type.
+                        let key = (scope, node_text(name, content));
+                        if !(short && self.in_scope.contains(&key)) {
+                            self.add(name, content, scope, after, given);
+                        }
                     }
                 }
             }
             "var_spec" | "const_spec" => {
                 let names = fields(node, "name");
                 if let Some(written) = node.child_by_field_name("type") {
+                    let given = Given::Type(written, written.start_byte());
                     for name in names {
-                        self.add(name, content, after, Given::Type(written));
+                        self.add(name, content, scope, after, given);
                     }
                 } else {
                     for (name, given) in paired(&names, node.child_by_field_name("value")) {
-                        self.add(name, content, after, given);
+                        self.add(name, content, scope, after, given);
                     }
                 }
             }
             "type_spec" | "type_alias" => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    self.add(name, content, (node.start_byte(), end), Given::Nothing);
+                    self.add(name, content, scope, node.start_byte(), Given::Nothing);
                 }
             }
             "type_switch_statement" => self.switch(node, content),
@@ -160,13 +193,15 @@ impl<'t> Declarations<'t> {
                 let Some(written) = declaration.child_by_field_name("type") else {
                     continue;
                 };
+                let at = written.start_byte();
                 let given = if declaration.kind() == "variadic_parameter_declaration" {
-                    Given::Variadic(written)
+                    Given::Variadic(written, at)
                 } else {
-                    Given::Type(written)
+                    Given::Type(written, at)
                 };
+                // The block of the body declares them.
                 for name in fields(declaration, "name") {
-                    self.add(name, content, range, given);
+                    self.add(name, content, range, range.0, given);
                 }
             }
         }
@@ -183,29 +218,30 @@ impl<'t> Declarations<'t> {
         let Some(name) = listed(alias).first().copied() else {
             return;
         };
-        let all = (value.end_byte(), node.end_byte());
-        self.add(name, content, all, Given::Switched(value));
+        // Each case declares the name anew.
         let mut cursor = node.walk();
         for case in node.named_children(&mut cursor) {
-            if case.kind() != "type_case" {
+            if !matches!(case.kind(), "type_case" | "default_case") {
                 continue;
             }
-            if let [one] = fields(case, "type").as_slice()
-                && node_text(*one, content) != "nil"
-            {
-                let range = (case.start_byte(), case.end_byte());
-                self.add(name, content, range, Given::Type(*one));
-            }
+            let given = match fields(case, "type").as_slice() {
+                // The name of the switch hides no type in front of its cases.
+                [one] if node_text(*one, content) != "nil" => Given::Type(*one, node.start_byte()),
+                _ => Given::Switched(value),
+            };
+            let range = (case.start_byte(), case.end_byte());
+            self.add(name, content, range, range.0, given);
         }
     }
 
     /// The innermost declaration of `name` around the byte `at`.
     fn find(&self, name: &str, at: usize) -> Option<Declaration<'t>> {
-        self.0
-            .get(name)?
+        let declarations = self.by_name.get(name)?;
+        let started = declarations.partition_point(|declaration| declaration.from <= at);
+        declarations[..started]
             .iter()
-            .filter(|declaration| declaration.from <= at && at < declaration.to)
-            .max_by_key(|declaration| declaration.from)
+            .rev()
+            .find(|declaration| at < declaration.to)
             .copied()
     }
 }
@@ -348,9 +384,14 @@ impl<'t> Receivers<'_, 't> {
     }
 
     /// A call by a plain name, of a function or a conversion.
-    fn named_call(&self, name: String, result: usize) -> Option<GoExpr> {
+    fn named_call(&self, name: String, result: usize, generic: bool) -> Option<GoExpr> {
         let dots = self.names.dot_imports().map(str::to_string).collect();
-        Some(GoExpr::of(GoStart::Call { name, dots, result }))
+        Some(GoExpr::of(GoStart::Call {
+            name,
+            dots,
+            result,
+            generic,
+        }))
     }
 
     /// `x.name(..)`
@@ -387,7 +428,7 @@ impl<'t> Receivers<'_, 't> {
             if written.kind() == "generic_type" {
                 let named = written.child_by_field_name("type")?;
                 if named.kind() == "type_identifier" {
-                    return self.named_call(node_text(named, self.content), result);
+                    return self.named_call(node_text(named, self.content), result, true);
                 }
                 // `x.f[A, B](..)` of an import.
                 if let (Some(x), Some(name)) = (
@@ -422,7 +463,10 @@ impl<'t> Receivers<'_, 't> {
                 match (name.as_str(), first) {
                     ("new" | "make", Some(written)) => self.of_type(written, at),
                     ("append", Some(list)) => self.expression(list, depth + 1),
-                    _ => self.named_call(name.clone(), result),
+                    _ => {
+                        let generic = node.child_by_field_name("type_arguments").is_some();
+                        self.named_call(name.clone(), result, generic)
+                    }
                 }
             }
             "selector_expression" => {
@@ -434,7 +478,7 @@ impl<'t> Receivers<'_, 't> {
                 let named = function.child_by_field_name("operand")?;
                 match named.kind() {
                     "identifier" if !self.names.is_local(&node_text(named, self.content), at) => {
-                        self.named_call(node_text(named, self.content), result)
+                        self.named_call(node_text(named, self.content), result, true)
                     }
                     "selector_expression" => self.member_call(named, result, true, depth),
                     _ => None,
@@ -458,9 +502,9 @@ impl<'t> Receivers<'_, 't> {
         }
         let declaration = self.declared.find(name, at)?;
         match declaration.given {
-            Given::Type(written) => self.of_type(written, declaration.from),
-            Given::Variadic(written) => {
-                let element = self.written().of(written, declaration.from);
+            Given::Type(written, at) => self.of_type(written, at),
+            Given::Variadic(written, at) => {
+                let element = self.written().of(written, at);
                 Self::typed(GoType::Slice(Box::new(element)))
             }
             Given::Value(value, i) => self.value(value, i, depth + 1),

@@ -481,6 +481,158 @@ fn a_generic_from_outside_can_hand_back_a_type_of_the_project() {
     assert_eq!(found("other"), ["UNRESOLVED Reload"]);
 }
 
+const SCOPES: File = (
+    "app/scopes.go",
+    r#"package main
+
+type Loader interface{ Fetch() }
+
+type Repo struct{}
+
+func (*Repo) Fetch() {}
+func (*Repo) Get()   {}
+func (*Repo) Close() {}
+
+type Cache struct{}
+
+func (*Cache) Get() {}
+
+func open() (*Repo, error) { return nil, nil }
+
+func declared() {
+	var l Loader
+	l, err := open()
+	_ = err
+	l.Fetch()
+}
+
+func parameter(l Loader) {
+	l, err := open()
+	_ = err
+	l.Fetch()
+}
+
+func named() (l Loader) {
+	l, err := open()
+	_ = err
+	l.Fetch()
+	return
+}
+
+func cased(v any) {
+	switch x := v.(type) {
+	case Loader:
+		x, err := open()
+		_ = err
+		x.Fetch()
+	}
+}
+
+func inner(l Loader) {
+	{
+		l, err := open()
+		_ = err
+		l.Fetch()
+	}
+	l.Fetch()
+}
+
+func headers(l Loader) {
+	if l, err := open(); err == nil {
+		l.Fetch()
+	}
+	for l, err := open(); err == nil; {
+		l.Fetch()
+	}
+}
+
+func swapped(x *Repo, y *Cache) {
+	{
+		x, y := y, x
+		x.Get()
+		y.Get()
+	}
+	x.Get()
+}
+
+type server struct{}
+
+func (server *server) run() { server.stop() }
+func (*server) stop()       {}
+
+type client struct{}
+
+func (client) stop() {}
+
+func parameterAsType(server *server) { server.stop() }
+
+func variableAsType() {
+	var Repo Repo
+	Repo.Get()
+}
+
+func caseAsType(v any) {
+	switch server := v.(type) {
+	case *server:
+		server.stop()
+	}
+}
+"#,
+);
+
+#[test]
+fn a_short_declaration_only_assigns_a_name_of_its_own_block() {
+    let found = |caller: &str| targets(&[MODULE, SCOPES], "app/scopes.go", caller);
+    let loader = "app/scopes.go:Loader.Fetch";
+    let repo = "app/scopes.go:Repo.Fetch";
+    for caller in ["declared", "parameter", "named", "cased"] {
+        assert_eq!(found(caller), [loader], "{caller}");
+    }
+    assert_eq!(found("inner"), [repo, loader]);
+    assert_eq!(found("headers"), [repo, repo]);
+    let get = "app/scopes.go:Repo.Get";
+    assert_eq!(found("swapped"), ["app/scopes.go:Cache.Get", get, get]);
+}
+
+#[test]
+fn a_variable_can_have_the_name_of_its_type() {
+    let found = |caller: &str| targets(&[MODULE, SCOPES], "app/scopes.go", caller);
+    let stop = "app/scopes.go:server.stop";
+    for caller in ["run", "parameterAsType", "caseAsType"] {
+        assert_eq!(found(caller), [stop], "{caller}");
+    }
+    assert_eq!(found("variableAsType"), ["app/scopes.go:Repo.Get"]);
+}
+
+#[test]
+fn a_dot_import_from_outside_and_a_test_function_type() {
+    let project: &[File] = &[
+        MODULE,
+        SCOPES,
+        (
+            "app/dot.go",
+            r#"package main
+import . "os"
+func typed(x *File) { x.Close() }
+func made()         { f, _ := Open("a"); f.Close() }
+func own(r *Repo)   { r.Close() }
+"#,
+        ),
+        (
+            "app/x_test.go",
+            "package main\ntype Getter func() *Repo\nfunc use(g Getter) { g().Get() }\n",
+        ),
+    ];
+    let dot = |caller: &str| targets(project, "app/dot.go", caller);
+    assert_eq!(dot("typed"), ["UNRESOLVED Close"]);
+    assert_eq!(dot("made"), ["UNRESOLVED Close"]);
+    assert_eq!(dot("own"), ["app/scopes.go:Repo.Close"]);
+    assert_eq!(
+        targets(project, "app/x_test.go", "use"),
+        ["app/scopes.go:Repo.Get"]
+    );
+}
+
 #[test]
 fn test_types_and_dot_imports() {
     let project: &[File] = &[

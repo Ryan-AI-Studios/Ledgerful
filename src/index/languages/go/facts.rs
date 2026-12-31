@@ -23,6 +23,9 @@ pub(crate) enum GoType {
         name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dots: Vec<String>,
+        /// Written with type arguments.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        generic: bool,
     },
     /// `x.T`, with the imports that `x` can be, `=path` for a written alias.
     Qualified {
@@ -47,6 +50,7 @@ impl GoType {
         Self::Name {
             name: name.to_string(),
             dots: Vec::new(),
+            generic: false,
         }
     }
 }
@@ -87,6 +91,9 @@ pub(crate) enum GoStart {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dots: Vec<String>,
         result: usize,
+        /// Written with type arguments.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        generic: bool,
     },
     /// `x.name(..)` where `x` can be an import.
     QualifiedCall {
@@ -175,7 +182,11 @@ impl Written<'_> {
             return GoType::Unknown;
         }
         let dots = self.names.dot_imports().map(str::to_string).collect();
-        GoType::Name { name, dots }
+        GoType::Name {
+            name,
+            dots,
+            generic: false,
+        }
     }
 
     fn qualified(&self, x: Option<Node>, name: Option<Node>) -> GoType {
@@ -312,7 +323,7 @@ impl Written<'_> {
 
 /// `written` with type arguments.
 fn with_arguments(mut written: GoType) -> GoType {
-    if let GoType::Qualified { generic, .. } = &mut written {
+    if let GoType::Name { generic, .. } | GoType::Qualified { generic, .. } = &mut written {
         *generic = true;
     }
     written
