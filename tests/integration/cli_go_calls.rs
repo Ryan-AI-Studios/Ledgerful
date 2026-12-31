@@ -365,3 +365,129 @@ fn a_removed_go_alias_and_block_variable_are_named__slow() {
         );
     }
 }
+
+const UNIX: &str = "//go:build unix\n\npackage plat\n\ntype Lock struct{}\n\n\
+    func (l *Lock) Hold() {}\n\nfunc Open() int { return 1 }\n";
+const WINDOWS: &str = "package plat\n\ntype Lock struct{}\n\n\
+    func (l *Lock) Hold() {}\n\nfunc Open() int { return 2 }\n";
+const STARTS: &str = r#"package main
+
+import "ex.com/shop/plat"
+
+var first = plat.Open()
+
+func start() { plat.Open() }
+
+func hold(l *plat.Lock) { l.Hold() }
+"#;
+const UNIX_FILE: &str = "plat/open_unix.go";
+const WINDOWS_FILE: &str = "plat/open_windows.go";
+
+/// Each link and each use of a file, with the status: a row for each, so none
+/// is listed twice.
+fn twin_rows(root: &Path) -> Vec<String> {
+    let mut found = rows(
+        root,
+        "SELECT s.symbol_name || ' -> ' || IFNULL(g.file_path || ':' || c.qualified_name, \
+                e.unresolved_callee) || ' ' || e.resolution_status \
+         FROM structural_edges e \
+         JOIN project_symbols s ON s.id = e.caller_symbol_id \
+         LEFT JOIN project_symbols c ON c.id = e.callee_symbol_id \
+         LEFT JOIN project_files g ON g.id = e.callee_file_id",
+    );
+    found.extend(rows(
+        root,
+        "SELECT f.file_path || ' uses ' || g.file_path || ':' || c.qualified_name \
+         FROM file_uses u \
+         JOIN project_files f ON f.id = u.file_id \
+         JOIN project_symbols c ON c.id = u.callee_symbol_id \
+         JOIN project_files g ON g.id = c.file_id",
+    ));
+    found
+}
+
+/// The rows of [`STARTS`] when each of `files` has `Open` and `Lock.Hold`.
+fn linked(files: &[&str]) -> Vec<String> {
+    let mut edges = Vec::new();
+    let mut uses = Vec::new();
+    for file in files {
+        edges.push(format!("hold -> {file}:Lock.Hold RESOLVED"));
+        edges.push(format!("start -> {file}:Open RESOLVED"));
+        uses.push(format!("main.go uses {file}:Open"));
+    }
+    edges.sort();
+    uses.sort();
+    edges.extend(uses);
+    edges
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn a_go_function_written_for_each_system_is_linked_in_each__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    write(&root, ".git/info/exclude", "home/\n.ledgerful/\n");
+    write(&root, "go.mod", GO_MOD);
+    write(&root, UNIX_FILE, UNIX);
+    write(&root, WINDOWS_FILE, WINDOWS);
+    write(&root, "main.go", STARTS);
+    git_add_and_commit(&root, "initial");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+    let both = linked(&[UNIX_FILE, WINDOWS_FILE]);
+    assert_eq!(twin_rows(&root), both);
+
+    // A caller is named once, though it has a link to each.
+    let callers = ledgerful(&root, &["ask", "who calls Open"]);
+    assert_eq!(
+        callers.matches("`start` in main.go").count(),
+        1,
+        "{callers}"
+    );
+    let used = "main.go (line 5, outside any function)";
+    assert_eq!(callers.matches(used).count(), 1, "{callers}");
+
+    // A change of either one names the caller.
+    for (path, content) in [(UNIX_FILE, UNIX), (WINDOWS_FILE, WINDOWS)] {
+        write(&root, path, &content.replace("return ", "return 1"));
+        let context = json(&root, &["change-context", "--json"]);
+        let read: Vec<&str> = context["readSet"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["path"].as_str())
+            .collect();
+        assert!(read.contains(&"main.go"), "{path}: {context}");
+        write(&root, path, content);
+    }
+
+    // An index of the rules before reads as incomplete and gets the links,
+    // also when no file changed.
+    let state = root.join(".ledgerful").join("state");
+    let conn = rusqlite::Connection::open(state.join("ledger.db")).unwrap();
+    conn.execute_batch(
+        "UPDATE structural_edges SET callee_symbol_id = NULL, callee_file_id = NULL, \
+            unresolved_callee = 'Open', resolution_status = 'AMBIGUOUS'; \
+         UPDATE index_metadata SET value = '36' WHERE key = 'call_graph_built'",
+    )
+    .unwrap();
+    drop(conn);
+    ledgerful(&root, &["index", "--incremental"]);
+    assert_eq!(twin_rows(&root), both);
+
+    // A twin is changed, removed and added.
+    let check = |content: Option<&str>, expected: &[String]| {
+        match content {
+            Some(content) => write(&root, WINDOWS_FILE, content),
+            None => fs::remove_file(root.join(WINDOWS_FILE)).unwrap(),
+        }
+        ledgerful(&root, &["index", "--incremental"]);
+        assert_eq!(twin_rows(&root), expected, "incremental: {content:?}");
+        ledgerful(&root, &["index", "--analyze-graph"]);
+        assert_eq!(twin_rows(&root), expected, "full: {content:?}");
+    };
+    check(Some(&WINDOWS.replace("return 2", "return 3")), &both);
+    check(None, &linked(&[UNIX_FILE]));
+    check(Some(WINDOWS), &both);
+}

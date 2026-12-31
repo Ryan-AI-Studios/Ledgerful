@@ -201,32 +201,33 @@ impl CallContext {
                 .get(&caller_symbol_id)
                 .copied()
                 .unwrap_or(false);
-            let resolved = resolve_edge(call_edge, input);
-            if !keeps_row(call_edge, caller_symbol_id, &resolved, &mut linked) {
-                continue;
+            for resolved in resolve_edge(call_edge, input).each() {
+                if !keeps_row(call_edge, caller_symbol_id, &resolved, &mut linked) {
+                    continue;
+                }
+
+                let callee_is_public = resolved
+                    .callee_symbol_id
+                    .and_then(|cid| self.symbol_id_to_public.get(&cid).copied())
+                    .unwrap_or(false);
+
+                let kind = call_edge.row_kind(resolved.callee_symbol_id.is_some());
+                let confidence = kind.default_confidence();
+
+                file_edges.push(EdgeRow {
+                    caller_symbol_id,
+                    caller_file_id: file_id,
+                    callee_symbol_id: resolved.callee_symbol_id,
+                    callee_file_id: resolved.callee_file_id,
+                    unresolved_callee: resolved.unresolved_callee,
+                    call_kind: kind.as_str().to_string(),
+                    resolution_status: resolved.status.as_str().to_string(),
+                    confidence,
+                    evidence: stored_evidence(&call_edge.evidence).to_string(),
+                    // Used for sorting/cap prioritization:
+                    public_priority: caller_is_public || callee_is_public,
+                });
             }
-
-            let callee_is_public = resolved
-                .callee_symbol_id
-                .and_then(|cid| self.symbol_id_to_public.get(&cid).copied())
-                .unwrap_or(false);
-
-            let kind = call_edge.row_kind(resolved.callee_symbol_id.is_some());
-            let confidence = kind.default_confidence();
-
-            file_edges.push(EdgeRow {
-                caller_symbol_id,
-                caller_file_id: file_id,
-                callee_symbol_id: resolved.callee_symbol_id,
-                callee_file_id: resolved.callee_file_id,
-                unresolved_callee: resolved.unresolved_callee,
-                call_kind: kind.as_str().to_string(),
-                resolution_status: resolved.status.as_str().to_string(),
-                confidence,
-                evidence: stored_evidence(&call_edge.evidence).to_string(),
-                // Used for sorting/cap prioritization:
-                public_priority: caller_is_public || callee_is_public,
-            });
         }
 
         // 5. Edge cap: if > 50,000 edges per file, sort by public priority first

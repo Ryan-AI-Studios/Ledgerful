@@ -1213,8 +1213,9 @@ package.
   stays unlinked. In a file with a dot import or a syntax error this is not told, and the
   call is matched as a method call.
 - **The target.** A function (no method) of that name in a file of the folder, not in a
-  `_test.go` file. Several, such as files for different systems, are `AMBIGUOUS`. None, as
-  for a type conversion `pkg.Type(x)`, stays unlinked.
+  `_test.go` file. A function that is written once for each system is linked in each, see
+  [One function for several builds](#one-function-for-several-builds-0880). Other several
+  are `AMBIGUOUS`. None, as for a type conversion `pkg.Type(x)`, stays unlinked.
 - **Hidden.** A parameter, receiver, named result, variable, constant or type of the
   function with the name of the import hides it, from the end of its declaration to the
   end of its block: in `config := config.Load()` the right side is the package, and
@@ -1233,6 +1234,35 @@ package.
 
 A call outside every function, such as `var x = cart.New()`, is a use of the file when
 it is a plain or a package call, or a method call whose type leads to the method.
+
+### One function for several builds (0880)
+
+Go lets one function be written once for each system, as in `open_unix.go` and
+`open_windows.go`. A call that can only mean these is linked to each of them, as
+`RESOLVED`: a package call, a plain call, a call through a dot import, and a method call,
+by the type or by the name.
+
+- **Which count.** Valid Go has two functions of one qualified name (`Open`,
+  `Lock.Hold`) in one package only behind build constraints. So they are those of one
+  folder and one `package` line, in different files, all of them `_test.go` files or
+  none. The `//go:build` lines and the file name endings are not read.
+- **The calling file.** Its own function wins: it is the only one of that build. A call
+  from a third file, such as `helper_windows.go`, is linked to each, also to those that
+  are not built with it.
+- **Another package in the folder.** A generator with `package main` beside `package p`
+  is not reached from `p` or from an import of the folder, so it is left out before the
+  others are compared. Two generators cannot be told from twins when the folder itself
+  is `package main`.
+- **What stays `AMBIGUOUS`.** Methods of one name of different types, and functions of
+  different folders, also when only some of them are twins.
+- **Counts.** The call has one row for each target. The blast radius and its
+  `confidenceSummary` count links, so a caller of two changed versions counts once for
+  each. `ask "who calls Open"` names the caller once.
+- **Routes.** A route names one handler. When the handler is written once for each
+  system, it is the one in the file of the route, else the first by path.
+- **`watch`.** It does not read an unchanged caller again, so a version that is added
+  gets no link and the row of one that is removed stays unresolved until the next
+  `ledgerful index`.
 
 ### The type of `value` (0877)
 

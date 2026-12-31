@@ -76,31 +76,32 @@ impl<'c> FileUseCollector<'c> {
             )
     }
 
-    /// Keeps `call` when it has one sure target. `symbols` are those of the
-    /// file, for a target that it defines itself.
+    /// Keeps `call` when it has a sure target, or twins (0880). `symbols` are
+    /// those of the file, for a target that it defines itself.
     pub(crate) fn add(
         &mut self,
         call: &CallEdge,
         input: ResolveInput<'_>,
         symbols: &[CallerLookupRow],
     ) {
-        let resolved = resolve_use(call, input);
-        let Some(callee_symbol_id) = resolved.callee_symbol_id else {
-            return;
-        };
-        if !self.seen.insert(callee_symbol_id)
-            || (resolved.callee_file_id == Some(self.file_id)
-                && self.is_inside_function(callee_symbol_id, symbols))
-        {
-            return;
+        for resolved in resolve_use(call, input).each() {
+            let Some(callee_symbol_id) = resolved.callee_symbol_id else {
+                continue;
+            };
+            if !self.seen.insert(callee_symbol_id)
+                || (resolved.callee_file_id == Some(self.file_id)
+                    && self.is_inside_function(callee_symbol_id, symbols))
+            {
+                continue;
+            }
+            self.rows.push(FileUse {
+                file_id: self.file_id,
+                callee_symbol_id,
+                is_call: !call.evidence.starts_with(VALUE_EVIDENCE),
+                line: line_of(self.content, call.at),
+                evidence: stored_evidence(&call.evidence).to_string(),
+            });
         }
-        self.rows.push(FileUse {
-            file_id: self.file_id,
-            callee_symbol_id,
-            is_call: !call.evidence.starts_with(VALUE_EVIDENCE),
-            line: line_of(self.content, call.at),
-            evidence: stored_evidence(&call.evidence).to_string(),
-        });
     }
 
     pub(crate) fn into_rows(self) -> Vec<FileUse> {

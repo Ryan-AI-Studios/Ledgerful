@@ -86,14 +86,19 @@ fn targets(project: &[File], file: &str, caller: &str) -> Vec<String> {
                 reach: None,
             };
             let found = resolve_go(&input, call, true).unwrap();
-            match found.callee_symbol_id {
-                Some(id) => names[id as usize].clone(),
-                None => format!(
+            if found.callee_symbol_id.is_none() {
+                return format!(
                     "{} {}",
                     found.status.as_str(),
                     found.unresolved_callee.unwrap_or_default()
-                ),
+                );
             }
+            found
+                .each()
+                .filter_map(|one| one.callee_symbol_id)
+                .map(|id| names[id as usize].clone())
+                .collect::<Vec<_>>()
+                .join(" + ")
         })
         .collect()
 }
@@ -1024,5 +1029,30 @@ fn test_types_and_dot_imports() {
     assert_eq!(
         targets(project, "app/dot.go", "dotted"),
         ["dot/d.go:Thing.Work"]
+    );
+}
+
+#[test]
+fn a_method_of_a_type_written_for_each_build_is_linked_in_each() {
+    let lock = "package plat\ntype Lock struct{}\nfunc (l *Lock) Hold() {}\n";
+    let again = "package plat\ntype Lock struct{}\nfunc (l *Lock) Hold() {}\n\
+                 func again(l *Lock) { l.Hold() }\n";
+    let project: &[File] = &[
+        MODULE,
+        ("plat/lock_windows.go", again),
+        ("plat/lock_unix.go", lock),
+        (
+            "plat/use.go",
+            "package plat\ntype Other struct{}\nfunc (o Other) Hold() {}\n\
+             func use(l *Lock) { l.Hold() }\n",
+        ),
+    ];
+    assert_eq!(
+        targets(project, "plat/use.go", "use"),
+        ["plat/lock_unix.go:Lock.Hold + plat/lock_windows.go:Lock.Hold"]
+    );
+    assert_eq!(
+        targets(project, "plat/lock_windows.go", "again"),
+        ["plat/lock_windows.go:Lock.Hold"]
     );
 }

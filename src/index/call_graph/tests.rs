@@ -1879,3 +1879,84 @@ fn a_call_without_a_helper_reaches_no_method_and_no_test() {
         assert_eq!(dump(&indexer, path), expected, "{path}");
     }
 }
+
+/// 0880: `watch` and a full build give a call of twins the same rows, one for
+/// each, also outside any function.
+#[test]
+fn go_twins_have_the_same_rows_after_watch_and_a_full_build() {
+    use crate::config::model::Config;
+    use crate::index::incremental::IncrementalSyncEngine;
+    use crate::index::orchestrator::ProjectIndexer;
+    use crate::state::storage_cozo::CozoStorage;
+    use crate::watch::batch::{WatchBatch, WatchEvent, WatchEventKind};
+    use camino::Utf8PathBuf;
+    use std::fs;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo_path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8 path");
+    fs::create_dir_all(dir.path().join("plat")).unwrap();
+    fs::write(dir.path().join("go.mod"), "module ex.com/m\n\ngo 1.22\n").unwrap();
+    let files = [
+        ("plat/open_windows.go", "package plat\n\nfunc Open() {}\n"),
+        ("plat/open_unix.go", "package plat\n\nfunc Open() {}\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"ex.com/m/plat\"\n\nvar x = plat.Open()\n\n\
+             func main() { plat.Open() }\n",
+        ),
+    ];
+    for (path, text) in files {
+        fs::write(dir.path().join(path), text).unwrap();
+    }
+
+    let mut conn = Connection::open_in_memory().unwrap();
+    get_migrations().to_latest(&mut conn).unwrap();
+    let mut storage = StorageManager::init_from_conn(conn);
+    let cozo = CozoStorage::new(&std::path::PathBuf::from("")).unwrap();
+    storage.set_cozo(Some(cozo));
+    let indexer = ProjectIndexer::new(storage, repo_path.clone(), Config::default());
+    let mut engine = IncrementalSyncEngine::new(indexer, repo_path.clone());
+    let batch = WatchBatch::new(
+        files
+            .iter()
+            .map(|(path, _)| WatchEvent {
+                path: repo_path.join(path),
+                kind: WatchEventKind::Create,
+            })
+            .collect(),
+    );
+    engine.process_batch(&batch).expect("incremental index");
+
+    fn dump(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.file_path || ' ' || e.resolution_status \
+                 FROM structural_edges e \
+                 JOIN project_files f ON f.id = e.callee_file_id \
+                 UNION ALL \
+                 SELECT 'use ' || f.file_path FROM file_uses u \
+                 JOIN project_symbols s ON s.id = u.callee_symbol_id \
+                 JOIN project_files f ON f.id = s.file_id \
+                 ORDER BY 1",
+            )
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+    let expected = [
+        "plat/open_unix.go RESOLVED",
+        "plat/open_windows.go RESOLVED",
+        "use plat/open_unix.go",
+        "use plat/open_windows.go",
+    ];
+    let conn = engine.indexer.storage().get_connection();
+    assert_eq!(dump(conn), expected, "watch");
+
+    conn.execute_batch("DELETE FROM structural_edges; DELETE FROM file_uses")
+        .unwrap();
+    let builder = CallGraphBuilder::new(engine.indexer.storage(), dir.path().to_path_buf());
+    builder.build().expect("full CallGraphBuilder");
+    assert_eq!(dump(conn), expected, "full");
+}

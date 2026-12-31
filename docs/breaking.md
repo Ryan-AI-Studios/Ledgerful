@@ -18,6 +18,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A Go function written once for each system is linked (0880)
+
+- A call of a function that is written in several files of one package, such as `Open` in `open_unix.go` and `open_windows.go`, is now stored as `RESOLVED` with a row for each of them. Before, it was one `AMBIGUOUS` row without a target. So a change of either names its callers, `ask "who calls"` finds them, and dead code, hotspots and counts of links can change. `riskLevel` can be higher.
+- A function of another package in the same folder, such as a generator with `package main`, is no longer a candidate, so a call that was `AMBIGUOUS` only because of it is linked too.
+- The next `ledgerful index`, incremental or not, rebuilds the call graph. No migration and no `schemaVersion` change.
+- A library caller that builds `ResolveResult` by literal must add `also`.
+
 ### Go aliases and `var (..)` blocks have symbols (0879)
 
 - A package-level alias `type A = B` now has a symbol of kind `Type`, and each name of a `var (..)` block one of kind `Variable`, as a single declaration has. `_` gets no symbol as a type, variable or constant; `var _ I = x` had one before. Symbol lists and counts of a Go project change.

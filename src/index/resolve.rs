@@ -215,6 +215,27 @@ pub struct ResolveResult {
     pub callee_file_id: Option<i64>,
     pub status: ResolutionStatus,
     pub unresolved_callee: Option<String>,
+    /// The other twins of the target, as (symbol, file): a Go function that is
+    /// written once for each build (0880). Each gets a row like the target's.
+    /// Empty for every other language.
+    pub also: Vec<(i64, i64)>,
+}
+
+impl ResolveResult {
+    /// One result for each target, none of which has an `also`: who writes a
+    /// row writes one for each.
+    pub(crate) fn each(mut self) -> impl Iterator<Item = ResolveResult> {
+        let also = std::mem::take(&mut self.also);
+        let twins: Vec<ResolveResult> = also
+            .into_iter()
+            .map(|(symbol, file)| ResolveResult {
+                callee_symbol_id: Some(symbol),
+                callee_file_id: Some(file),
+                ..self.clone()
+            })
+            .collect();
+        std::iter::once(self).chain(twins)
+    }
 }
 
 /// Whether `kind` is a callable call target (`Function` or `Method`).
@@ -541,6 +562,7 @@ fn resolved(c: &ResolveCandidate) -> ResolveResult {
         callee_file_id: Some(c.file_id),
         status: ResolutionStatus::Resolved,
         unresolved_callee: None,
+        also: Vec::new(),
     }
 }
 
@@ -550,6 +572,7 @@ fn ambiguous(original: &str) -> ResolveResult {
         callee_file_id: None,
         status: ResolutionStatus::Ambiguous,
         unresolved_callee: Some(original.to_string()),
+        also: Vec::new(),
     }
 }
 
@@ -559,6 +582,7 @@ fn unresolved(original: &str) -> ResolveResult {
         callee_file_id: None,
         status: ResolutionStatus::Unresolved,
         unresolved_callee: Some(original.to_string()),
+        also: Vec::new(),
     }
 }
 
