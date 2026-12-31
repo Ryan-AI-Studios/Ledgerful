@@ -262,11 +262,20 @@ impl ImpactOrchestrator {
     ) -> Result<()> {
         debug!("Starting impact orchestration...");
 
+        // Asked once; the warning, the `calls` row and the blast use this answer.
+        packet.change_basis.call_graph = crate::index::graph_commit::CallGraphCommit::of_index(
+            storage.get_connection(),
+            project_root,
+            packet.head_hash.as_deref(),
+        );
+
         // 0147: empty-tree fast path — no AI probe, no providers, no analysis registry.
         // Callers with zero structural seeds (clean tree or empty base-ref) get honest
         // low-risk defaults without O(repo) enrichment (federation walk, hotspots, …).
         if packet.tree_clean && packet.changes.is_empty() {
             apply_empty_tree_impact_defaults(packet);
+            let note = packet.change_basis.call_graph_warning();
+            packet.analysis_warnings.extend(note);
             return Ok(());
         }
 
@@ -399,6 +408,8 @@ impl ImpactOrchestrator {
         if let Some(note) = crate::index::derived_rows::risk_note(storage.get_connection()) {
             packet.analysis_warnings.push(note);
         }
+        let note = packet.change_basis.call_graph_warning();
+        packet.analysis_warnings.extend(note);
 
         Ok(())
     }

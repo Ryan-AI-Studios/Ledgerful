@@ -174,6 +174,7 @@ pub fn build_change_context(
     // Never trimmed away: without it a low risk level reads as complete.
     let derived_note = crate::index::derived_rows::risk_note(storage.get_connection());
     warnings.extend(derived_note.clone());
+    warnings.extend(impact.change_basis.call_graph_warning());
     warnings.extend(ledger_warnings);
     warnings.sort();
     warnings.dedup();
@@ -238,7 +239,10 @@ pub fn build_change_context(
         freshness: if impact.completeness.as_ref().is_some_and(is_overall_stop) {
             Vec::new()
         } else {
-            classify_change_context_freshness(layout, storage, &config, false)
+            let mut rows = classify_change_context_freshness(layout, storage, &config, false);
+            let calls = impact.change_basis.call_graph.as_ref();
+            rows.extend(calls.map(|graph| graph.row()));
+            rows
         },
         next_actions,
         impact_schema_version: Some(impact.schema_version.clone()),

@@ -18,6 +18,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A call graph of another commit (0893)
+
+- When the commit of the index and the examined commit differ in a code file, or git cannot compare them, `blastRadius`, `readSet`, `agentSummary.mustTouchSample` and the `Structurally coupled:` risk reasons leave out callers in files that do not exist. These lists can be shorter than before.
+- `analysisWarnings` of `change-context`, `impact`, `scan --impact` and `scan --pr`, and `blast.honestyNotes` of `review`, then hold one sentence with the command `ledgerful index --incremental`. `analysisWarnings` of `scan --pr` was always `[]` before. Human output of `change-context`, `impact` and `scan --impact` prints it on standard error.
+- `change-context` `freshness[]` has a new row `calls` when the index holds calls.
+- Risk level rules, `completeness`, exit codes and `schemaVersion` are unchanged. A level can differ when a left out caller was the only ground for it.
+
 ### Routes of a range, failure output and text fixes (0888)
 
 - `scan --pr` and `review` read the symbols and callers of the range. With an index, `affectedFlows` (in `review`: `contracts`) can list routes where it listed none. With an index, the status is `incomplete` when the call graph or the symbols of a changed file cannot be read, also when a changed code file on disk is not as the head of the range holds it. The risk level of `scan --pr` is unchanged, and so is `schemaVersion`.
