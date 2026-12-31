@@ -22,7 +22,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 - `riskReasons` now holds `Entry point changed|removed|added: {name}` and `Handler changed|removed|added: {name}`. For a public or `pub(crate)` function the line takes the place of `Public symbol ...` or `Internal symbol ...` of the same function, at the same level. A script that matches `Public symbol modified: {name}` must also match the new kinds.
 - `riskLevel` can be higher than before for the same change: an edited private `main` or route handler is now medium, where it could be low. A removed one is medium, or high when code outside the change still uses it. With ten or more production files such a medium reason makes the change high. An added one is low, and one in test code is low.
-- `changes[].symbols[].entrypointKind` is `ENTRYPOINT` or `HANDLER` for such a function; before, it was always `null`. `change-context` can put a file with one higher among its suggested tests. The names and types of fields and `schemaVersion` are unchanged.
+- `changes[].symbols[].entrypointKind` is `ENTRYPOINT` or `HANDLER` for such a function; before, it was always `null`. `change-context` can put a file with one higher among its suggested tests, and `changeHints.surfaceTags` holds `new_entrypoint` when an added file has one. The names and types of fields and `schemaVersion` are unchanged.
 - `scan --impact` and `impact` print `Risk reasons:` below the risk level.
 - `flowCapped` of `change-context` is `true` when its sample of `affectedFlows` is cut. When the report itself holds only 20 routes, the text of `scan --impact` no longer calls the JSON the full list.
 
