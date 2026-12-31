@@ -1,6 +1,8 @@
 use serde_json::Value;
 use std::path::Path;
 
+use crate::state::damaged_database::Look;
+
 use super::envelope::{error_response, json_response, json_stdout_response, text_response};
 use super::spawn::{
     MCP_ASK_CHILD_TIMEOUT_FLAG, MCP_ASK_CHILD_TIMEOUT_SECS, MCP_TOOL_TIMEOUT_SECS,
@@ -153,12 +155,16 @@ pub(super) fn handle_ledger_status(_params: Value) -> Value {
             crate::ledger::TransactionManager::new(&mut storage, layout.root.into(), config);
         ledger_status_object(tx_mgr.get_all_pending(), tx_mgr.get_all_unaudited())
     };
-    if status.get("degraded").is_some()
-        && let Some((_, advice)) = crate::state::damaged_database::unreadable_ledger_table(
-            storage.get_connection(),
-            state.as_std_path(),
-        )
-    {
+    let look = if status.get("degraded").is_some() {
+        Look::Whole
+    } else {
+        Look::FirstRow
+    };
+    if let Some((_, advice)) = crate::state::damaged_database::unreadable_ledger_table(
+        storage.get_connection(),
+        state.as_std_path(),
+        look,
+    ) {
         status["help"] = Value::String(advice);
     }
     json_response(&status)

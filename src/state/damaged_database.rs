@@ -53,22 +53,33 @@ pub(crate) fn damaged_database_help_in(error: &miette::Report, state: &Path) -> 
     names_damage(error).then(|| advice(state)).flatten()
 }
 
+/// How much of a ledger table is read to judge it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Its first row: cheap enough for every answer. It finds a missing table
+    /// and damage at its beginning.
+    FirstRow,
+    /// All its pages and those of its indexes.
+    Whole,
+}
+
 /// The first ledger table of an open database that is missing or cannot be
-/// read, and the advice for it (0871). It reads these tables and their indexes
-/// only, so damage elsewhere in the file is not found here.
+/// read, and the advice for it (0871). Damage elsewhere in the file is not
+/// found here.
 pub(crate) fn unreadable_ledger_table(
     conn: &Connection,
     state: &Path,
+    look: Look,
 ) -> Option<(&'static str, String)> {
     let table = LEDGER_TABLES
         .into_iter()
-        .find(|table| table_fails(conn, table))?;
+        .find(|table| table_fails(conn, table, look))?;
     let db = absolute(&state.join("ledger.db"));
     Some((table, help_text(&db, newest_backup(&db).as_deref())))
 }
 
 /// Missing, or damaged. A busy or locked database proves neither.
-fn table_fails(conn: &Connection, table: &str) -> bool {
+fn table_fails(conn: &Connection, table: &str, look: Look) -> bool {
     let checked = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -80,6 +91,13 @@ fn table_fails(conn: &Connection, table: &str) -> bool {
                 return Ok(false);
             }
             // `table` is one of the fixed names above.
+            if look == Look::FirstRow {
+                let first = format!("SELECT * FROM {table} NOT INDEXED LIMIT 1");
+                return match conn.query_row(&first, [], |_| Ok(())) {
+                    Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
+                    Err(error) => Err(error),
+                };
+            }
             conn.query_row(&format!("PRAGMA quick_check({table})"), [], |row| {
                 row.get::<_, String>(0)
             })
@@ -495,9 +513,12 @@ mod tests {
         db
     }
 
+    /// Both looks, which agree on what these tests do.
     fn unreadable(dir: &Path) -> Option<(&'static str, String)> {
         let conn = Connection::open(dir.join("ledger.db")).expect("open");
-        unreadable_ledger_table(&conn, dir)
+        let whole = unreadable_ledger_table(&conn, dir, Look::Whole);
+        assert_eq!(unreadable_ledger_table(&conn, dir, Look::FirstRow), whole);
+        whole
     }
 
     #[test]

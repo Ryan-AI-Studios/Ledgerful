@@ -478,3 +478,36 @@ fn a_clone_that_shares_only_its_configuration_gets_no_notice() {
     assert!(!stderr.contains("was gone"), "{stderr}");
     assert!(clone.join(".ledgerful/state/ledger.db").is_file());
 }
+
+#[test]
+fn damage_in_another_ledger_table_ends_the_saved_good_result() {
+    let project = Project::new();
+    fs::write(
+        project.db.with_file_name("doctor-results.json"),
+        r#"{"readyForPublish":true,"block":0,"warn":0,"info":0}"#,
+    )
+    .unwrap();
+    let healthy = project.json(&["change-context", "--json"]);
+    assert_eq!(healthy["doctor"]["status"], "ok", "{healthy}");
+    assert_eq!(healthy["doctor"]["readyForPublish"], true, "{healthy}");
+    assert!(
+        !healthy["nextActions"].to_string().contains("is damaged"),
+        "{healthy}"
+    );
+
+    project.blank_table("token_provenance");
+
+    let packet = project.json(&["change-context", "--json"]);
+    // The open transactions can still be read.
+    assert_eq!(packet["ledger"]["pendingCount"], 0, "{packet}");
+    assert_eq!(packet["doctor"]["status"], "stale", "{packet}");
+    assert_eq!(packet["doctor"]["readyForPublish"], false, "{packet}");
+    let actions = packet["nextActions"].to_string();
+    assert!(
+        actions.contains("The project database is damaged:"),
+        "{packet}"
+    );
+    assert!(!actions.contains("no structural work"), "{packet}");
+    let session = project.json(&["session", "--json"]);
+    assert_eq!(session["doctor"]["readyForPublish"], false, "{session}");
+}

@@ -54,7 +54,7 @@ pub fn build_session(
     let mut doctor = session_doctor(&cc.doctor);
     let (rows, unaudited_drift, mut extra_warnings) = read_ledger_rows(storage);
     let pending_count = rows.as_ref().map(Vec::len);
-    if pending_count.is_none() {
+    if pending_count.is_none() || unaudited_drift.is_none() {
         doctor.ready_for_publish = false;
     }
     let pending = rows.unwrap_or_default();
