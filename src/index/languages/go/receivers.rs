@@ -38,6 +38,16 @@ struct Declaration<'t> {
     given: Given<'t>,
 }
 
+/// The names that a `var_spec` or `const_spec` declares. The grammar gives the
+/// field `name` of a constant to the commas too, and a query by that field finds
+/// only the first name.
+fn names_of(spec: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = spec.walk();
+    spec.named_children(&mut cursor)
+        .filter(|child| child.kind() == "identifier")
+        .collect()
+}
+
 /// The spec that says the type and value of the names of `spec`: itself, or for
 /// a constant without both the one before it in its `const (..)`, which Go
 /// repeats. `last` holds that one between the calls, which come in the order of
@@ -176,7 +186,7 @@ impl<'t> Declarations<'t> {
                 }
             }
             "var_spec" | "const_spec" => {
-                let names = fields(node, "name");
+                let names = names_of(node);
                 let from = says_what(node, &mut self.constant);
                 if let Some(written) = from.child_by_field_name("type") {
                     let given = Given::Type(written, written.start_byte());
@@ -293,7 +303,7 @@ impl<'t> Receivers<'_, 't> {
     /// The names of a `var` or `const` of the package, each with what it holds,
     /// which the spec `from` says.
     pub(crate) fn variables(&self, spec: Node<'t>, from: Node<'t>) -> Vec<(String, GoExpr)> {
-        let names = fields(spec, "name");
+        let names = names_of(spec);
         let written = from.child_by_field_name("type");
         let given = paired(&names, from.child_by_field_name("value"));
         given

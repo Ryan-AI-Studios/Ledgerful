@@ -20,7 +20,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ### Go aliases and `var (..)` blocks have symbols (0879)
 
-- A package-level alias `type A = B` now has a symbol of kind `Type`, and each name of a `var (..)` block one of kind `Variable`, as a single declaration has. `_` gets no symbol, also in a single `var _ I = x`, which had one before. Symbol lists and counts of a Go project change.
+- A package-level alias `type A = B` now has a symbol of kind `Type`, and each name of a `var (..)` block one of kind `Variable`, as a single declaration has. `_` gets no symbol, also in `var _ I = x` and in a constant, which had one before. Symbol lists and counts of a Go project change.
 - A change or removal of an exported one is named in `riskReasons`, such as `Public symbol removed: Cache`, where before only `Code outside known symbols changed` could say so. `riskLevel` can differ.
 - A method call on a value of an alias or of a variable of a block follows the type, so links can change or go.
 - The next `ledgerful index`, incremental or not, reads the Go files of an index of an earlier release again. Nothing else needs to be done.
@@ -87,6 +87,8 @@ Links can change or go:
 - A call that was linked to a method of another type now goes to the method of its receiver, or nowhere.
 - A method that an embedded type from outside can give too is not linked.
 - Where the type is not known, the name still decides, but a method of an interface is not counted beside a method of another type.
+
+Each name of a constant line such as `const A, B = 1, 2` has a symbol; before, only the first had one.
 
 A changed function can name other callers, so `riskLevel` of `scan --impact` and `change-context` can differ, and `dead-code` can list more or less. The next `ledgerful index` reads the Go files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
 

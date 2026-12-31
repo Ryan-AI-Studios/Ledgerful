@@ -105,8 +105,8 @@ fn extract_via_query(
                 continue;
             }
             let name = node_text(capture.node, content);
-            // `var _ I = x` declares no name.
-            if name.is_empty() || (kind == SymbolKind::Variable && name == "_") {
+            // `var _ I = x` and `const _ = 1` declare no name.
+            if name.is_empty() || (kind != SymbolKind::Function && name == "_") {
                 continue;
             }
             let above = around.above(capture.node);
@@ -630,6 +630,15 @@ func pair() (int, int) {
             let symbol = symbols.iter().find(|s| s.name == name).expect(name);
             assert!(symbol.metadata.contains_key(META_GO), "{name}");
         }
+    }
+
+    #[test]
+    fn each_name_of_a_constant_line_has_a_row() {
+        let content = "package demo\n\nconst A, B = 1, 2\n\nconst (\n\t_ = iota\n\tC, d, E Kind = One, 2, 3\n\tF, G, H\n)\n";
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        let names: Vec<_> = symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C", "E", "F", "G", "H", "d"]);
+        assert!(symbols.iter().all(|s| s.kind == SymbolKind::Constant));
     }
 
     #[test]
