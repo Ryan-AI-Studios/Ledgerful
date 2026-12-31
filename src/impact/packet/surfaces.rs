@@ -44,6 +44,10 @@ pub struct ApiRoute {
     /// mount in another file can replace it (Flask).
     #[serde(skip)]
     pub own_prefix: Option<String>,
+    /// The name under which the router of the route leaves its file, when it
+    /// does. A mount in another file is of this router.
+    #[serde(skip)]
+    pub router: Option<String>,
     pub is_dynamic: bool,
     pub route_confidence: f64,
     pub evidence: String,
