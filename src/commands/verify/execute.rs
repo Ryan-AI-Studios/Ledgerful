@@ -1965,14 +1965,19 @@ fn classify_working_tree_material(
         let profile = crate::platform::repository::detect_repository(root);
         // 0874: without a planner such a change must reach the 0687 refusal.
         crate::verify::plan::fast_planner_owns_repository(&profile, root)
-            || (changes.iter().any(|change| needs_a_planner(&change.path))
+            || (changes.iter().any(change_needs_a_planner)
                 && crate::verify::plan::has_no_fast_planner(&profile, root))
     })
 }
 
-/// 0874: a change that a project without a planner cannot leave unjudged.
-fn needs_a_planner(path: &std::path::Path) -> bool {
-    is_material_verify_path(path) && !crate::verify::plan::is_document_or_image(path)
+/// 0874: a change that a project without a planner cannot leave unjudged. A rename
+/// also removes the file it came from.
+fn change_needs_a_planner(change: &crate::git::FileChange) -> bool {
+    let needs = |path: &std::path::Path| {
+        is_material_verify_path(path) && !crate::verify::plan::is_document_or_image(path)
+    };
+    needs(&change.path)
+        || matches!(&change.change_type, crate::git::ChangeType::Renamed { old_path } if needs(old_path))
 }
 
 /// 0697: on a repository where a Deno, Python, Go or Node fast planner owns the

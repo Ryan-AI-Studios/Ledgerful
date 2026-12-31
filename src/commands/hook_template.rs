@@ -96,8 +96,8 @@ impl GateKind {
 ///
 /// The steps for open transactions and drift, and the bypass, come after exit 1
 /// only (0874). Under `LEDGERFUL_LEDGER_GATE` the check ends with another code
-/// for every other reason. Older binaries ignore it and end with 1, which keeps
-/// the steps. The code is taken with `||`, so a hook with `set -e` goes on.
+/// for every other reason. Older binaries ignore it and end with 1, or with 2 in
+/// strict observe mode, which keeps the steps. The code is taken with `||`, so a hook with `set -e` goes on.
 pub fn ledger_gate_block(bypass_command: &str) -> String {
     format!(
         "\
@@ -105,7 +105,7 @@ pub fn ledger_gate_block(bypass_command: &str) -> String {
 if command -v ledgerful >/dev/null 2>&1; then
     ledgerful_gate=0
     LEDGERFUL_LEDGER_GATE=1 ledgerful ledger status --compact --exit-code --verify-signatures || ledgerful_gate=$?
-    if [ \"$ledgerful_gate\" -eq 1 ]; then
+    if [ \"$ledgerful_gate\" -eq 1 ] || [ \"$ledgerful_gate\" -eq 2 ]; then
         echo \"[Ledgerful] Blocked by ledger state.\"
         echo \"[Ledgerful] Resolve with:\"
         echo \"[Ledgerful]   Pending tx:  ledgerful ledger commit <tx-id> --summary '...' --reason '...'\"
@@ -1443,7 +1443,7 @@ mod tests {
             current.starts_with("# ledgerful-ledger-gate:v4 "),
             "{current}"
         );
-        assert!(current.contains("-eq 1 ]; then"), "{current}");
+        assert!(current.contains("-eq 1 ] || "), "{current}");
         assert_eq!(
             classify_block(GateKind::Ledger, &current, bypass),
             TemplateClass::Current
