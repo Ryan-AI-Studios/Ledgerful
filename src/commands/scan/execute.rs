@@ -843,6 +843,8 @@ pub(crate) fn compute_pr_scan_affected_flows(
     let head = resolve_commit_oid(root, head_ref).ok();
     if let (Some(base), Some(head), Ok(repo)) = (base, head, open_repo(root)) {
         packet.change_basis.base_commit = merge_base_of(&repo, &base, &head);
+        // The index is compared with the head of the range, not the checkout.
+        packet.head_hash = Some(head.clone());
         packet.change_basis.head_commit = Some(head);
     }
     compute_range_affected_flows(storage.get_connection(), root, config, &mut packet)

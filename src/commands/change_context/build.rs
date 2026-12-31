@@ -113,12 +113,12 @@ pub fn build_change_context(
         path_mode,
     );
 
-    if read_set_capped {
-        analysis_warnings.push(format!(
+    let cap_note = read_set_capped.then(|| {
+        format!(
             "readSet capped at {} of {} candidates; {changed_left_out} changed files and {dependents_left_out} dependents left out; use `ledgerful scan --impact --json` for full set",
             opts.max_files, read_set_total_candidates
-        ));
-    }
+        )
+    });
 
     let has_file_changes = !impact.changes.is_empty();
     // A clean tree says nothing when the open transactions are unknown (0871).
@@ -174,6 +174,8 @@ pub fn build_change_context(
     // Never trimmed away: without it a low risk level reads as complete.
     let derived_note = crate::index::derived_rows::risk_note(storage.get_connection());
     warnings.extend(derived_note.clone());
+    // Nor this one: it says that changed files are missing from the list.
+    warnings.extend(cap_note);
     warnings.extend(ledger_warnings);
     warnings.sort();
     warnings.dedup();
