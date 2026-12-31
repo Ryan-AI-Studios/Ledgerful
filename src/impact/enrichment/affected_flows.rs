@@ -21,6 +21,7 @@ use crate::impact::packet::{
 };
 use crate::index::call_graph::{CallGraphState, call_graph_state};
 use crate::index::derived_rows::{self, DerivedTable};
+use crate::index::languages;
 use crate::index::route_identity::{RouteKey, RouteRef, route_keys};
 use inline_handlers::InlineCalls;
 use miette::IntoDiagnostic;
@@ -1017,14 +1018,20 @@ pub(crate) fn mark_unread_range(
         ) && !project_root.join(&change.path).is_dir();
         let code = change.symbols.as_ref().is_some_and(|s| !s.is_empty());
         // The run reads the files on disk, which can differ from the range head.
-        let not_compared = code
-            && change.status != "Added"
+        // A deleted file has no symbols now; its name says whether it is code.
+        let code_file = change.symbols.is_some()
+            || (change.status == "Deleted"
+                && matches!(languages::parse_symbols(&change.path, ""), Ok(Some(_))));
+        let not_compared = code_file
             && packet
                 .change_basis
                 .files
                 .as_ref()
                 .and_then(|files| files.get(&change.path))
-                .is_some_and(|basis| basis.previous == PreviousContent::Unknown);
+                .is_some_and(|basis| {
+                    basis.other_on_disk
+                        || (basis.previous == PreviousContent::Unknown && change.status != "Added")
+                });
         if unread || not_compared {
             notes.push(format!(
                 "Symbols of {} could not be read as the range has them.",
@@ -2178,6 +2185,7 @@ mod tests {
             changed.path.clone(),
             FileBasis {
                 previous: PreviousContent::Unknown,
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison {
                     symbol_changes,

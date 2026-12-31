@@ -682,7 +682,7 @@ Failed step example with path enrichment (additive; **schemaVersion stays 1**):
 | `fallbackReason` | string (omitted when null) | Passthrough from the plan; present on fast→full fallback **and** on MappingRefuse (refusing string) |
 | `steps` | array | **Plan order** (not alphabetically sorted); **`[]` when `scopeExecuted` is `refused`** |
 | `steps[].status` | string | `"pass"` if `exitCode == 0`, else `"fail"` |
-| `steps[].failureDetail` | string (omitted on pass) | End of the output, on whole lines; `stderr:` and `stdout:` sections when both streams have text (0888) |
+| `steps[].failureDetail` | string (omitted on pass) | `stderr:` and `stdout:` sections when both streams have text, else the stream that has text, else `exit code N`. A stream is whole up to 4,000 characters; a longer one keeps its start, its end and, when the end holds none, its first failure report, with each cut marked (0888) |
 | `steps[].failedPaths` | string[] (omitted when empty/pass) | Best-effort formatter paths; same sources as human fail block |
 | `steps[].exitCode` | number | That step's exit code (`0` is pass; any other value is fail, including an ordinary command failure). `124` when the step hit its timeout (`failureDetail` contains `Step timed out after`); later steps are omitted. No new `kind`. schemaVersion stays 1 |
 | `timestamp` | ISO 8601 | From the run report |

@@ -309,6 +309,7 @@ mod tests {
                     PathBuf::from("src/lib.rs"),
                     FileBasis {
                         previous: PreviousContent::Unknown,
+                        other_on_disk: false,
                         previous_symbols: None,
                         comparison,
                     },

@@ -545,6 +545,26 @@ mod verify_cli_json_tests {
     }
 
     #[test]
+    fn a_step_that_wrote_to_both_streams_has_both_in_failure_detail() {
+        let mut result = sample_result("node --test", 1);
+        result.stdout_summary = "499 !== 0\n".into();
+        result.stderr_summary = "(node) warning: x\n".into();
+        let report = sample_report(vec![result], None);
+        let payload = VerifyCliJson::from_report(
+            &report,
+            VerifyScope::Full,
+            None,
+            fixture_assurance(&report),
+        );
+        let text = payload.to_json_string().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value["steps"][0]["failureDetail"],
+            "stderr:\n(node) warning: x\nstdout:\n499 !== 0"
+        );
+    }
+
+    #[test]
     fn step_status_from_exit_code_matrix() {
         assert_eq!(step_status_from_exit_code(0), "pass");
         assert_eq!(step_status_from_exit_code(1), "fail");

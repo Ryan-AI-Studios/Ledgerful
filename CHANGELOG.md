@@ -6,15 +6,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Breaking:** `scan --pr` and `review` now name the routes of the callers of a change, as `change-context --base-ref` does. Without a readable call graph or symbols, `affectedFlows.status` is `incomplete`, not `available` with 0. Details in `docs/breaking.md` (0888).
+**Breaking:** `scan --pr` and `review` now name the routes of the callers of a change, as `change-context --base-ref` does. With an index but without a readable call graph or symbols, `affectedFlows.status` is `incomplete`, not `available` with 0; without an index it is `unavailable`. Details in `docs/breaking.md` (0888).
 
 **Breaking:** a failed verify step keeps up to about 4,000 characters of each output stream, with the end, not the first 500. `failureDetail` shows both streams when both have text. Details in `docs/breaking.md` (0888).
 
-**Breaking:** `verify --signatures --chain` and `--against-export` keep the signature count, and the latter says what it compared. `hotspots explain` lists each coupled file once, `session` names the 30 days of its hotspots, and `architecture check` names the violations. Details in `docs/breaking.md` (0888).
+**Breaking:** `verify --signatures --chain` and `--against-export` keep the signature count, and the latter says what it compared. `hotspots explain` lists each coupled file once, `session` says which commits and how many files its hotspots line covers, and `architecture check` names the violations. Details in `docs/breaking.md` (0888).
 
 Change evidence works in a repository whose own `.git/config` holds a `[user]` name and email or `commit.gpgsign`. Before, `attest-baseline` answered `scope-unavailable` there (0888).
 
-**Breaking:** on Linux and Mac, `ledger search`, `ledger status` and `audit` no longer print the icons of a "Nerd Font", which are empty boxes without that font. `LEDGERFUL_NERD_FONT=1` brings them back (0888).
+**Breaking:** on every terminal that prints the UTF-8 table style, Windows too, `ledger search`, `ledger status` and `audit` no longer print the icons of a "Nerd Font", which are empty boxes without that font. `LEDGERFUL_NERD_FONT=1` brings them back (0888).
 
 ## [0.2.28] - 2026-12-31
 

@@ -668,6 +668,7 @@ mod tests {
                             path.clone(),
                             FileBasis {
                                 previous: previous.clone(),
+                                other_on_disk: false,
                                 previous_symbols: None,
                                 comparison: SymbolComparison::default(),
                             },
@@ -816,6 +817,7 @@ mod tests {
             path,
             FileBasis {
                 previous: PreviousContent::Text(before.to_string()),
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison::default(),
             },

@@ -930,6 +930,7 @@ mod test_code_risk_tests {
                 PathBuf::from(path),
                 FileBasis {
                     previous: PreviousContent::Unknown,
+                    other_on_disk: false,
                     previous_symbols: Some(vec![function("f", in_tests)]),
                     comparison,
                 },

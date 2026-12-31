@@ -170,6 +170,9 @@ pub struct ModelChange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBasis {
     pub previous: PreviousContent,
+    /// The run has a range head and the file on disk is not as that commit
+    /// holds it.
+    pub other_on_disk: bool,
     pub previous_symbols: Option<Vec<Symbol>>,
     pub comparison: SymbolComparison,
 }

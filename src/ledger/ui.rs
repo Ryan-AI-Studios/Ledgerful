@@ -184,6 +184,25 @@ pub fn breaking_icon() -> String {
 mod tests {
     use super::*;
 
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn public_icons_have_no_private_use_chars_without_the_variable() {
+        let _style = TempEnv::set("LEDGERFUL_TABLE_STYLE", "utf8");
+        let _font = TempEnv::remove("LEDGERFUL_NERD_FONT");
+        assert_no_private_use(&get_status_icon(LedgerStatus::Committed));
+        assert_no_private_use(&get_category_icon(&Category::Feature));
+        assert_no_private_use(&get_change_type_icon(&ChangeType::Modify));
+        assert_no_private_use(&breaking_icon());
+    }
+
     /// True for BMP PUA and Supplementary PUA-A/B (covers Nerd Font U+F0000+).
     /// Manual ranges — avoids depending on a recent `char::is_private_use` (0181-G).
     fn is_private_use_char(c: char) -> bool {

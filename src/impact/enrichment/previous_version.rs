@@ -102,6 +102,7 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
             change.path.clone(),
             FileBasis {
                 previous,
+                other_on_disk: other_side_on_disk,
                 previous_symbols,
                 comparison,
             },

@@ -1825,6 +1825,7 @@ mod tests {
             PathBuf::from("src/seed.rs"),
             FileBasis {
                 previous: PreviousContent::Unknown,
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison {
                     symbol_changes,

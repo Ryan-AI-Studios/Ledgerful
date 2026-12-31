@@ -49,6 +49,7 @@ fn packet_of(files: &[File], mode: &str) -> ImpactPacket {
             PathBuf::from(file.path),
             FileBasis {
                 previous: file.previous.clone(),
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison::default(),
             },

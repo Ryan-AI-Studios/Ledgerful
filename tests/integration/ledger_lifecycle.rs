@@ -379,8 +379,10 @@ fn relative_dot_entity_is_accepted_and_keeps_the_signature_chain() {
         String::from_utf8_lossy(&verify.stderr)
     );
     let printed = String::from_utf8_lossy(&verify.stdout);
-    assert!(
-        printed.contains(" valid, 0 invalid, 0 skipped"),
-        "{printed}"
-    );
+    let valid = printed
+        .split("Signature verification summary: ")
+        .nth(1)
+        .and_then(|rest| rest.split(" valid, 0 invalid, 0 skipped").next())
+        .and_then(|count| count.trim().parse::<u32>().ok());
+    assert!(valid.is_some_and(|count| count > 0), "{printed}");
 }

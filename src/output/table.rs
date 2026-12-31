@@ -358,6 +358,33 @@ pub fn prepare_width_aware_table(table: &mut Table, style: TableStyleKind) {
 mod tests {
     use super::*;
 
+    mod env_guard {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/common/env_guard.rs"
+        ));
+    }
+    use env_guard::TempEnv;
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn nerd_glyphs_need_the_variable_and_the_utf8_style() {
+        let _style = TempEnv::set("LEDGERFUL_TABLE_STYLE", "utf8");
+        {
+            let _font = TempEnv::remove("LEDGERFUL_NERD_FONT");
+            assert!(!icons_use_nerd_glyphs());
+        }
+        {
+            let _font = TempEnv::set("LEDGERFUL_NERD_FONT", "1");
+            assert!(icons_use_nerd_glyphs());
+            let _ascii = TempEnv::set("LEDGERFUL_TABLE_STYLE", "ascii");
+            assert!(!icons_use_nerd_glyphs());
+        }
+        // Only `1`, `true` and `yes` turn it on.
+        let _font = TempEnv::set("LEDGERFUL_NERD_FONT", "0");
+        assert!(!icons_use_nerd_glyphs());
+    }
+
     #[test]
     fn resolve__force_ascii__wins_over_force_utf8() {
         assert_eq!(

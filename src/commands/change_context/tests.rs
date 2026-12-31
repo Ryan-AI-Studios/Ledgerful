@@ -1464,6 +1464,7 @@ fn summarize_affected_flows_sample_leads_with_edited_handlers() {
         changed.symbols = Some(symbols.iter().map(|(name, _)| symbol(name)).collect());
         let basis = FileBasis {
             previous: PreviousContent::Unknown,
+            other_on_disk: false,
             previous_symbols: None,
             comparison: SymbolComparison {
                 symbol_changes: symbols
@@ -2385,6 +2386,7 @@ fn top_symbols_lists_changed_symbols_before_their_container() {
             PathBuf::from("src/lib.rs"),
             FileBasis {
                 previous: PreviousContent::Unknown,
+                other_on_disk: false,
                 previous_symbols: None,
                 comparison: SymbolComparison {
                     symbol_changes,
