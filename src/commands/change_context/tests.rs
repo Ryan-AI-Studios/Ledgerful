@@ -1401,6 +1401,8 @@ fn summarize_affected_flows_sample_caps_by_detail() {
     // Counts pass through full report — not the sample size.
     assert_eq!(minimal.flow_count, 15);
     assert_eq!(minimal.flow_total, 15);
+    // 0875: the list is cut, and the flag says so.
+    assert!(minimal.flow_capped);
 
     let standard = summarize_affected_flows(&storage, &impact, ChangeContextDetail::Standard);
     assert_eq!(standard.flows.len(), AFFECTED_FLOWS_SAMPLE_STANDARD);
@@ -1422,6 +1424,7 @@ fn summarize_affected_flows_sample_caps_by_detail() {
     };
     let few = summarize_affected_flows(&storage, &few, ChangeContextDetail::Minimal);
     assert!(!few.notes.iter().any(|note| note.contains("routes shown")));
+    assert!(!few.flow_capped);
     let _ = storage.shutdown();
 }
 

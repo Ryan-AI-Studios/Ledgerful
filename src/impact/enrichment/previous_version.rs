@@ -6,6 +6,7 @@ use crate::impact::packet::{
     AnalysisStatus, ChangedFile, FileBasis, ImpactPacket, PreviousContent, SymbolChange,
     SymbolComparison, counterpart_key, is_test_twin, primary_changes, symbol_id,
 };
+use crate::index::entrypoint::mark_own_entrypoints;
 use crate::index::languages;
 use crate::index::languages::rust::reexports::Reexport;
 use crate::index::resolve::{Family, file_family};
@@ -72,7 +73,12 @@ pub(crate) fn load(project_root: &Path, packet: &mut ImpactPacket) {
             let parsed = languages::parse_symbols(old_path, text)
                 .ok()
                 .flatten()
-                .map(|symbols| languages::split_reexports(old_path, text, symbols));
+                .map(|symbols| {
+                    let mut symbols = languages::split_reexports(old_path, text, symbols);
+                    // As the current version is read, so that a removed one is named.
+                    mark_own_entrypoints(old_path, text, &mut symbols);
+                    symbols
+                });
             if comparable && let Some(symbols) = &parsed {
                 comparison = match &change.symbols {
                     Some(current) => compare_with_worktree(
@@ -867,14 +873,20 @@ mod tests {
 
     fn packet_for(dir: &Path, path: &str, status: &str, old_path: Option<&str>) -> ImpactPacket {
         let content = fs::read_to_string(dir.join(path)).unwrap();
+        // As the change run reads the file.
+        let symbols = languages::parse_symbols(Path::new(path), &content)
+            .unwrap()
+            .map(|s| {
+                let mut s = languages::split_reexports(Path::new(path), &content, s);
+                mark_own_entrypoints(Path::new(path), &content, &mut s);
+                s
+            });
         ImpactPacket {
             changes: vec![ChangedFile {
                 path: PathBuf::from(path),
                 status: status.to_string(),
                 old_path: old_path.map(PathBuf::from),
-                symbols: languages::parse_symbols(Path::new(path), &content)
-                    .unwrap()
-                    .map(|s| languages::split_reexports(Path::new(path), &content, s)),
+                symbols,
                 ..ChangedFile::default()
             }],
             ..ImpactPacket::default()
@@ -1160,6 +1172,49 @@ mod tests {
             gone.extend(removed(&packet, "tests.rs"));
             gone.retain(|name| matches!(name.as_str(), "setup" | "t"));
             assert_eq!(gone, expected, "{before:?} -> {after:?}");
+        }
+    }
+
+    /// 0875: an entry point or handler that is changed, removed or added gets one
+    /// line, in place of the one about its access. An ordinary function does not.
+    #[test]
+    fn an_entry_point_and_a_handler_are_named_as_such() {
+        const MARKED: &str = "fn main() {\n    1;\n}\n\n\
+            #[actix_web::get(\"/\")]\npub async fn index() -> u32 {\n    1\n}\n\n";
+        const PLAIN: &str = "pub fn plain() -> u32 {\n    1\n}\n";
+        let full = format!("{MARKED}{PLAIN}");
+        for (before, after, expected, level) in [
+            (
+                full.clone(),
+                full.replace('1', "2"),
+                [
+                    "Entry point changed: main",
+                    "Handler changed: index",
+                    "Public symbol modified: plain",
+                ]
+                .as_slice(),
+                RiskLevel::Medium,
+            ),
+            (
+                full.clone(),
+                PLAIN.to_string(),
+                ["Entry point removed: main", "Handler removed: index"].as_slice(),
+                RiskLevel::Medium,
+            ),
+            (
+                PLAIN.to_string(),
+                full.clone(),
+                ["Entry point added: main", "Handler added: index"].as_slice(),
+                RiskLevel::Low,
+            ),
+        ] {
+            let dir = repo_with(&before);
+            fs::write(dir.path().join("lib.rs"), &after).unwrap();
+            let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
+            let mut texts = impact.texts();
+            texts.sort();
+            assert_eq!(texts, expected, "{before:?} -> {after:?}");
+            assert_eq!(impact.level(), Some(level), "{after:?}");
         }
     }
 
@@ -2232,7 +2287,7 @@ mod tests {
         let before = "@router.get(\n    \"/users\",\n    response_model=A,\n)\ndef list_users():\n    return 1\n";
         assert_eq!(
             edit("routes.py", before, &before.replace("/users", "/people")),
-            vec!["Public symbol modified: list_users"]
+            vec!["Handler changed: list_users"]
         );
     }
 

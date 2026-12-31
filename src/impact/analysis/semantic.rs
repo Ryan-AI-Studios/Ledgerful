@@ -119,16 +119,12 @@ impl ImpactProvider for SemanticImpactProvider {
                     let removed = |text: String| {
                         removed(text).about(&normalized, &sym.name, sym.qualified_name.as_deref())
                     };
-                    if sym.is_public {
+                    // One line for one symbol: what it is says more than its access.
+                    if let Some(what) = mark_word(sym) {
+                        reasons.push(removed(format!("{what} {suffix}: {}", sym.name)));
+                    } else if sym.is_public {
                         let class = symbol_class(sym.is_exported());
                         reasons.push(removed(format!("{class} symbol {suffix}: {}", sym.name)));
-                    }
-                    if let Some(ref kind) = sym.entrypoint_kind {
-                        if kind == "ENTRYPOINT" {
-                            reasons.push(removed(format!("Entry point {suffix}: {}", sym.name)));
-                        } else if kind == "HANDLER" {
-                            reasons.push(removed(format!("Handler {suffix}: {}", sym.name)));
-                        }
                     }
                 }
             }
@@ -170,53 +166,35 @@ impl ImpactProvider for SemanticImpactProvider {
                         sym.is_exported() || comparison.is_some_and(|c| c.narrowed.contains(&id));
                     let internal = sym.is_public
                         || comparison.is_some_and(|c| c.narrowed_internal.contains(&id));
-                    if public || internal {
-                        let class = symbol_class(public);
-                        let verb = match (change.status.as_str(), state) {
-                            ("Added", _) | (_, Some(SymbolChange::Added)) => Some("added"),
-                            ("Deleted", _) => Some("deleted"),
-                            (_, Some(_)) => Some("modified"),
-                            (_, None) => None,
-                        };
-                        let reason = match verb {
-                            // Nothing used it before.
-                            Some("added") => {
-                                RiskReason::low(format!("{class} symbol added: {}", sym.name))
-                            }
-                            Some(verb) => {
-                                medium(format!("{class} symbol {verb}: {}", sym.name), of_test)
-                            }
-                            None => medium(
-                                format!("{class} symbol in a changed file: {}", sym.name),
-                                of_test,
-                            ),
-                        };
-                        reasons.push(reason.about(
-                            &normalized,
-                            &sym.name,
-                            sym.qualified_name.as_deref(),
-                        ));
-                    }
-                    if let Some(ref kind) = sym.entrypoint_kind {
-                        let known = state.is_some() || change.status == "Deleted";
-                        let suffix = if known {
-                            "changed"
-                        } else {
-                            "in a changed file"
-                        };
-                        let about = |text: String| {
-                            medium(text, of_test).about(
-                                &normalized,
-                                &sym.name,
-                                sym.qualified_name.as_deref(),
-                            )
-                        };
-                        if kind == "ENTRYPOINT" {
-                            reasons.push(about(format!("Entry point {suffix}: {}", sym.name)));
-                        } else if kind == "HANDLER" {
-                            reasons.push(about(format!("Handler {suffix}: {}", sym.name)));
+                    let verb = match (change.status.as_str(), state) {
+                        ("Added", _) | (_, Some(SymbolChange::Added)) => Some("added"),
+                        ("Deleted", _) => Some("deleted"),
+                        (_, Some(_)) => Some("modified"),
+                        (_, None) => None,
+                    };
+                    // An entry point or handler gets that line in place of the
+                    // one about its access, not beside it.
+                    let (what, verb) = match mark_word(sym) {
+                        Some(what) => {
+                            let verb = verb.map(|v| if v == "added" { v } else { "changed" });
+                            (what.to_string(), verb)
                         }
-                    }
+                        None if public || internal => {
+                            (format!("{} symbol", symbol_class(public)), verb)
+                        }
+                        None => continue,
+                    };
+                    let reason = match verb {
+                        // Nothing used it before.
+                        Some("added") => RiskReason::low(format!("{what} added: {}", sym.name)),
+                        Some(verb) => medium(format!("{what} {verb}: {}", sym.name), of_test),
+                        None => medium(format!("{what} in a changed file: {}", sym.name), of_test),
+                    };
+                    reasons.push(reason.about(
+                        &normalized,
+                        &sym.name,
+                        sym.qualified_name.as_deref(),
+                    ));
                 }
             }
 
@@ -373,6 +351,15 @@ fn role_of(of_test: bool) -> ReasonRole {
         ReasonRole::Other
     } else {
         ReasonRole::Code
+    }
+}
+
+/// What the reason of an entry point or handler calls it.
+fn mark_word(sym: &Symbol) -> Option<&'static str> {
+    match sym.entrypoint_kind.as_deref() {
+        Some("ENTRYPOINT") => Some("Entry point"),
+        Some("HANDLER") => Some("Handler"),
+        _ => None,
     }
 }
 

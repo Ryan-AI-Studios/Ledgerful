@@ -18,6 +18,14 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Entry points, handlers and reasons in text (0875)
+
+- `riskReasons` now holds `Entry point changed|removed|added: {name}` and `Handler changed|removed|added: {name}`. For a public or `pub(crate)` function the line takes the place of `Public symbol ...` or `Internal symbol ...` of the same function, at the same level. A script that matches `Public symbol modified: {name}` must also match the new kinds.
+- `riskLevel` can be higher than before for the same change: an edited private `main` or route handler is now medium, where it could be low. A removed one is medium, or high when code outside the change still uses it. With ten or more production files such a medium reason makes the change high. An added one is low, and one in test code is low.
+- `changes[].symbols[].entrypointKind` is `ENTRYPOINT` or `HANDLER` for such a function; before, it was always `null`. `change-context` can put a file with one higher among its suggested tests. The names and types of fields and `schemaVersion` are unchanged.
+- `scan --impact` and `impact` print `Risk reasons:` below the risk level.
+- `flowCapped` of `change-context` is `true` when its sample of `affectedFlows` is cut. When the report itself holds only 20 routes, the text of `scan --impact` no longer calls the JSON the full list.
+
 ### A change the fast check cannot judge, and the ledger gate hook (0874)
 
 - In a project without a fast planner, `ledgerful verify --scope fast` refuses (exit 1) every uncommitted change that is no document, image or `.gitignore`, also an untracked or a deleted file. Before, a change such as `app.rb` or `index.php` exited 0. The pre-push hook runs this check, so such a push is stopped while the change is uncommitted. To go on, set `verify.mode = "explicit"` with `[[verify.steps]]`, as the refusal prints. A project with a planner does not begin to fail; a project without a change still exits 0.

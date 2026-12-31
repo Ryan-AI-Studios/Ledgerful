@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** `riskReasons` now names a changed, removed or added `main` or route handler as `Entry point ...` or `Handler ...`, in place of its `Public symbol` or `Internal symbol` line. Before, these reasons never came. A private one that is edited or removed now has a reason, so `riskLevel` can be higher: medium for an edit, medium or high for a removal. `entrypointKind` of such a symbol is no longer `null`. Details in `docs/breaking.md` (0875).
+
+**Breaking:** `scan --impact` and `impact` as text list the risk reasons under `Risk reasons:`, the first eight and the number of the rest. `change-context` now sets `flowCapped` when its sample of routes is cut, and the text no longer calls `impact --json` the full list of routes where it is cut too (0875).
+
 **Breaking:** in a project without a planner (such as Ruby, PHP, C#, Swift or Elixir), `verify --scope fast` now refuses every uncommitted change that is no document, image or `.gitignore`, and exits 1. Before, it said that there was nothing it examines, or that it planned no step, and exited 0. A push with such uncommitted changes is now stopped by the pre-push hook (0874).
 
 **Breaking:** the ledger gate hook (`ledger-gate:v4`) prints the steps for open transactions and drift, and the `--no-verify` bypass, only when the check ends with exit 1. Under `LEDGERFUL_LEDGER_GATE`, which the hook sets, `ledger status --exit-code` ends with 3 for every other reason: an unreadable configuration, a bad signature, a damaged database. An installed older block is replaced by `init`, `doctor --apply-hook-refresh` and `update --repair-hooks` (0874).

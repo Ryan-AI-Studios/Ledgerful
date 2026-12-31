@@ -55,6 +55,7 @@ mod cli_doctor_hook_refresh;
 mod cli_dogfood_0186;
 mod cli_dx1_prompts;
 mod cli_dx7_config_hints;
+mod cli_entry_reasons;
 mod cli_env_reasons;
 mod cli_export_provenance;
 mod cli_federate;

@@ -984,6 +984,7 @@ pub(crate) fn summarize_affected_flows(
         let edited = EditedSymbols::of(impact);
         report.flows.sort_by_cached_key(|flow| edited.rank(flow));
         report.flows.truncate(sample_cap);
+        report.flow_capped = true;
         // Nothing to lead with when no function is known to be edited.
         let order = match report.flows.first().map(|flow| edited.rank(flow)) {
             Some(0) => ", edited handlers first",
