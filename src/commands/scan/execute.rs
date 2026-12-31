@@ -504,6 +504,9 @@ pub fn execute_scan_with_save(
         let config = crate::config::load::load_config_or_default_warn(&layout);
         let affected_flows =
             compute_pr_scan_affected_flows(&layout, &config, &snapshot, &base, &head);
+        let warnings: Vec<String> = pr_scan_call_graph_warning(&layout, &head)
+            .into_iter()
+            .collect();
         let report = PrScanReport::new_with_test_gaps(
             PrScanContext {
                 base_ref: base,
@@ -513,7 +516,7 @@ pub fn execute_scan_with_save(
                 tree_clean: snapshot.is_clean,
             },
             &snapshot.changes,
-            &[], // analysisWarnings reserved — always empty (0086)
+            &warnings,
             &history,
             test_gaps,
             affected_flows,
@@ -796,6 +799,23 @@ pub(crate) fn compute_pr_scan_test_gaps(
         head_hash: snapshot.head_hash.clone(),
     };
     compute_change_set_test_gaps_from_files(conn, &path_refs, &opts)
+}
+
+/// The `analysisWarnings` sentence of `scan --pr` when the call graph is of
+/// another commit than the head of the range. Reads the store only.
+fn pr_scan_call_graph_warning(layout: &Layout, head_ref: &str) -> Option<String> {
+    if !layout.state_subdir().join("ledger.db").exists() {
+        return None;
+    }
+    let storage = StorageManager::open_read_only_sqlite_only(layout).ok()?;
+    let root = layout.root.as_std_path();
+    let head = resolve_commit_oid(root, head_ref).ok();
+    crate::index::graph_commit::CallGraphCommit::of_index(
+        storage.get_connection(),
+        root,
+        head.as_deref(),
+    )?
+    .warning(0)
 }
 
 /// Soft-open affected HTTP flows for PR scan (0118).

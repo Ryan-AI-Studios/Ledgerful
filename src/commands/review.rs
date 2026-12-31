@@ -785,6 +785,7 @@ fn review_blast_from_packet(
             .filter(|reason| crate::impact::analysis::unread::is_unread_reason(reason))
             .cloned(),
     );
+    honesty_notes.extend(packet.change_basis.call_graph_warning());
     (
         ReviewBlast {
             status: "ok".to_string(),

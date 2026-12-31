@@ -4,7 +4,7 @@ use crate::impact::enrichment::affected_flows::{
     AffectedFlowsOpts, AffectedFlowsReport, compute_packet_affected_flows,
 };
 use crate::impact::enrichment::blast::{
-    BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_with_removed,
+    BlastAugment, BlastCaps, NO_CALLER_NOTE, NO_REMOVED_CALLER_NOTE, compute_blast_of_files,
     derive_structural_couplings, file_use_couplings, push_unknown_callers, resolve_seeds,
     unwired_honesty_notes,
 };
@@ -16,6 +16,7 @@ use crate::impact::enrichment::{
 use crate::impact::packet::{Callee, ImpactPacket};
 use crate::impact::temporal::{GixHistoryProvider, TemporalEngine};
 use crate::index::call_graph::{CallGraphState, call_graph_state};
+use crate::index::graph_commit::{CallerFiles, WARNING_START};
 use miette::Result;
 use std::collections::BTreeSet;
 use tracing::{debug, warn};
@@ -173,14 +174,29 @@ impl CouplingProvider {
             })
             .chain(removed.callees.clone())
             .collect();
-        match compute_blast_with_removed(
+        // Gone with the change: still listed when a file there calls.
+        let of_change = packet
+            .changes
+            .iter()
+            .filter_map(|change| {
+                let deleted = (change.status == "Deleted").then_some(&change.path);
+                deleted.or(change.old_path.as_ref())
+            })
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let mut caller_files = CallerFiles::new(
+            packet.change_basis.call_graph.as_ref(),
+            &context.project_root,
+            of_change,
+        );
+        match compute_blast_of_files(
             conn,
             &seeds,
             &removed,
-            depth_requested,
-            depth_max,
+            (depth_requested, depth_max),
             caps,
             augment,
+            &mut caller_files,
         ) {
             Ok(mut blast) => {
                 if blast.edges.is_empty() {
@@ -216,6 +232,7 @@ impl CouplingProvider {
                     packet,
                     caps.fanout_per_hop,
                     &mut blast.honesty_notes,
+                    &mut caller_files,
                 ) {
                     Ok(uses) => {
                         let files = uses
@@ -256,6 +273,8 @@ impl CouplingProvider {
                 context.add_warning(format!("compute_blast failed: {e}"));
             }
         }
+
+        packet.change_basis.callers_left_out = caller_files.left_out();
 
         // 0118: always attach after blast success or blast error (never skip on Err).
         self.attach_affected_flows(conn, packet);
@@ -333,11 +352,14 @@ pub(crate) fn short_history_note(found: usize, required: usize) -> String {
     format!("{SHORT_HISTORY_NOTE} found {found} {commits}, need at least {required}.")
 }
 
-/// Human output says on standard error that the analysis is missing. JSON
-/// output has the note among its warnings.
+/// Human output says on standard error that the analysis is missing, or that
+/// the call graph is of another commit. JSON output has both notes among its
+/// warnings.
 pub(crate) fn print_short_history_note(warnings: &[String]) {
-    if let Some(note) = warnings.iter().find(|w| w.starts_with(SHORT_HISTORY_NOTE)) {
-        eprintln!("{note}");
+    for start in [SHORT_HISTORY_NOTE, WARNING_START] {
+        if let Some(note) = warnings.iter().find(|w| w.starts_with(start)) {
+            eprintln!("{note}");
+        }
     }
 }
 

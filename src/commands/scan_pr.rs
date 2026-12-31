@@ -18,9 +18,8 @@
 //!   an automated public PR comment is a social cost with no analytic gain.
 //! - Optional `headHash` / `branchName` omit when `None` (never serialize as
 //!   `null`) so fail-closed Action validators accept detached-HEAD CI checkouts.
-//! - `analysisWarnings` is **reserved**: the engine currently always emits `[]`.
-//!   Callers must not treat a non-empty array as a stable contract until a real
-//!   warning source is wired deliberately (Action marks the field reserved too).
+//! - `analysisWarnings` holds one sentence when the call graph of the index is
+//!   of another commit than the range head (0893), and is `[]` otherwise.
 
 use crate::git::metadata::{PathHistoryEntry, PathHistoryResult, lookup_path_history};
 use crate::git::{ChangeType, FileChange};
@@ -167,7 +166,7 @@ pub struct PrScanReport {
     pub changes: Vec<PrChange>,
     pub risk_level: PrRiskLevel,
     pub risk_reasons: Vec<String>,
-    /// **Reserved.** Always `[]` today; not a live warning channel. See module docs.
+    /// `[]`, or the call graph warning. See module docs.
     pub analysis_warnings: Vec<String>,
     /// Commits walked for history enrichment (bounded).
     pub history_window_commits: u32,
@@ -238,8 +237,7 @@ impl PrScanReport {
         let change_count = pr_changes.len() as u32;
         let (risk_level, mut risk_reasons) = derive_risk(change_count, &pr_changes);
 
-        // Reserved field: callers may pass warnings, but the PR CI path always
-        // supplies `&[]` today. Sorted + deduped for determinism if that changes.
+        // Sorted + deduped for determinism.
         let mut analysis_warnings: Vec<String> = warnings.to_vec();
         analysis_warnings = analysis_warnings
             .into_iter()
