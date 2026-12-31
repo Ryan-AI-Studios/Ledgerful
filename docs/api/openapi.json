@@ -1746,7 +1746,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether that key is in `intent.trusted_public_keys`. It does not say\nthat the signature is valid: see `status`. `null` when the entry has no\nkey, `false` for a stored value that is not a key."
+            "description": "Whether that key is in `intent.trusted_public_keys`. It does not say\nthat the signature is valid: see `status`. `null` when the entry has no\nkey or the configuration cannot be read, `false` for a stored value that\nis not a key."
           },
           "status": {
             "type": "string"

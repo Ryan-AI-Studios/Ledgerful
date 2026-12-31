@@ -6,7 +6,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-**Breaking:** the health score of `/api/projects` no longer counts the last impact report when the working tree is clean, and counts it as unknown (40 points) when the tree has changes that no report for the current HEAD analyzed. Doctor findings count as before. Details in `docs/breaking.md` (0890).
+**Breaking:** the health score of `/api/projects` no longer counts the last impact report when the working tree is clean, and counts it as unknown (40 points) when the tree has changed files other than those that a report for the current HEAD analyzed. Doctor findings count as before. Details in `docs/breaking.md` (0890).
 
 **Breaking:** `riskLevel` of a hotspot in the API is limited by the complexity of the file: below 10 it is at most `MEDIUM`, below 20 at most `HIGH`. The score and the rank are unchanged. Details in `docs/breaking.md` (0890).
 
