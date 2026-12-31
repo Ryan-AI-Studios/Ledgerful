@@ -17,7 +17,9 @@ Change evidence works in a repository whose own `.git/config` holds a `[user]` n
 **Breaking:** on every terminal that prints the UTF-8 table style, Windows too, `ledger search`, `ledger status` and `audit` no longer print the icons of a "Nerd Font", which are empty boxes without that font. `LEDGERFUL_NERD_FONT=1` brings them back (0888).
 
 The `readSet` of `change-context` and `session` keeps room for dependents and says why. Changed files can no longer use up the limit: when everything does not fit, the files that import something gone or call into the change get up to half of the places. Each of them has a new field `why` with the used symbol, the caller and its first line (or the line of a use outside any function) and whether the link is sure, or the import that is gone. Sure callers of changed symbols come first, also in `agentSummary.mustTouchSample`. The warning for a capped list says how many changed files and dependents were left out (0885).
+
 **Breaking:** a route now shows the prefix that another file mounts it under: Express `use`, Fastify `register`, FastAPI `include_router` and Flask `register_blueprint` with an imported router or plugin. A prefix is shown only when it is sure. A migration takes `ledger.db` to schema 66; run `ledgerful index --incremental` once. Details in `docs/breaking.md` (0889).
+
 **Breaking:** the health score of `/api/projects` no longer counts the last impact report when the working tree is clean, and counts it as unknown (40 points) when the tree has changes that no report for the current HEAD analyzed. Doctor findings count as before. Details in `docs/breaking.md` (0890).
 
 **Breaking:** `riskLevel` of a hotspot in the API is limited by the complexity of the file: below 10 it is at most `MEDIUM`, below 20 at most `HIGH`. The score and the rank are unchanged. Details in `docs/breaking.md` (0890).
