@@ -34,25 +34,19 @@ pub(crate) fn summarize(output: &str) -> String {
         used += sizes[tail];
     }
 
-    let report_end = |start: usize| {
+    // Whatever the end holds: it can name the failure again without its reason.
+    let mut kept: Vec<(usize, usize)> = vec![(0, head)];
+    if let Some(start) = first_report(&lines).filter(|start| *start < tail) {
         let mut end = start;
         let mut used = 0;
         while end < tail && used + sizes[end] <= REASON_CHARS {
             used += sizes[end];
             end += 1;
         }
-        end
-    };
-    let mut kept: Vec<(usize, usize)> = vec![(0, head)];
-    if !lines[tail..].iter().any(|line| tells_why(line)) {
-        // A report that begins in the first lines goes on behind them.
-        if let Some(start) = lines[..head].iter().rposition(|line| tells_why(line)) {
-            head = head.max(report_end(start));
-            kept[0].1 = head;
-        }
-        if let Some(found) = lines[head..tail].iter().position(|line| tells_why(line)) {
-            let start = head + found;
-            kept.push((start, report_end(start)));
+        if start < head {
+            kept[0].1 = head.max(end);
+        } else {
+            kept.push((start, end));
         }
     }
     kept.push((tail, lines.len()));
@@ -79,15 +73,25 @@ fn clip(line: &str) -> String {
     format!("{start} ... {end}")
 }
 
+/// The line that begins the first report of a failure. A line that only holds
+/// a word of one can be of a test that passes; it counts when no line begins
+/// a report.
+fn first_report(lines: &[String]) -> Option<usize> {
+    let holds_word =
+        |line: &String| line.contains("panicked at") || line.contains("AssertionError");
+    lines
+        .iter()
+        .position(|line| begins_report(line))
+        .or_else(|| lines.iter().position(holds_word))
+}
+
 /// A line that begins the report of a failure in a runner Ledgerful plans.
-fn tells_why(line: &str) -> bool {
+fn begins_report(line: &str) -> bool {
     let line = line.trim_start();
     ["--- FAIL", "FAIL ", "E   ", "failures:", "✖ failing tests"]
         .iter()
         .any(|start| line.starts_with(start))
         || (line.starts_with("● ") && !line.starts_with("● Console"))
-        || line.contains("panicked at")
-        || line.contains("AssertionError")
         || is_go_compile_error(line)
 }
 
@@ -191,6 +195,30 @@ mod tests {
                 &["--- FAIL: TestShips", "a_test.go:8: got 499, want 0"],
             );
         }
+    }
+
+    #[test]
+    fn a_report_before_the_end_is_kept_whatever_the_end_names() {
+        // The end of cargo's output names the failures again.
+        let cargo = format!(
+            "{}\nfailures:\n\n---- ships stdout ----\nthread 'ships' panicked at src/lib.rs:5:9:\n\
+             assertion `left == right` failed\n{}\nfailures:\n    ships\n\ntest result: FAILED.\n",
+            passing("test", 40),
+            "    Item { id: 7, price: 499 },\n".repeat(200)
+        );
+        assert_keeps(
+            &cargo,
+            &["src/lib.rs:5:9", "`left == right` failed", "test result"],
+        );
+
+        // Words of a failure in lines of tests that pass, before and behind it.
+        let go = format!(
+            "{word}{}--- FAIL: TestShips (0.00s)\n    a_test.go:8: got 499, want 0\nFAIL\n{}{word}",
+            passing("=== RUN", 100),
+            passing("ok  \texample.com/pkg", 200),
+            word = "--- PASS: TestAssertionError (0.00s)\n"
+        );
+        assert_keeps(&go, &["a_test.go:8: got 499, want 0"]);
     }
 
     #[test]

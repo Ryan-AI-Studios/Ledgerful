@@ -1557,7 +1557,7 @@ When a cap cuts hop 1, the first honesty note about it ends with
 `; N of M callers of edited or uncompared symbols shown` (M counts callers, not
 edges). `change-context` also lists the files with such a hop-1 call first in
 `agentSummary.mustTouchSample` and in the `blast` entries of `readSet`. Inside
-each group, files with a sure link (`SCIP_BOUND` or `RESOLVED`) come before the
+each group, files whose strongest link is sure (`SCIP_BOUND` or `RESOLVED`) come before the
 others, then lower hops, then the order is by path. A `blast` entry with a
 known link says why in `readSet[].why` (see `docs/agent-output-contract.md`).
 `mustTouchFiles`, `mustTouchSymbols` and `edges` stay sorted as before.

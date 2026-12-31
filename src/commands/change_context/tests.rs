@@ -1544,6 +1544,7 @@ fn make_flow_entry(i: usize) -> crate::impact::enrichment::affected_flows::Affec
     AffectedFlowEntry {
         method: "GET".into(),
         path_pattern: format!("/p{i:02}"),
+        mount_prefix: None,
         handler_symbol_name: Some(format!("h{i:02}")),
         handler_file: Some(format!("src/h{i:02}.rs")),
         framework: "Axum".into(),

@@ -125,6 +125,47 @@ fn an_express_router_of_another_file_has_its_prefix__slow() {
 
 #[test]
 #[allow(non_snake_case)]
+fn change_reports_show_the_prefix_of_the_mount__slow() {
+    let router = "const router = require('express').Router();\n\
+         function createOrder(req, res) {\n  res.end();\n}\n\
+         function cancelOrder(req, res) {\n  res.end();\n}\n\
+         router.post('/', createOrder);\n\
+         router.delete('/', cancelOrder);\n\
+         module.exports = router;\n";
+    let (_tmp, root) = indexed(&[
+        (
+            "app.js",
+            "const express = require('express');\n\
+             const orders = require('./routes/orders');\n\
+             const app = express();\n\
+             app.use('/orders', orders);\n",
+        ),
+        ("routes/orders.js", router),
+    ]);
+    let edited = router
+        .replacen("res.end()", "res.end('new')", 1)
+        .replace("router.delete('/', cancelOrder);\n", "");
+    write(&root, "routes/orders.js", &edited);
+
+    let report: Value =
+        serde_json::from_str(&ledgerful(&root, &["change-context", "--json"])).unwrap();
+    let flows = report["affectedFlows"]["flows"].as_array().unwrap();
+    assert!(!flows.is_empty(), "{report:#}");
+    for flow in flows {
+        assert_eq!(flow["pathPattern"], "/", "{report:#}");
+        assert_eq!(flow["mountPrefix"], "/orders", "{report:#}");
+    }
+    let reasons = report["riskReasons"].to_string();
+    for reason in [
+        "Public API route change: POST /orders/",
+        "Public API removal: DELETE /orders/",
+    ] {
+        assert!(reasons.contains(reason), "{reason}: {report:#}");
+    }
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn a_fastify_plugin_of_another_file_has_its_prefix__slow() {
     Project {
         app_path: "app.js",

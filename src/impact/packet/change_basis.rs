@@ -164,6 +164,8 @@ pub struct SurfaceChanges {
 pub struct RouteChange {
     pub method: String,
     pub path_pattern: String,
+    /// The prefix that the file itself gives the route.
+    pub own_prefix: Option<String>,
     pub removed: bool,
     /// No route of this method and path was there before.
     pub added: bool,

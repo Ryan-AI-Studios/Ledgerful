@@ -3516,6 +3516,35 @@ async fn test_compliance_signatures_name_the_signer_key__slow() {
     handle.abort();
 }
 
+/// With a configuration that cannot be read nobody can say what is pinned.
+#[tokio::test]
+#[allow(non_snake_case)]
+async fn test_compliance_signatures_with_a_broken_configuration__slow() {
+    let guard = temp_layout();
+    let layout = guard.layout();
+    let key = "ab".repeat(32);
+    layout.ensure_state_dir().unwrap();
+    seed_ledger_entry_with_ts(
+        &layout,
+        "tx-signer-broken",
+        "summary",
+        "reason",
+        "2026-06-20T14:00:00Z",
+        Some("00"),
+        Some(&key),
+    );
+    let config = layout.config_file();
+    let (url, token, handle) = spawn_server(layout).await;
+    std::fs::write(config, "[intent\n").unwrap();
+    let sigs = fetch_compliance_signatures(&url, &token).await;
+    assert_eq!(
+        sigs[0]["signerFingerprint"].as_str(),
+        Some("abababababababab")
+    );
+    assert_eq!(sigs[0]["signerKnown"], serde_json::Value::Null);
+    handle.abort();
+}
+
 /// Empty state (no DB): `summary` is the zero/null payload and `signatures`
 /// is `[]`. Must be HTTP 200, not an error.
 #[tokio::test]

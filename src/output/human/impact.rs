@@ -202,7 +202,13 @@ pub fn print_impact_summary_with_full(packet: &ImpactPacket, full: bool) {
                 let handler = flow.handler_symbol_name.as_deref().unwrap_or("-");
                 println!(
                     "  - {} {}  [{}]  ({})",
-                    flow.method, flow.path_pattern, flow.framework, handler
+                    flow.method,
+                    crate::impact::packet::route_address(
+                        flow.mount_prefix.as_deref(),
+                        &flow.path_pattern
+                    ),
+                    flow.framework,
+                    handler
                 );
             }
             if let Some(line) =

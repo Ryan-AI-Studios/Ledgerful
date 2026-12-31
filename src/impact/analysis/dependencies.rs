@@ -2,8 +2,8 @@ use crate::config::model::Config;
 use crate::impact::analysis::ImpactProvider;
 use crate::impact::enrichment::removed_callers::REMOVED_EVIDENCE;
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, Callee, ChangedFile, ImpactPacket, ReasonRole, RiskImpact, RiskReason,
-    StructuralCoupling,
+    ApiRoute, BlastEdge, BlastRadius, Callee, ChangedFile, ImpactPacket, ReasonRole, RiskImpact,
+    RiskReason, RouteChange, StructuralCoupling, route_address,
 };
 use crate::impact::path_class::normalize_path;
 use crate::impact::temporal::TouchedPaths;
@@ -285,7 +285,8 @@ impl ImpactProvider for DependencyImpactProvider {
                             };
                             let text = format!(
                                 "Public API {what}: {} {}",
-                                route.method, route.path_pattern
+                                route.method,
+                                address_of(route, &change.api_routes)
                             );
                             let reason = if route.added {
                                 RiskReason::low(text)
@@ -304,10 +305,9 @@ impl ImpactProvider for DependencyImpactProvider {
                 None => {
                     for route in &change.api_routes {
                         let text = format!(
-                            "Public API route change: {} {}{}",
+                            "Public API route change: {} {}",
                             route.method,
-                            route.mount_prefix.as_deref().unwrap_or(""),
-                            route.path_pattern
+                            route_address(route.mount_prefix.as_deref(), &route.path_pattern)
                         );
                         reasons.push(
                             surface_of(change, text)
@@ -349,6 +349,26 @@ impl ImpactProvider for DependencyImpactProvider {
 
         Ok(RiskImpact { reasons })
     }
+}
+
+/// The address of a compared route. The mount can stand in another file: it is
+/// taken from the indexed route of this file with the same method and path, when
+/// there is one prefix only and it ends with the prefix of the file itself. A
+/// route that is not in the index has the prefix of the file itself.
+fn address_of(route: &RouteChange, indexed: &[ApiRoute]) -> String {
+    let own = route.own_prefix.as_deref().unwrap_or("");
+    let mut prefixes = indexed
+        .iter()
+        .filter(|row| row.method == route.method && row.path_pattern == route.path_pattern)
+        .map(|row| row.mount_prefix.as_deref().unwrap_or(""));
+    let prefix = prefixes
+        .next()
+        .filter(|first| first.ends_with(own) && prefixes.all(|other| other == *first))
+        .unwrap_or(own);
+    route_address(
+        Some(prefix).filter(|prefix| !prefix.is_empty()),
+        &route.path_pattern,
+    )
 }
 
 /// A route or model of a file that was not compared: new in a new file, else

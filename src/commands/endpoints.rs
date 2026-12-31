@@ -1,4 +1,5 @@
 use crate::commands::helpers::get_layout;
+use crate::impact::packet::join_mount;
 use crate::index::route_identity::{RouteKey, RouteRef, route_keys};
 use crate::output::table::Table;
 use crate::state::storage::StorageManager;
@@ -508,19 +509,6 @@ fn print_endpoints_omit_footer(omitted: usize) {
 
 fn slash_normalize(path: &str) -> String {
     path.replace('\\', "/")
-}
-
-pub(crate) fn join_mount(prefix: &str, path: &str) -> String {
-    // Flask and FastAPI mount an empty path at the prefix itself (0882).
-    if path.is_empty() {
-        return prefix.to_string();
-    }
-    let prefix = prefix.trim_end_matches('/');
-    if path.starts_with('/') {
-        format!("{prefix}{path}")
-    } else {
-        format!("{prefix}/{path}")
-    }
 }
 
 /// One `api_routes` row used to attach a public mount to security output.

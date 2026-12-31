@@ -1,5 +1,5 @@
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, surface_changes};
-use crate::impact::packet::{ApiRoute, ImpactPacket};
+use crate::impact::packet::{ApiRoute, ImpactPacket, route_address};
 use miette::{IntoDiagnostic, Result};
 use tracing::debug;
 
@@ -77,7 +77,8 @@ impl EnrichmentProvider for ApiProvider {
                 if changed_file.status == "Deleted" && !compared {
                     removals.push(format!(
                         "Public API removal: {} {}",
-                        route.method, route.path_pattern
+                        route.method,
+                        route_address(route.mount_prefix.as_deref(), &route.path_pattern)
                     ));
                 }
 
