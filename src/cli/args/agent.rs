@@ -51,7 +51,7 @@ pub struct ScanArgs {
     /// Impact presentation mode. Requires `--impact`. Currently `docs` only.
     #[arg(long, value_enum, value_name = "MODE")]
     pub mode: Option<ScanImpactMode>,
-    /// Expand remaining temporal couplings in docs-mode human output (default: collapsed).
+    /// List all risk reasons, and in docs mode the remaining temporal couplings, in human output (default: collapsed).
     #[arg(long)]
     pub full: bool,
     /// Overall analysis wall-clock seconds for `--impact` (not the history-walk

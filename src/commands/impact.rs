@@ -603,6 +603,7 @@ pub fn build_prospective_snapshot(
 pub fn execute_impact_human(
     packet: &crate::impact::packet::ImpactPacket,
     summary: bool,
+    full: bool,
     base_ref_mode: bool,
     report_write_outcome: ImpactReportWriteOutcome,
 ) -> Result<()> {
@@ -641,7 +642,7 @@ pub fn execute_impact_human(
     if summary {
         crate::output::human::print_impact_brief(packet);
     } else {
-        crate::output::human::print_impact_summary(packet);
+        crate::output::human::print_impact_summary_with_full(packet, full);
     }
 
     if report_was_durable(report_write_outcome) {

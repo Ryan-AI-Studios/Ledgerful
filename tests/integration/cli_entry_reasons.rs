@@ -87,3 +87,30 @@ fn entry_points_and_handlers_show_in_json_and_text__slow() {
     assert!(!listed.is_empty(), "{text}");
     assert_eq!(listed, reasons[..listed.len()], "{text}");
 }
+
+/// The text cuts a long list and counts the rest; `--full` prints it whole.
+#[test]
+#[allow(non_snake_case)]
+fn full_lists_every_reason__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    let functions = |value: u32| -> String {
+        (0..12)
+            .map(|n| format!("pub fn f{n:02}() -> u32 {{\n    {value}\n}}\n"))
+            .collect()
+    };
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(root, "src/lib.rs", &functions(1));
+    git_add_and_commit(root, "initial");
+    write(root, "src/lib.rs", &functions(2));
+
+    let count = |text: &str| text.matches("- Public symbol modified: f").count();
+    let short = ledgerful(root, &["scan", "--impact"]);
+    assert_eq!(count(&short), 8, "{short}");
+    assert!(short.contains("and 4 more (--json lists all)"), "{short}");
+    let full = ledgerful(root, &["scan", "--impact", "--full"]);
+    assert_eq!(count(&full), 12, "{full}");
+    assert!(!full.contains("more (--json lists all)"), "{full}");
+}
