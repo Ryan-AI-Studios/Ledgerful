@@ -129,6 +129,48 @@ fn an_inline_handler_is_affected_by_what_it_calls__slow() {
     }
 }
 
+/// 0884: an index from before reads the routes of unchanged scripts again.
+#[test]
+#[allow(non_snake_case)]
+fn an_older_index_reads_the_script_routes_again__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    let root = root.as_path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    write(
+        root,
+        "src/server.js",
+        "const express = require(\"express\");\nconst app = express();\n\
+         const users = express.Router();\nfunction list(req, res) {}\n\
+         users.get(\"/list\", list);\napp.use(\"/users\", users);\n",
+    );
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index", "--analyze-graph"]);
+
+    // Rows as an older reader left them. Their number and time stay, so
+    // nothing but the old marker asks for another read.
+    rusqlite::Connection::open(root.join(".ledgerful").join("state").join("ledger.db"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE api_routes SET path_pattern = '/old', mount_prefix = NULL; \
+             UPDATE index_metadata SET value = '15' WHERE key = 'script_facts';",
+        )
+        .unwrap();
+    ledgerful(root, &["index", "--incremental"]);
+    let endpoints = json(root, &["endpoints", "--json"]);
+    assert_eq!(
+        sorted(&endpoints["results"], "path"),
+        ["/list"],
+        "{endpoints}"
+    );
+    assert_eq!(
+        endpoints["results"][0]["mountPrefix"], "/users",
+        "{endpoints}"
+    );
+}
+
 /// Both surfaces list [`AFFECTED`], so not the routes that call `other`.
 fn assert_affected(root: &Path, evidence: &str) {
     let context = json(root, &["change-context", "--json", "--detail", "standard"]);

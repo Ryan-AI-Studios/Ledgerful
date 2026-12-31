@@ -109,7 +109,8 @@ fn route_handlers(path: &Path, content: &str) -> HashMap<String, String> {
     let routes = crate::index::languages::extract_routes(path, content, &[]);
     let mut handlers = HashMap::new();
     for route in routes.unwrap_or_default() {
-        if !route.is_dynamic {
+        // A handler that the call names by itself, not as `a.name` (0884).
+        if route.arguments.contains(&route.handler_name) {
             handlers
                 .entry(route.handler_name)
                 .or_insert_with(|| format!("{} {}", route.method, route.path_pattern));

@@ -9,6 +9,7 @@ mod macro_calls;
 pub mod models;
 pub mod observability;
 pub(crate) mod reexports;
+mod route_mounts;
 pub mod routes;
 pub mod symbols;
 mod test_twins;

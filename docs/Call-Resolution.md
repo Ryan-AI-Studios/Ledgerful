@@ -1630,7 +1630,8 @@ impl file, registration file, and optionally blast **`edges`** — never bare
 `must_touch_*` name sets). `endpoints --changed` uses the **same match library**
 with an **uncapped** key set (report payloads still cap sample `flows` at 20).
 
-A route is method, path, framework and registration file (0858), for both
+A route is method, path with its mount prefix (0882), framework and
+registration file (0858), for both
 `endpoints` and `affectedFlows`: `GET /health` of two services is two routes. A
 script compiled from a TypeScript file is listed under that file when both
 register the route, their names differ only in the extension, and the script is

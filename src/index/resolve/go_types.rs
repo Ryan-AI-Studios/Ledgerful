@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 
 /// Raise when Go files of an older index must be read again.
 pub(crate) const GO_FACTS_KEY: &str = "go_facts";
-pub(crate) const GO_FACTS: &str = "2";
+pub(crate) const GO_FACTS: &str = "3";
 
 /// How far a type, a value or an embedding is followed.
 const DEPTH: usize = 32;

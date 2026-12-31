@@ -94,7 +94,7 @@ Understand the "blast radius" of any change before it is committed.
         (0857). Surfaces: impact, change-context, `scan --pr`, and
         `endpoints --changed` (shared match library; report samples cap at 20,
         filter keys uncapped). Services with the same route each keep theirs: a
-        route is method, path, framework and registration file, and a compiled
+        route is method, path with its mount prefix, framework and registration file, and a compiled
         script counts with its TypeScript source (0858). Frameworks: Axum/Actix/Rocket, Gin/`net/http`,
         Express/Fastify, FastAPI/Flask — **route map, not** CRG call-chain traces.
 *   **Knowledge Graph (KG)**: CozoDB-backed graph of structural and semantic links with Datalog reachability queries.
@@ -102,6 +102,57 @@ Understand the "blast radius" of any change before it is committed.
 *   **Graph interchange**: `graph export` writes the Cozo knowledge graph as GraphML or Cypher. This is not `ledger graph`.
 *   **Graph path**: `graph path --from ID --to ID` prints the directed fewest-hop chain on stored edges. This is not `ledger graph`.
 *   **Symbol ids**: a symbol's node id is `urn:ledgerful:symbol:<file>::<qualified name>`. `graph path`, `graph export --entity` and `viz --entity` also take a plain name when exactly one symbol has it, and otherwise list the candidates.
+
+### Which Flask and FastAPI routes are read (0882)
+
+The routes are read from the syntax of each Python file, one file at a time. A route is a decorator `@object.call(..)` on a function or method. These forms are read:
+
+- **The object** is a plain name that the file makes with `Flask(..)`, `Blueprint(..)`, `FastAPI(..)` or `APIRouter(..)` (also `flask.Flask(..)`, `fastapi.APIRouter(..)`), or a parameter with one of these types. The names `app`, `router`, `api_router`, `bp` and `blueprint` also count when the file does not say what they are: the framework is then the one of the two that the file imports, and with neither or both, `.route` is Flask and the rest FastAPI.
+- **The call** is `route`, `get`, `post`, `put`, `delete` or `patch` for Flask, and `get`, `post`, `put`, `delete`, `patch`, `head`, `options`, `trace` or `api_route` for FastAPI. There is one row for each method and each decorator. `methods=` of `route` and `api_route` is a list, tuple or set of strings; without it the method is GET.
+- **The path** is the first argument, `rule=` (Flask) or `path=` (FastAPI), written as one string, also a raw string, but not an f-string and not one with a `\` escape.
+- **The mount prefix** is `url_prefix=` of the `Blueprint`, replaced by that of `register_blueprint(.., url_prefix=..)`, or `prefix=` of the `APIRouter` with that of `include_router(.., prefix=..)` in front, also through a second router. A name that is registered or made with two different prefixes, or with a prefix that is not a string, gets none. So does a blueprint that is registered on a blueprint, a name that the file also binds to something else, such as a parameter, and every blueprint (or router) of a file that registers one through such a name, for example a loop variable.
+
+Other forms are not read, and their routes are missing or have no prefix. Examples: `add_url_rule`, `add_api_route`, `websocket`, class based views, an object that is an attribute (`self.app.get`), a path that is built (`PREFIX + "/x"`), and routers of other files. The prefix is what this file says: another file can add to it. A route with a prefix has `mountProvenance` `nest`, one without has `unknown`.
+
+### Which Axum routes are read (0881)
+
+The routes are read from the syntax of each Rust file, one file at a time. These forms are read:
+
+- `.route("/path", ..)` with the path written as a string, also a raw string, but not one with a `\` escape.
+- A method router that starts with `get`, `post`, `put`, `delete`, `patch`, `options`, `head`, `trace` or `any`, written as `get(..)`, `routing::get(..)` or `axum::routing::get(..)`, and every such method that follows it (`get(list).post(create)`). Each is one route with its own handler. `any` is listed as `ANY`. `layer`, `route_layer`, `with_state` and `fallback` add no route.
+- The handler is a name or a path, also with type arguments (`list::<S>`). A closure or another expression is listed as `unknown`.
+- `get_service(..)` and the like: a route of that method, handler `unknown`.
+- `on(MethodFilter::GET, handler)` with one constant of the methods above.
+- Actix `.route("/path", web::get().to(handler))`, listed as `Actix`.
+
+The mount prefix is set when the same file says it: a router in a `let` variable or written inside the `nest` call, or one that a free function of the file returns, also in `Ok(..)`, when every use of that function (test code aside) is a plain call such as `users()` and leads to the same place. A function that is called through a path (`admin::routes()` of an inline module, `self::routes()`) or given away as a value gives no prefix. Nested prefixes add up. A router with two different places, or a place that the file does not say, has no prefix.
+
+Other forms are not read, and their routes are missing or have no prefix. Examples: routers of other files (`.nest("/x", api::router())`), `merge` of method routers, a method router in a variable, a path in a constant or `format!`, a renamed import (`get as g`), `MethodFilter` expressions, `CONNECT`, a router from `let (a, b) = ..`, and macros that register routes.
+
+### Which Express and Fastify routes are read (0884)
+
+The routes are read from the syntax of each JavaScript and TypeScript file, one file at a time, in CommonJS and in modules. These forms are read:
+
+- **The object** is a name that the file makes with `express()`, `express.Router(..)`, `Router(..)` or `new Router(..)` of the package `express`, or with the function of the package `fastify` (`Fastify(..)`, `require("fastify")(..)`, also with `await`, also after `.withTypeProvider<..>()`). The function can come by `import` or `require`, destructured or renamed. Also: a parameter or variable with the type `FastifyInstance`, or `Express`, `Application`, `Router` or `IRouter` of `express`; the first parameter of a function with a type `FastifyPlugin..` of `fastify`; and the first parameter of a function that `register` of a Fastify object of the file gets. The names `app`, `router` and `fastify` also count when the file does not say what they are (`app` and `router` are Fastify when the file imports `fastify` and not `express`, else Express), and `server` in such a Fastify file. A name that the file gets from another package, such as an app of `hono` or an `axios` client, is no app.
+- **The call** is `get`, `post`, `put`, `delete`, `patch`, `head`, `options` or `all` (listed as `ANY`) with a path and at least one handler, also one after the other (`app.get(..).post(..)`). For Express also `object.route(path)` followed by a chain of these. For Fastify also `route({ method, url, handler })`, with `method` as one string or an array and `url` or `path`, and a `handler` in the options of `get(path, { handler })`.
+- **The path** is a string, or a template without `${..}`, without a `\` escape, that starts with `/` or is `*`; under a Fastify prefix it can also be empty. It can be an array of strings, with one row each.
+- **The handler** is the last argument, or the last element when that is an array. A name is itself, unless the file gives it an object or array (`anonymous`), `a.b` and `a.b.bind(a)` are `b`. A function written in place, and anything else such as `wrap(list)`, is `anonymous`.
+- **The mount prefix** is what the same file says: `x.use("/p", .., router)` for a router that the file makes, and `register(plugin, { prefix: "/p" })` for a plugin that is a function of the file or written in place, also through several. There is none when two places give different prefixes, or when a place is no string, such as `use(base, router)`.
+
+Other forms are not read, and their routes are missing or have no prefix. Examples: an object that is an attribute (`this.app.get`), the prefix of a router that a function returns (`app.use("/p", make())`), a path that is a name or is built, routers and plugins of other files, `autoload`, `express-promise-router` and the like, and other frameworks such as NestJS, Next, Koa and Hono. The prefix is what this file says: another file can add to it. A route with a prefix has `mountProvenance` `nest`, one without has `unknown`.
+
+### Which Gin and `net/http` routes are read (0883)
+
+The routes are read from the syntax of each Go file, one file at a time. These forms are read:
+
+- **A Gin object** is a name that the file makes with `gin.Default()` or `gin.New()`, or with `x.Group("/p", ..)` of a Gin object; or a parameter, a package variable or a field of a struct of the same file with the type `*gin.Engine`, `*gin.RouterGroup`, `gin.IRouter` or `gin.IRoutes`. A field is read one step deep (`s.router`). The package can be imported under another name. The names `r`, `router`, `engine` and `g` also count in a file that imports Gin and none of the other routers below, when the file does not say what they are.
+- **A Gin call** is `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`, `OPTIONS`, `Any` (ANY), `Handle("GET", path, ..)` with the method written as a string, or `Match([]string{..}, path, ..)` with strings, one row for each method. Also in a chain (`r.GET(..).POST(..)`) and on a `Group` or `Use` call (`r.Group("/v1").Use(auth).GET(..)`). The handler is the last argument, the ones before it are middleware. A call with only a path gives no row.
+- **A `net/http` call** is `HandleFunc` or `Handle` with a pattern and a handler, on `http`, on `http.DefaultServeMux`, on a name made with `http.NewServeMux()`, or on a parameter, package variable or field of type `*http.ServeMux` or `http.ServeMux`. On another name or `x.name` only when the file imports `net/http` and none of `github.com/gorilla/mux`, `github.com/go-chi/chi`, `github.com/labstack/echo`, `github.com/julienschmidt/httprouter` and `github.com/gofiber/fiber`, the file does not say that it is something else, the pattern has a `/`, and nothing is called on the result.
+- **The handler** is a name or `x.Name`, or a function written in place (`<func_literal>`). `http.HandlerFunc(f)` is `f`, and `gin.WrapF(f)` is `f`. Of another call around a `net/http` handler, it is the one argument, also through several calls, that is `http.HandlerFunc(f)` or a function of the file with the parameters `(http.ResponseWriter, *http.Request)`. Otherwise it is `<unknown>`, as is `handlers...`.
+- **The path or pattern** is one string, `"..."` without a `\` escape or a raw string.
+- **The mount prefix** of a Gin route comes from the `Group` calls in the same function, joined as Gin joins them. A function of the file that takes a `*gin.RouterGroup`, `gin.IRouter` or `gin.IRoutes` gets a prefix when every call of it in the file gives the same one. A name with two different values, a `Group` whose path is not a string, a chain of more than 32 groups and a function that is also passed as a value give no prefix. So do methods, function literals and fields of these three types, since no call gives them one. `BasePath` is not read.
+
+Other forms are not read, and their routes are missing or have no prefix. Examples: `Static*`, `http.StripPrefix` as a prefix, a path that is built, a group given to a function of another file or to a method, and the routers named above. The prefix is what this file says: another file can add to it. A route with a prefix has `mountProvenance` `nest`, one without has `unknown`.
 
 ### What the risk levels mean (0819)
 

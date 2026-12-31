@@ -1912,8 +1912,11 @@ fn hard_deadline_forbidden_policy_does_not_expand_for_creds() {
 
 /// Run every completion entry point against `local_url` with OpenRouter
 /// configured, and return the explanations. The cloud must see nothing.
-fn failures_that_stay_local(local_url: &str) -> Vec<String> {
+/// The address is made after the cloud listens: a port that was only just
+/// freed could be given to the cloud.
+fn failures_that_stay_local(local_url: impl FnOnce() -> String) -> Vec<String> {
     let cloud = MockServer::start();
+    let local_url = &local_url();
     let requests = cloud.mock(|when, then| {
         when.any_request();
         then.status(200)
@@ -1964,7 +1967,7 @@ fn failures_that_stay_local(local_url: &str) -> Vec<String> {
 #[serial_test::serial(env)]
 fn refused_connection_sends_nothing_to_the_cloud() {
     let _iso = isolate_cloud_env();
-    let errors = failures_that_stay_local(&refused_local_url());
+    let errors = failures_that_stay_local(refused_local_url);
     for error in &errors {
         assert!(error.contains("unreachable"), "{error}");
     }
@@ -1980,7 +1983,7 @@ fn local_http_500_sends_nothing_to_the_cloud() {
             .path("/v1/chat/completions");
         then.status(500).body("boom");
     });
-    let errors = failures_that_stay_local(&local.base_url());
+    let errors = failures_that_stay_local(|| local.base_url());
     assert_eq!(requests.calls(), 3);
     for error in &errors {
         assert!(error.contains("returned 500"), "{error}");
@@ -1996,7 +1999,7 @@ fn local_http_500_sends_nothing_to_the_cloud() {
 #[serial_test::serial(env)]
 fn refused_local_origin_sends_nothing_to_the_cloud() {
     let _iso = isolate_cloud_env();
-    failures_that_stay_local("http://192.0.2.10:9000");
+    failures_that_stay_local(|| "http://192.0.2.10:9000".to_string());
 }
 
 /// A cloud `--backend` and a machine set to cloud still reach the cloud, and

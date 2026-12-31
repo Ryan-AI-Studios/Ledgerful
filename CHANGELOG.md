@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** Gin and `net/http` routes are read from the syntax of the file. The handler of a Gin route is its last argument, not a middleware before it, `Handle`, `Match` and groups with their prefixes are read, and a route that cannot be told is no longer guessed. The next `ledgerful index --incremental` reads the Go files again. Details in `docs/breaking.md` (0883).
+
+**Breaking:** Express and Fastify routes are read from the syntax of each file. New rows: `app.route("/x").get(a).post(b)`, `all`, `head`, `options`, `Router()` objects under any name, Fastify `route({ method, url, handler })`, and the mount prefix of `use` and `register`. Rows are gone where the file says the object is something else, such as a `hono` app, or where the path is a name. The handler of `users.list` is `list`, not `anonymous`. Run `ledgerful index --incremental` to read the scripts again. Details in `docs/breaking.md` (0884).
+
+**Breaking:** Axum routes are now read from the syntax, not the text. `.route("/x", get(list).post(create))` gives GET `list` and POST `create`; before, it could name the wrong handler, miss a method or list one that does not exist. Routers written inside `nest`, or returned by a function that its own file calls by its plain name, now have their mount prefix, and an Actix `web::get().to(h)` route is listed as `Actix`, not `Axum`. The next `ledgerful index --incremental` reads the Rust files again. Details in `docs/breaking.md` (0881).
+
+**Breaking:** Flask and FastAPI routes are read from the syntax of the file. Single quotes, decorators over several lines, several methods, Blueprint and router prefixes and objects of any name are now read, a Flask `app.get` is `flask`, and a route that cannot be told is no longer guessed. The next `ledgerful index --incremental` reads the Python files again. Details in `docs/breaking.md` (0882).
+
 ## [0.2.28] - 2026-12-31
 
 **Breaking:** a Go function that is written once for each system, such as `Open` in `open_unix.go` and `open_windows.go`, now has a link from each caller in another file to each version. Before, such a call was `AMBIGUOUS`, so a changed version named no caller. More callers can raise `riskLevel`. The next `ledgerful index` rebuilds the call graph. Details in `docs/breaking.md` (0880).
