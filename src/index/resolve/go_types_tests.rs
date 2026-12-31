@@ -634,6 +634,89 @@ func own(r *Repo)   { r.Close() }
 }
 
 #[test]
+fn constants_have_their_types() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "kind/kind.go",
+            "package kind\ntype Kind int\nfunc (Kind) Say() {}\nconst Far Kind = 9\n",
+        ),
+        (
+            "app/a.go",
+            r#"package main
+
+import "ex.com/m/kind"
+
+type (
+	Kind  int
+	Other int
+)
+
+func (Kind) Say()  {}
+func (Other) Say() {}
+
+const Single Kind = 1
+
+const (
+	A Kind = iota
+	B
+	// C and D
+	C, D Other = 1, 2
+	E, F
+	G = Kind(3)
+	H
+	N = 5
+	O
+)
+
+func ofThePackage() {
+	Single.Say()
+	A.Say()
+	B.Say()
+	D.Say()
+	F.Say()
+	G.Say()
+	H.Say()
+	kind.Far.Say()
+	N.Say()
+	O.Say()
+}
+
+func local() {
+	const (
+		X, Y Other = iota, 1
+		Z, V
+	)
+	const W = Kind(1)
+	X.Say()
+	V.Say()
+	W.Say()
+}
+"#,
+        ),
+    ];
+    let own = "app/a.go:Kind.Say";
+    let other = "app/a.go:Other.Say";
+    assert_eq!(
+        targets(project, "app/a.go", "ofThePackage"),
+        [
+            own,
+            own,
+            own,
+            other,
+            other,
+            own,
+            own,
+            "kind/kind.go:Kind.Say",
+            // A plain number has no known type.
+            "AMBIGUOUS Say",
+            "AMBIGUOUS Say",
+        ]
+    );
+    assert_eq!(targets(project, "app/a.go", "local"), [other, other, own]);
+}
+
+#[test]
 fn test_types_and_dot_imports() {
     let project: &[File] = &[
         MODULE,

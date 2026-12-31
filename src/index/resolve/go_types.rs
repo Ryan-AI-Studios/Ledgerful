@@ -465,9 +465,9 @@ impl<'a> Lookup<'_, 'a> {
         }
     }
 
-    /// A name of the package: a variable, a function or a type.
+    /// A name of the package: a variable, a constant, a function or a type.
     fn package_name(&self, name: &str, folder: &str, from: &str, depth: usize) -> Value {
-        let variables = self.named_rows(name, &["Variable"], folder, from);
+        let variables = self.named_rows(name, &["Variable", "Constant"], folder, from);
         if !variables.is_empty() {
             let mut found =
                 variables.iter().map(

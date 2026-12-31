@@ -4,7 +4,7 @@
 
 use super::common::node_text;
 use super::names::{GoImport, GoNames};
-use super::receivers::{Declarations, Receivers};
+use super::receivers::{Declarations, Receivers, says_what};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -445,18 +445,20 @@ pub(crate) fn declared(root: Node, content: &str) -> HashMap<(usize, String), St
                 }
             }
             // A `var (..)` has no symbol rows.
-            "var_declaration" => {
+            "var_declaration" | "const_declaration" => {
                 let mut inside = declaration.walk();
+                let mut last = None;
                 for spec in declaration.named_children(&mut inside) {
-                    if spec.kind() != "var_spec" {
+                    if !matches!(spec.kind(), "var_spec" | "const_spec") {
                         continue;
                     }
+                    let from = says_what(spec, &mut last);
                     let receivers = Receivers {
                         names: &names,
                         declared: &none,
                         content,
                     };
-                    for (name, value) in receivers.variables(spec) {
+                    for (name, value) in receivers.variables(spec, from) {
                         add(spec, name, GoDecl::Var(value));
                     }
                 }
