@@ -38,6 +38,23 @@ struct Declaration<'t> {
     given: Given<'t>,
 }
 
+/// The spec that says the type and value of the names of `spec`: itself, or for
+/// a constant without both the one before it in its `const (..)`, which Go
+/// repeats. `last` holds that one between the calls, which come in the order of
+/// the source.
+pub(super) fn says_what<'t>(spec: Node<'t>, last: &mut Option<Node<'t>>) -> Node<'t> {
+    if spec.kind() != "const_spec" {
+        return spec;
+    }
+    if ["type", "value"]
+        .iter()
+        .any(|field| spec.child_by_field_name(field).is_some())
+    {
+        *last = Some(spec);
+    }
+    last.unwrap_or(spec)
+}
+
 /// The local declarations of a file, by name.
 #[derive(Debug, Default)]
 pub(crate) struct Declarations<'t> {
@@ -45,6 +62,8 @@ pub(crate) struct Declarations<'t> {
     by_name: HashMap<String, Vec<Declaration<'t>>>,
     /// The names that a block declares, by where it starts and ends.
     in_scope: HashSet<((usize, usize), String)>,
+    /// The last constant with a type or value.
+    constant: Option<Node<'t>>,
 }
 
 /// The named children in the field `field` of `node`.
@@ -158,13 +177,14 @@ impl<'t> Declarations<'t> {
             }
             "var_spec" | "const_spec" => {
                 let names = fields(node, "name");
-                if let Some(written) = node.child_by_field_name("type") {
+                let from = says_what(node, &mut self.constant);
+                if let Some(written) = from.child_by_field_name("type") {
                     let given = Given::Type(written, written.start_byte());
                     for name in names {
                         self.add(name, content, scope, after, given);
                     }
                 } else {
-                    for (name, given) in paired(&names, node.child_by_field_name("value")) {
+                    for (name, given) in paired(&names, from.child_by_field_name("value")) {
                         self.add(name, content, scope, after, given);
                     }
                 }
@@ -270,11 +290,12 @@ impl<'t> Receivers<'_, 't> {
         (text.len() <= TEXT_LIMIT && !text.contains(" #")).then_some(text)
     }
 
-    /// The names of a `var` of the package, each with what it holds.
-    pub(crate) fn variables(&self, spec: Node<'t>) -> Vec<(String, GoExpr)> {
+    /// The names of a `var` or `const` of the package, each with what it holds,
+    /// which the spec `from` says.
+    pub(crate) fn variables(&self, spec: Node<'t>, from: Node<'t>) -> Vec<(String, GoExpr)> {
         let names = fields(spec, "name");
-        let written = spec.child_by_field_name("type");
-        let given = paired(&names, spec.child_by_field_name("value"));
+        let written = from.child_by_field_name("type");
+        let given = paired(&names, from.child_by_field_name("value"));
         given
             .into_iter()
             .filter_map(|(name, given)| {

@@ -1243,7 +1243,9 @@ A type is a folder and a name. The call goes to the method of that type.
 with one type; a field of a struct; a result of a function or method; an element of a
 slice, array, map or channel, also from `range`, and a map key. A variable without a
 type, such as `x := store.Open()` or a package variable, has the type of what it is
-given. A pointer is the type that it points to.
+given. The same is so for a constant; one that repeats the line before it in a
+`const (..)`, as after `A Kind = iota`, has the type of that line. A pointer is the type
+that it points to.
 
 **Which method.** Go's rule of depth: a method or field of the type itself comes first,
 then those of the embedded types, level by level. A field hides a method below it, and

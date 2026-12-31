@@ -175,8 +175,6 @@ type Cache struct{}
 
 func (c *Cache) Save(id int) int { return id + 1 }
 
-type Holder struct{ S *Repo }
-
 type Loader interface {
 	Fetch(id int) int
 }
@@ -193,6 +191,7 @@ var (
 	Default = &Repo{}
 )
 "#;
+const HOLDER: &str = "package store\n\ntype Holder struct{ S *Repo }\n";
 const OTHER: &str = "package other\n\ntype Unrelated struct{}\n\nfunc (u Unrelated) Close() {}\n";
 const RECEIVERS: &str = r#"package main
 
@@ -242,6 +241,7 @@ fn a_go_method_call_follows_the_type_of_its_receiver__slow() {
     write(&root, ".git/info/exclude", "home/\n.ledgerful/\n");
     write(&root, "go.mod", GO_MOD);
     write(&root, "store/store.go", STORE);
+    write(&root, "store/holder.go", HOLDER);
     write(&root, "other/other.go", OTHER);
     write(&root, "main.go", RECEIVERS);
     git_add_and_commit(&root, "initial");
@@ -263,11 +263,11 @@ fn a_go_method_call_follows_the_type_of_its_receiver__slow() {
     };
     assert_eq!(method_links(&root), expected("Repo"));
 
-    // Only the file of the types changes: a field gets another type.
+    // Only a file without a method or a call changes: a field gets another type.
     write(
         &root,
-        "store/store.go",
-        &STORE.replace("S *Repo }", "S *Cache }"),
+        "store/holder.go",
+        &HOLDER.replace("S *Repo }", "S *Cache }"),
     );
     ledgerful(&root, &["index", "--incremental"]);
     assert_eq!(method_links(&root), expected("Cache"), "incremental");
