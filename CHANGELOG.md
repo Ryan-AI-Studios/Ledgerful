@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.28] - 2026-12-31
+
 **Breaking:** a Go function that is written once for each system, such as `Open` in `open_unix.go` and `open_windows.go`, now has a link from each caller in another file to each version. Before, such a call was `AMBIGUOUS`, so a changed version named no caller. More callers can raise `riskLevel`. The next `ledgerful index` rebuilds the call graph. Details in `docs/breaking.md` (0880).
 
 **Breaking:** a Go alias (`type A = B`) and each name of a `var (..)` block have a symbol. A change or removal of one is named in `riskReasons`, a method call follows its type, and symbol counts of a Go project change. `_` gets no symbol as a type, variable or constant. Details in `docs/breaking.md` (0879).
