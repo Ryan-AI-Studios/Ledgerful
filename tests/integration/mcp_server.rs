@@ -3585,6 +3585,26 @@ to = "ui"
             };
             assert!(healthy.get("help").is_none(), "{healthy}");
 
+            // A table that this tool does not read is gone.
+            {
+                let conn = rusqlite::Connection::open(&db).expect("open");
+                conn.execute_batch("DROP TABLE ledger_recovery_manifest;")
+                    .expect("drop");
+            }
+            {
+                let mut session = spawn_session(&root);
+                session.initialize();
+                let status =
+                    assert_structured_success(&session.call_tool("ledger_status", json!({})));
+                assert_eq!(status["pending"], healthy["pending"], "{status}");
+                assert!(
+                    status["help"]
+                        .as_str()
+                        .is_some_and(|h| h.starts_with(ADVICE)),
+                    "{status}"
+                );
+            }
+
             // One table is gone: the database opens and the read fails.
             {
                 let conn = rusqlite::Connection::open(&db).expect("open");

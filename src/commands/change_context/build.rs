@@ -12,6 +12,7 @@ use crate::impact::enrichment::change_hints::LinkCount;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
 use crate::impact::packet::{ImpactPacket, RiskLevel, RiskReason, SymbolChange, primary_changes};
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::state::damaged_database::Look;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use chrono::{DateTime, Duration, Utc};
@@ -19,6 +20,9 @@ use miette::Result;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+
+/// The next action when there is nothing to do.
+const NO_WORK: &str = "no structural work required";
 
 /// Build a change-context packet for the current layout/storage/config.
 ///
@@ -80,16 +84,19 @@ pub fn build_change_context(
 
     let mut doctor = read_doctor_section(layout);
     let (ledger, ledger_warnings) = read_ledger_section_with_warnings(layout, storage, &config);
-    let damage_advice = if ledger.pending_count.is_none() {
+    let damage_advice = crate::state::damaged_database::unreadable_ledger_table(
+        storage.get_connection(),
+        layout.state_subdir().as_std_path(),
+        if ledger.pending_count.is_none() {
+            Look::Whole
+        } else {
+            Look::FirstRow
+        },
+    )
+    .map(|(_, advice)| advice);
+    if damage_advice.is_some() || ledger.pending_count.is_none() {
         doctor.distrust();
-        crate::state::damaged_database::unreadable_ledger_table(
-            storage.get_connection(),
-            layout.state_subdir().as_std_path(),
-        )
-        .map(|(_, advice)| advice)
-    } else {
-        None
-    };
+    }
 
     let path_mode =
         crate::impact::path_class::path_mode_from_include_governance(opts.include_governance);
@@ -117,7 +124,10 @@ pub fn build_change_context(
             ledger,
             NotReadyErrorClass::Other,
         );
-        packet.analysis_warnings = ledger_warnings;
+        analysis_warnings.extend(ledger_warnings);
+        analysis_warnings.sort();
+        analysis_warnings.dedup();
+        packet.analysis_warnings = analysis_warnings;
         if let Some(advice) = damage_advice {
             packet.next_actions = vec![advice];
         }
@@ -180,6 +190,7 @@ pub fn build_change_context(
         next_actions.dedup();
     }
     if let Some(advice) = damage_advice {
+        next_actions.retain(|action| action != NO_WORK);
         next_actions.push(advice);
         next_actions.sort();
     }
@@ -1120,7 +1131,7 @@ pub(crate) fn compose_next_actions(
         actions.push(GREENFIELD_SUGGESTED_TESTS_ACTION.to_string());
     }
     if status == "empty" {
-        actions.push("no structural work required".to_string());
+        actions.push(NO_WORK.to_string());
     }
     actions.sort();
     actions.dedup();

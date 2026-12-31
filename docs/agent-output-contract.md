@@ -2248,8 +2248,10 @@ open. `activeTx` is then empty and says nothing. With file changes `status`
 stays `ready`, and `summary` says `the open transactions could not be read`.
 The saved result of `doctor` is then not reported as current: `doctor.status`
 `ok` becomes `stale`, and `doctor.readyForPublish` is `false`. The counts stay.
-For a damaged or missing ledger table, `nextActions` holds the advice for a
-damaged database. The MCP tool `change_context` gives the same advice, and
+Each run also looks at the first row of every ledger table. When one is missing
+or damaged there, the saved result of `doctor` is not reported as current either,
+and `nextActions` holds the advice for a damaged database. Only `doctor` reads
+the tables whole, so it can find damage that the other commands do not. The MCP tool `change_context` gives the same advice, and
 `ledger_status` adds it as `help` (in an error text after `help: `). Its `pending`,
 `unaudited_drift` and `unaudited_file_count` are `null` when they could not be read, and
 so is `ledger.unauditedDrift` of `session --json`.
