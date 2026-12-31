@@ -120,6 +120,8 @@ pub(crate) enum GoDecl {
     },
     /// `type A B`: `B`.
     Named(GoType),
+    /// `type A = B`: `B` (0879).
+    Alias(GoType),
     /// A function or a method, `interface` for one of an interface.
     Func {
         results: Vec<GoType>,
@@ -386,16 +388,20 @@ pub(crate) fn declared(root: Node, content: &str) -> HashMap<(usize, String), St
                     let Some(written_as) = spec.child_by_field_name("type") else {
                         continue;
                     };
-                    // `type A = B` has no symbol row.
-                    if spec.kind() != "type_spec" {
-                        continue;
-                    }
                     let parameters = type_parameters(spec, content);
                     let written = Written {
                         names: &names,
                         content,
                         parameters: &parameters,
                     };
+                    if spec.kind() == "type_alias" {
+                        let target = written.of(written_as, written_as.start_byte());
+                        add(spec, name_of(spec), GoDecl::Alias(target));
+                        continue;
+                    }
+                    if spec.kind() != "type_spec" {
+                        continue;
+                    }
                     let facts = match written_as.kind() {
                         "struct_type" => written.struct_of(written_as),
                         "interface_type" => written.interface_of(written_as),
@@ -418,13 +424,19 @@ pub(crate) fn declared(root: Node, content: &str) -> HashMap<(usize, String), St
                     }
                 }
             }
-            // A `var (..)` has no symbol rows.
             "var_declaration" => {
                 let mut inside = declaration.walk();
-                for spec in declaration.named_children(&mut inside) {
-                    if spec.kind() != "var_spec" {
-                        continue;
+                let mut specs: Vec<Node> = Vec::new();
+                for child in declaration.named_children(&mut inside) {
+                    // `var ( .. )` holds its specs in a list.
+                    if child.kind() == "var_spec_list" {
+                        let mut listed = child.walk();
+                        specs.extend(child.named_children(&mut listed));
+                    } else {
+                        specs.push(child);
                     }
+                }
+                for spec in specs.into_iter().filter(|spec| spec.kind() == "var_spec") {
                     let receivers = Receivers {
                         names: &names,
                         declared: &none,

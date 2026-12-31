@@ -383,11 +383,164 @@ fn an_unknown_type_is_matched_by_name_and_an_interface_gives_way() {
     let put = "app/types.go:Box.Put";
     assert_eq!(found("generics"), ["app/types.go:Box.Item", HELLO, put]);
     assert_eq!(targets(PROJECT, "app/types.go", "Put"), [HELLO]);
-    // An alias has no symbol row.
+    // An alias is its target, which has no `Talk`.
+    assert_eq!(found("aliased"), [BASE, "UNRESOLVED Talk"]);
+}
+
+/// Two types have `Run` and `Stop`, so a call of an unknown type is
+/// `AMBIGUOUS`, and one of a type from outside `UNRESOLVED`.
+const ALIASES: File = (
+    "app/alias.go",
+    r#"package main
+
+import (
+    "os"
+
+    db "ex.com/m/store"
+    "github.com/x/redis"
+)
+
+type Real struct{}
+
+func (Real) Run() {}
+
+type Decoy struct{}
+
+func (Decoy) Run()  {}
+func (Decoy) Stop() {}
+
+type Own = Real
+type Twice = Own
+type Loop = Pool
+type Pool = Loop
+type File = os.File
+type Remote = redis.Client[int]
+type List = []Real
+type Same[T any] = T
+type Stored = *db.Repo
+type Store = Real
+
+func (Store) Stop() {}
+
+type (
+    Grouped = Real
+    Count int
+)
+
+type Embed struct{ Own }
+
+func aliases(a Own, b Twice, c Loop, f *File, g Remote, l List) {
+    a.Run()
+    b.Run()
+    c.Run()
+    f.Run()
+    g.Run()
+    l[0].Run()
+    l.Run()
+}
+
+func more(x Same[Real], s Stored, e Embed, gr Grouped) {
+    x.Run()
+    s.Get()
+    e.Run()
+    e.Own.Run()
+    gr.Run()
+}
+
+func made() {
+    Own{}.Run()
+    new(Twice).Run()
+    Own(Real{}).Run()
+}
+
+func stopped(r Real, s Store) {
+    r.Stop()
+    s.Stop()
+    s.Run()
+}
+"#,
+);
+
+#[test]
+fn an_alias_is_its_target() {
+    let project: &[File] = &[MODULE, STORE, ALIASES];
+    let found = |caller: &str| targets(project, "app/alias.go", caller);
+    let run = "app/alias.go:Real.Run";
     assert_eq!(
-        found("aliased"),
-        ["AMBIGUOUS Shared", "app/types.go:Talker.Talk"]
+        found("aliases"),
+        [
+            run,
+            run,
+            // A cycle.
+            "AMBIGUOUS Run",
+            "UNRESOLVED Run",
+            "UNRESOLVED Run",
+            run,
+            // A slice has no method.
+            "UNRESOLVED Run",
+        ]
     );
+    // A type parameter as target is unknown.
+    assert_eq!(found("more"), ["AMBIGUOUS Run", GET, run, run, run]);
+    assert_eq!(found("made"), [run, run, run]);
+    // A method declared on an alias is one of the type.
+    let stop = "app/alias.go:Store.Stop";
+    assert_eq!(found("stopped"), [stop, stop, run]);
+}
+
+#[test]
+fn the_variables_of_a_block_have_their_types() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "pkg/p.go",
+            r#"package pkg
+
+type Client struct{}
+
+func (Client) Fetch() {}
+
+type Conn struct{}
+
+func (Conn) Fetch() {}
+
+func Two() (Conn, Client) { return Conn{}, Client{} }
+
+var (
+    Default       Client
+    Backup        = &Conn{}
+    left, right   = Two()
+    First, Second = Conn{}, Client{}
+)
+
+func own() {
+    left.Fetch()
+    right.Fetch()
+}
+"#,
+        ),
+        (
+            "app/use.go",
+            r#"package main
+
+import "ex.com/m/pkg"
+
+func grouped() {
+    pkg.Default.Fetch()
+    pkg.Backup.Fetch()
+    pkg.First.Fetch()
+    pkg.Second.Fetch()
+}
+"#,
+        ),
+    ];
+    let client = "pkg/p.go:Client.Fetch";
+    let conn = "pkg/p.go:Conn.Fetch";
+    assert_eq!(
+        targets(project, "app/use.go", "grouped"),
+        [client, conn, conn, client]
+    );
+    assert_eq!(targets(project, "pkg/p.go", "own"), [conn, client]);
 }
 
 #[test]

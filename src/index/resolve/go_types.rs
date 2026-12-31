@@ -168,11 +168,22 @@ impl<'a> Lookup<'_, 'a> {
         found.all(|other| other.0 == first.0).then_some(first)
     }
 
+    /// The type `name` of the folder; for an alias what it stands for (0879),
+    /// so [`Value::Of`] never names an alias.
     fn of_folder(&self, folder: &str, name: &str, from: &str) -> Option<Value> {
-        self.declaration(folder, name, from)?;
-        Some(Value::Of {
-            folder: folder.to_string(),
-            name: name.to_string(),
+        self.of_folder_at(folder, name, from, 0)
+    }
+
+    /// [`Self::of_folder`] after `aliases` aliases; a cycle ends as unknown.
+    fn of_folder_at(&self, folder: &str, name: &str, from: &str, aliases: usize) -> Option<Value> {
+        let (declared, path) = self.declaration(folder, name, from)?;
+        Some(match declared {
+            GoDecl::Alias(_) if aliases >= DEPTH => Value::Unknown,
+            GoDecl::Alias(target) => self.type_at(target, path, aliases + 1),
+            _ => Value::Of {
+                folder: folder.to_string(),
+                name: name.to_string(),
+            },
         })
     }
 
@@ -196,9 +207,14 @@ impl<'a> Lookup<'_, 'a> {
 
     /// The type that `written` means in the file `from`.
     fn type_of(&self, written: &GoType, from: &str) -> Value {
+        self.type_at(written, from, 0)
+    }
+
+    /// [`Self::type_of`] after `aliases` aliases.
+    fn type_at(&self, written: &GoType, from: &str, aliases: usize) -> Value {
         match written {
             GoType::Name { name, dots } => {
-                if let Some(own) = self.of_folder(folder_of(from), name, from) {
+                if let Some(own) = self.of_folder_at(folder_of(from), name, from, aliases) {
                     return own;
                 }
                 let exported = name.starts_with(char::is_uppercase);
@@ -206,7 +222,7 @@ impl<'a> Lookup<'_, 'a> {
                     .iter()
                     .filter_map(|path| self.go().folder(from, path))
                     .filter(|_| exported)
-                    .find_map(|folder| self.of_folder(&folder, name, ""));
+                    .find_map(|folder| self.of_folder_at(&folder, name, "", aliases));
                 match dotted {
                     Some(found) => found,
                     None if BUILTIN_TYPES.contains(&name.as_str()) => Value::Outside,
@@ -214,7 +230,9 @@ impl<'a> Lookup<'_, 'a> {
                 }
             }
             GoType::Qualified { x, paths, name } => match self.imported(from, x, paths) {
-                Some(Some(folder)) => self.of_folder(&folder, name, "").unwrap_or(Value::Unknown),
+                Some(Some(folder)) => self
+                    .of_folder_at(&folder, name, "", aliases)
+                    .unwrap_or(Value::Unknown),
                 Some(None) => Value::Outside,
                 None if self.outside(from, x, paths) => Value::Outside,
                 None => Value::Unknown,
@@ -348,11 +366,33 @@ impl<'a> Lookup<'_, 'a> {
         }
     }
 
-    /// The method rows `ty.name` of the folder.
+    /// The method rows `ty.name` of the folder, or those declared on an alias
+    /// of the type, which Go gives to the type.
     fn methods(&self, folder: &str, ty: &str, name: &str, from: &str) -> Vec<&'a ResolveCandidate> {
         let mut rows = self.rows(true, &format!("{ty}.{name}"), folder, from);
         rows.retain(|(row, _)| row.symbol_kind == "Method");
+        if rows.is_empty() {
+            rows = self.rows(false, name, folder, from);
+            rows.retain(|(row, _)| {
+                row.symbol_kind == "Method"
+                    && row
+                        .qualified_name
+                        .split_once('.')
+                        .is_some_and(|(on, _)| self.stands_for(folder, on, ty, from))
+            });
+        }
         rows.into_iter().map(|(row, _)| row).collect()
+    }
+
+    /// Whether `alias` of the folder is an alias of its type `ty`.
+    fn stands_for(&self, folder: &str, alias: &str, ty: &str, from: &str) -> bool {
+        matches!(
+            self.declaration(folder, alias, from),
+            Some((GoDecl::Alias(_), _))
+        ) && matches!(
+            self.of_folder(folder, alias, from),
+            Some(Value::Of { folder: of, name }) if of == folder && name == ty
+        )
     }
 
     /// The result number `i` of functions; unknown when they differ.

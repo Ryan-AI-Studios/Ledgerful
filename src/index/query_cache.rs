@@ -108,9 +108,12 @@ queries! {
     "#;
     GO_FUNCTIONS: tree_sitter_go::LANGUAGE => r#"(function_declaration name: (identifier) @name)"#;
     GO_CONSTANTS: tree_sitter_go::LANGUAGE => r#"(const_declaration (const_spec name: (identifier) @name))"#;
-    GO_VARIABLES: tree_sitter_go::LANGUAGE => r#"(var_declaration (var_spec name: (identifier) @name))"#;
+    GO_VARIABLES: tree_sitter_go::LANGUAGE => r#"(var_spec name: (identifier) @name)"#;
     GO_METHODS: tree_sitter_go::LANGUAGE => r#"(method_declaration name: (field_identifier) @name)"#;
-    GO_TYPE_SPECS: tree_sitter_go::LANGUAGE => r#"(type_declaration (type_spec name: (type_identifier) @name) @spec)"#;
+    GO_TYPE_SPECS: tree_sitter_go::LANGUAGE => r#"
+        (type_declaration (type_spec name: (type_identifier) @name) @spec)
+        (type_declaration (type_alias name: (type_identifier) @name) @spec)
+    "#;
     RUST_IMPORTS: tree_sitter_rust::LANGUAGE => r#"(use_declaration argument: (_) @import)"#;
     RUST_EXPORTS: tree_sitter_rust::LANGUAGE => r#"
         (function_item (visibility_modifier) name: (identifier) @export)
@@ -137,8 +140,10 @@ queries! {
         (function_declaration name: (identifier) @export)
         (method_declaration name: (field_identifier) @export)
         (type_declaration (type_spec name: (type_identifier) @export))
+        (type_declaration (type_alias name: (type_identifier) @export))
         (const_declaration (const_spec name: (identifier) @export))
         (var_declaration (var_spec name: (identifier) @export))
+        (var_declaration (var_spec_list (var_spec name: (identifier) @export)))
     "#;
     CPP_INCLUDES: tree_sitter_cpp::LANGUAGE => r#"(preproc_include path: (_) @import)"#;
     TYPESCRIPT_CHUNKS: tree_sitter_typescript::LANGUAGE_TYPESCRIPT => TYPESCRIPT_CHUNKS_SOURCE;

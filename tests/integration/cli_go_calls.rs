@@ -186,6 +186,12 @@ type Saver interface {
 }
 
 func SamePkg(r *Repo) int { return r.Save(9) }
+
+type Store = Repo
+
+var (
+	Default = &Repo{}
+)
 "#;
 const OTHER: &str = "package other\n\ntype Unrelated struct{}\n\nfunc (u Unrelated) Close() {}\n";
 const RECEIVERS: &str = r#"package main
@@ -272,11 +278,84 @@ fn a_go_method_call_follows_the_type_of_its_receiver__slow() {
     let conn = rusqlite::Connection::open(root.join(".ledgerful").join("state").join("ledger.db"))
         .unwrap();
     conn.execute_batch(
-        "DELETE FROM index_metadata WHERE key = 'go_facts'; \
+        "PRAGMA foreign_keys = OFF; \
+         DELETE FROM index_metadata WHERE key = 'go_facts'; \
+         DELETE FROM project_symbols WHERE symbol_name IN ('Store', 'Default'); \
          UPDATE project_symbols SET metadata = NULL",
     )
     .unwrap();
     drop(conn);
     ledgerful(&root, &["index", "--incremental"]);
     assert_eq!(method_links(&root), expected("Cache"), "read again");
+    // 0879: with the rows of an alias and of a variable of a block.
+    assert_eq!(
+        rows(
+            &root,
+            "SELECT symbol_name || ' ' || symbol_kind FROM project_symbols \
+             WHERE symbol_name IN ('Store', 'Default')",
+        ),
+        ["Default Variable", "Store Type"]
+    );
+}
+
+const DECLARED: &str = r#"package store
+
+type Repo struct{}
+
+type Store = Repo
+
+var (
+	Default = &Repo{}
+	Backup  Repo
+)
+
+func Helper() {
+	var (
+		local = 1
+	)
+	_ = local
+}
+"#;
+
+#[test]
+#[allow(non_snake_case)]
+fn a_removed_go_alias_and_block_variable_are_named__slow() {
+    let tmp = tempdir().unwrap();
+    let root = nested_repo_root(tmp.path());
+    setup_git_repo(&root);
+    write(&root, ".git/info/exclude", "home/\n.ledgerful/\n");
+    write(&root, "go.mod", GO_MOD);
+    write(&root, "store/store.go", DECLARED);
+    git_add_and_commit(&root, "initial");
+    ledgerful(&root, &["init"]);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+
+    write(
+        &root,
+        "store/store.go",
+        &DECLARED
+            .replace("type Store = Repo\n", "")
+            .replace("\tDefault = &Repo{}\n", "")
+            .replace("local = 1", "local = 2"),
+    );
+    let context = json(&root, &["change-context", "--json"]);
+    let reasons: Vec<&str> = context["riskReasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|reason| reason.as_str())
+        .collect();
+    for expected in [
+        "Public symbol removed: Store",
+        "Public symbol removed: Default",
+    ] {
+        assert!(reasons.contains(&expected), "{expected}: {context}");
+    }
+    // The declarations that stay, and a local one, are not named.
+    for kept in [": Repo", ": Backup", ": local"] {
+        assert!(
+            !reasons.iter().any(|reason| reason.ends_with(kept)),
+            "{kept}: {context}"
+        );
+    }
 }

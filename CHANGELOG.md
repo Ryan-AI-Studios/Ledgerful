@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** a Go alias (`type A = B`) and each name of a `var (..)` block have a symbol. A change or removal of one is named in `riskReasons`, a method call follows its type, and symbol counts of a Go project change. `_` gets no symbol. Details in `docs/breaking.md` (0879).
+
 **Breaking:** the full plan of a Node project now runs the `test` script when there is no `test:ci` and the script is exactly `node --test`, `vitest run`, `jest` or `mocha` (`mocha` only without Mocha settings). A project that passed with no test run can now fail. Details in `docs/breaking.md` (0878).
 
 **Breaking:** a passing full run of the automatic plan that ran no test now says `Verification passed: <n> checks ran, none of them is known to run tests.` and what to do, not `Verification passed`. A full run that the quick check starts keeps its lines and adds these after them. Details in `docs/breaking.md` (0878).

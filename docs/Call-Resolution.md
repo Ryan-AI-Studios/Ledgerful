@@ -1251,7 +1251,10 @@ its call is a call of a value, which is not linked. Two methods on one level are
 `AMBIGUOUS`. An embedded type from outside on the same level can have the name too, so
 there is no link. An interface has its own methods and those of the interfaces that it
 embeds. `type A B` has the fields of a struct `B`, or the methods of an interface `B`,
-not the other methods of `B`.
+not the other methods of `B`. An alias `type A = B` is `B` (0879): the call goes where a
+call on a `B` goes, and an embedded `A` is a field of the name `A`. A method declared on
+`A` is one of `B`. Each name of a `var (..)` block is a package variable like a single
+`var`.
 
 **No link.** The type of `value` is from outside the project or built in, or it is a type
 of the project that has no such method.
@@ -1259,9 +1262,9 @@ of the project that has no such method.
 **The type is not known.** The method is matched by its name, as before, but a method of
 an interface is not counted when a method of another type has the name. This is so for:
 
-- a type parameter;
-- `type A = B`, which has no symbol row;
-- a name of a `var (..)` block, which has no symbol row;
+- a type parameter, also as the target of an alias (`type A[T any] = T`);
+- a struct or interface that an alias writes without a name (`type A = struct{..}`), and
+  aliases that name each other;
 - a type that a function declares, and a struct or interface written without a name;
 - a type whose two declarations differ, such as behind build tags;
 - a chain of more than 32 steps.

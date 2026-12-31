@@ -18,6 +18,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Go aliases and `var (..)` blocks have symbols (0879)
+
+- A package-level alias `type A = B` now has a symbol of kind `Type`, and each name of a `var (..)` block one of kind `Variable`, as a single declaration has. `_` gets no symbol, also in a single `var _ I = x`, which had one before. Symbol lists and counts of a Go project change.
+- A change or removal of an exported one is named in `riskReasons`, such as `Public symbol removed: Cache`, where before only `Code outside known symbols changed` could say so. `riskLevel` can differ.
+- A method call on a value of an alias or of a variable of a block follows the type, so links can change or go.
+- The next `ledgerful index`, incremental or not, reads the Go files of an index of an earlier release again. Nothing else needs to be done.
+
 ### Node tests in the full plan, and a full run without tests (0878)
 
 - Without a `test:ci` script, the automatic full plan now runs `<manager> run test` when the `test` script is exactly `node --test`, `vitest run`, `jest` or `mocha` (`mocha` only without Mocha settings and without `MOCHA_OPTIONS`). It applies to every project with a root `package.json`, also a Rust, Deno or mixed one, and wherever that plan is built: `--scope full`, a plain `verify`, `--allow-full-fallback`, the shared-infrastructure route (so also the pre-push hook on such a change), `verify --health`, MCP `verify_plan` and `init`. Such a run takes longer and can now fail. The quick check plans are unchanged. To leave tests out, list your own `[[verify.steps]]` with `verify.mode = "explicit"`.
