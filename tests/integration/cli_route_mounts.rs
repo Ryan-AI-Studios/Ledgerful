@@ -166,38 +166,52 @@ fn change_reports_show_the_prefix_of_the_mount__slow() {
 
 #[test]
 #[allow(non_snake_case)]
-fn change_reports_show_the_prefix_that_replaces_a_blueprints_own__slow() {
+fn change_reports_name_the_mount_of_the_router_of_the_route__slow() {
+    // Two blueprints of one file with the same path. Flask serves neither
+    // `/old/new` nor `/admin/new`: the prefix of the mount replaces them.
     let router = "from flask import Blueprint\n\
-         bp = Blueprint(\"orders\", __name__, url_prefix=\"/old\")\n\n\n\
+         bp = Blueprint(\"orders\", __name__, url_prefix=\"/old\")\n\
+         admin = Blueprint(\"admin\", __name__, url_prefix=\"/admin\")\n\n\n\
          @bp.post(\"/new\")\n\
          def create_order():\n    return {}\n\n\n\
+         @admin.post(\"/new\")\n\
+         def create_as_admin():\n    return {}\n\n\n\
          @bp.get(\"/gone\")\n\
          def gone():\n    return {}\n";
     let (_tmp, root) = indexed(&[
         (
             "app.py",
             "from flask import Flask\n\
-             from routes.orders import bp\n\
+             from routes.orders import admin, bp\n\
              app = Flask(__name__)\n\
-             app.register_blueprint(bp, url_prefix=\"/orders\")\n",
+             app.register_blueprint(bp, url_prefix=\"/orders\")\n\
+             app.register_blueprint(admin, url_prefix=\"/api/staff\")\n",
         ),
         ("routes/orders.py", router),
     ]);
-    let edited = router
-        .replacen("return {}", "return {\"id\": 1}", 1)
-        .replace("@bp.get(\"/gone\")\n", "");
+    let edited = router.replace("return {}", "return {\"id\": 1}").replace(
+        "@bp.get(\"/gone\")\n",
+        "@admin.get(\"/added\")\ndef added():\n    return {}\n\n\n",
+    );
     write(&root, "routes/orders.py", &edited);
 
-    let report: Value =
-        serde_json::from_str(&ledgerful(&root, &["change-context", "--json"])).unwrap();
+    let report: Value = serde_json::from_str(&ledgerful(
+        &root,
+        &["change-context", "--json", "--detail", "standard"],
+    ))
+    .unwrap();
     let reasons = report["riskReasons"].to_string();
     for reason in [
         "Public API route change: POST /orders/new",
+        "Public API route change: POST /api/staff/new",
+        "Public API route added: GET /api/staff/added",
         "Public API removal: GET /orders/gone",
     ] {
         assert!(reasons.contains(reason), "{reason}: {report:#}");
     }
-    assert!(!reasons.contains("/old"), "{report:#}");
+    for own in [" /old", " /admin"] {
+        assert!(!reasons.contains(own), "{own}: {report:#}");
+    }
 }
 
 #[test]

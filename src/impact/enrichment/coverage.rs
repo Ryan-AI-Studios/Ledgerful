@@ -62,7 +62,7 @@ impl CoverageProvider {
         // 1. Load all routes
         let mut route_stmt = conn
             .prepare("SELECT method, path_pattern, handler_symbol_name, framework, route_source, mount_prefix, is_dynamic, route_confidence, evidence, \
-                      auth_requirements, schema_refs, owning_service, consumers, own_prefix FROM api_routes")
+                      auth_requirements, schema_refs, owning_service, consumers, own_prefix, router FROM api_routes")
             .into_diagnostic()?;
         let routes: Vec<ApiRoute> = route_stmt
             .query_map([], |row| {
@@ -82,6 +82,7 @@ impl CoverageProvider {
                     route_source: row.get(4)?,
                     mount_prefix: row.get(5)?,
                     own_prefix: row.get(13)?,
+                    router: row.get(14)?,
                     is_dynamic: row.get::<_, i32>(6)? != 0,
                     route_confidence: row.get(7)?,
                     evidence: row.get(8)?,

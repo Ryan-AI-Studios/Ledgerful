@@ -90,9 +90,16 @@ fn first_report(lines: &[String]) -> Option<usize> {
 /// A line that begins the report of a failure in a runner Ledgerful plans.
 fn begins_report(line: &str) -> bool {
     let line = line.trim_start();
-    ["--- FAIL", "FAIL ", "E   ", "failures:", "✖ failing tests"]
-        .iter()
-        .any(|start| line.starts_with(start))
+    [
+        "--- FAIL",
+        "FAIL ",
+        "E   ",
+        "failures:",
+        "✖ failing tests",
+        "not ok ",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
         || (line.starts_with("● ") && !line.starts_with("● Console"))
         || is_go_compile_error(line)
 }
@@ -221,6 +228,15 @@ mod tests {
             word = "--- PASS: TestAssertionError (0.00s)\n"
         );
         assert_keeps(&go, &["a_test.go:8: got 499, want 0"]);
+
+        // TAP, as Node writes it into a pipe.
+        let tap = format!(
+            "ok 1 - throws AssertionError on bad input\n{}not ok 200 - ships\n  ---\n  \
+             location: '/a.test.js:5:20'\n  error: |-\n    499 !== 0\n  name: 'AssertionError'\n{}",
+            passing("ok", 100),
+            passing("ok", 200)
+        );
+        assert_keeps(&tap, &["location: '/a.test.js:5:20'", "499 !== 0"]);
 
         // Mocha has no line that begins its reports.
         let mocha = format!(

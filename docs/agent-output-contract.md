@@ -2564,7 +2564,7 @@ A route or data model of a changed file is a reason only when the change touches
 it. The extractors of the index run on the previous and the current text of the
 file (Rust, TypeScript `.ts`, `.tsx`, `.mts` and `.cts`, Python and Go).
 
-- `{path}` below is the whole address, with the mount prefix when it is known (0889). A prefix from another file comes from the index, so a route that is not indexed yet has only the prefix of its own file.
+- `{path}` below is the whole address, with the mount prefix when it is known (0889). A prefix from another file comes from the indexed routes of the same router, so a route of a router that is not indexed yet has only the prefix of its own file.
 - `Public API route added: {method} {path}` means the previous version had no
   route of this method and path (0876; before, it read `route change`).
   Where no comparison is possible (see below), a new route reads `route change`

@@ -351,15 +351,15 @@ impl ImpactProvider for DependencyImpactProvider {
     }
 }
 
-/// The address of a compared route. The mount can stand in another file: it is
-/// taken from the indexed routes of this file with the same method and path,
-/// when they agree on one prefix. A route that is not in the index has the
-/// prefix of the file itself.
+/// The address of a compared route. The mount can stand in another file. It is
+/// of the router, so it is taken from the indexed routes of the same router,
+/// when they agree on one prefix. A route whose router is not in the index has
+/// the prefix of the file itself.
 fn address_of(route: &RouteChange, indexed: &[ApiRoute]) -> String {
     let own = route.own_prefix.as_deref().unwrap_or("");
     let mut prefixes = indexed
         .iter()
-        .filter(|row| row.method == route.method && row.path_pattern == route.path_pattern)
+        .filter(|row| route.router.is_some() && row.router == route.router)
         .map(|row| whole_prefix(row, own));
     let prefix = prefixes
         .next()
@@ -512,6 +512,7 @@ mod tests {
                         route_source: "DECORATOR".to_string(),
                         mount_prefix: None,
                         own_prefix: None,
+                        router: None,
                         is_dynamic: false,
                         route_confidence: 1.0,
                         evidence: String::new(),
@@ -536,14 +537,16 @@ mod tests {
     fn the_address_has_the_prefix_of_the_mount() {
         use super::address_of;
         use crate::impact::packet::{ApiRoute, RouteChange};
-        let row = |framework: &str, whole: &str, own: &str| ApiRoute {
+        let text = |value: &str| Some(value.to_string()).filter(|value| !value.is_empty());
+        let row = |router: &str, framework: &str, whole: &str, own: &str| ApiRoute {
             method: "GET".to_string(),
             path_pattern: "/new".to_string(),
             handler_symbol_name: None,
             framework: framework.to_string(),
             route_source: "DECORATOR".to_string(),
-            mount_prefix: Some(whole.to_string()).filter(|prefix| !prefix.is_empty()),
-            own_prefix: Some(own.to_string()).filter(|prefix| !prefix.is_empty()),
+            mount_prefix: text(whole),
+            own_prefix: text(own),
+            router: text(router),
             is_dynamic: false,
             route_confidence: 1.0,
             evidence: String::new(),
@@ -552,41 +555,43 @@ mod tests {
             owning_service: None,
             consumers: None,
         };
-        let address = |own: &str, rows: &[ApiRoute]| {
+        let address = |router: &str, own: &str, rows: &[ApiRoute]| {
             let route = RouteChange {
                 method: "GET".to_string(),
                 path_pattern: "/new".to_string(),
-                own_prefix: Some(own.to_string()).filter(|prefix| !prefix.is_empty()),
+                own_prefix: text(own),
+                router: text(router),
                 added: false,
                 removed: false,
             };
             address_of(&route, rows)
         };
         // The mount replaces the prefix of the file.
-        assert_eq!(
-            address("/old", &[row("flask", "/orders", "/old")]),
-            "/orders/new"
-        );
-        assert_eq!(
-            address("/v2", &[row("flask", "/orders", "")]),
-            "/orders/new"
-        );
+        let flask = [row("bp", "flask", "/orders", "/old")];
+        assert_eq!(address("bp", "/old", &flask), "/orders/new");
+        assert_eq!(address("bp", "/v2", &flask), "/orders/new");
         // The mount stands before the prefix of the file, which can be edited.
-        assert_eq!(
-            address("/old", &[row("fastapi", "/api/old", "/old")]),
-            "/api/old/new"
-        );
-        assert_eq!(
-            address("/v2", &[row("fastapi", "/api/old", "/old")]),
-            "/api/v2/new"
-        );
-        assert_eq!(address("/v2", &[row("flask", "/old", "/old")]), "/v2/new");
-        // No row, or rows that do not agree: the prefix of the file.
-        assert_eq!(address("/old", &[]), "/old/new");
-        assert_eq!(
-            address("", &[row("express", "/a", ""), row("express", "/b", "")]),
-            "/new"
-        );
+        let fastapi = [row("api", "fastapi", "/api/old", "/old")];
+        assert_eq!(address("api", "/old", &fastapi), "/api/old/new");
+        assert_eq!(address("api", "/v2", &fastapi), "/api/v2/new");
+        // The prefix of the file only.
+        let alone = [row("bp", "flask", "/old", "/old")];
+        assert_eq!(address("bp", "/v2", &alone), "/v2/new");
+        // Two routers of one file with the same path.
+        let two = [
+            row("public", "flask", "/api/public", "/public"),
+            row("admin", "flask", "/api/admin", "/admin"),
+        ];
+        assert_eq!(address("public", "/public", &two), "/api/public/new");
+        assert_eq!(address("admin", "/admin", &two), "/api/admin/new");
+        // A router that is not in the index, or that no other file can mount.
+        assert_eq!(address("other", "/old", &two), "/old/new");
+        assert_eq!(address("", "/old", &two), "/old/new");
+        let differ = [
+            row("default", "express", "/a", ""),
+            row("default", "express", "/b", ""),
+        ];
+        assert_eq!(address("default", "", &differ), "/new");
     }
 
     fn named(name: &str) -> Service {

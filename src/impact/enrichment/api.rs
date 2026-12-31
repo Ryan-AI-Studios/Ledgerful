@@ -29,7 +29,7 @@ impl EnrichmentProvider for ApiProvider {
             let mut stmt = conn
                 .prepare(
                     "SELECT method, path_pattern, handler_symbol_name, framework, route_source, mount_prefix, is_dynamic, route_confidence, evidence, \
-                     auth_requirements, schema_refs, owning_service, consumers, own_prefix \
+                     auth_requirements, schema_refs, owning_service, consumers, own_prefix, router \
                      FROM api_routes WHERE handler_file_id = ?1"
                 )
                 .into_diagnostic()?;
@@ -60,6 +60,7 @@ impl EnrichmentProvider for ApiProvider {
                         route_source: row.get(4)?,
                         mount_prefix: row.get(5)?,
                         own_prefix: row.get(13)?,
+                        router: row.get(14)?,
                         is_dynamic: row.get::<_, i32>(6)? != 0,
                         route_confidence: row.get(7)?,
                         evidence: row.get(8)?,

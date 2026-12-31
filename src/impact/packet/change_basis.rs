@@ -153,6 +153,8 @@ pub struct RouteChange {
     pub path_pattern: String,
     /// The prefix that the file itself gives the route.
     pub own_prefix: Option<String>,
+    /// As `ApiRoute::router`.
+    pub router: Option<String>,
     pub removed: bool,
     /// No route of this method and path was there before.
     pub added: bool,

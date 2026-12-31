@@ -506,7 +506,7 @@ fn collect_inferred_services(
         let mut route_stmt = conn.prepare(
             "SELECT ar.method, ar.path_pattern, ar.handler_symbol_name, ar.framework, ar.route_source, \
              ar.mount_prefix, ar.is_dynamic, ar.route_confidence, ar.evidence, \
-             ar.auth_requirements, ar.schema_refs, ar.owning_service, ar.consumers, pf.file_path, ar.own_prefix \
+             ar.auth_requirements, ar.schema_refs, ar.owning_service, ar.consumers, pf.file_path, ar.own_prefix, ar.router \
              FROM api_routes ar LEFT JOIN project_files pf ON ar.handler_file_id = pf.id",
         ).into_diagnostic()?;
         let routes: Vec<ApiRouteSource> = route_stmt
@@ -528,6 +528,7 @@ fn collect_inferred_services(
                         route_source: row.get(4)?,
                         mount_prefix: row.get(5)?,
                         own_prefix: row.get(14)?,
+                        router: row.get(15)?,
                         is_dynamic: row.get::<_, i32>(6)? != 0,
                         route_confidence: row.get(7)?,
                         evidence: row.get(8)?,
