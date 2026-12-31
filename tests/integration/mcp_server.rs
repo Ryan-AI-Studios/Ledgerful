@@ -3573,6 +3573,107 @@ to = "ui"
 
         #[test]
         #[allow(non_snake_case)]
+        fn mcp_damaged_database__advice__as_the_cli_gives_it() {
+            const ADVICE: &str = "The project database is damaged: ";
+            let (_tmp, root) = count_fixture();
+            seed_double_drift_then_pending(&root);
+            let db = root.join(".ledgerful/state/ledger.db");
+            let healthy = {
+                let mut session = spawn_session(&root);
+                session.initialize();
+                assert_structured_success(&session.call_tool("ledger_status", json!({})))
+            };
+            assert!(healthy.get("help").is_none(), "{healthy}");
+
+            // A table that this tool does not read is gone.
+            {
+                let conn = rusqlite::Connection::open(&db).expect("open");
+                conn.execute_batch("DROP TABLE ledger_recovery_manifest;")
+                    .expect("drop");
+            }
+            {
+                let mut session = spawn_session(&root);
+                session.initialize();
+                let status =
+                    assert_structured_success(&session.call_tool("ledger_status", json!({})));
+                assert_eq!(status["pending"], healthy["pending"], "{status}");
+                assert!(
+                    status["help"]
+                        .as_str()
+                        .is_some_and(|h| h.starts_with(ADVICE)),
+                    "{status}"
+                );
+            }
+
+            // One table is gone: the database opens and the read fails.
+            {
+                let conn = rusqlite::Connection::open(&db).expect("open");
+                conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE transactions;")
+                    .expect("drop");
+            }
+            {
+                let mut session = spawn_session(&root);
+                session.initialize();
+                let status =
+                    assert_structured_success(&session.call_tool("ledger_status", json!({})));
+                assert_eq!(status["degraded"], true, "{status}");
+                assert!(status["pending"].is_null(), "{status}");
+                assert!(
+                    status["help"]
+                        .as_str()
+                        .is_some_and(|h| h.starts_with(ADVICE)),
+                    "{status}"
+                );
+                let packet =
+                    assert_structured_success(&session.call_tool("change_context", json!({})));
+                assert!(packet["ledger"]["pendingCount"].is_null(), "{packet}");
+                assert!(
+                    packet["nextActions"].to_string().contains(ADVICE),
+                    "{packet}"
+                );
+            }
+
+            // A newer database with the same hole is not called damaged (0876).
+            {
+                let conn = rusqlite::Connection::open(&db).expect("open");
+                conn.pragma_update(None, "user_version", 100_000)
+                    .expect("raise version");
+            }
+            {
+                const NEWER: &str = "upgraded by a newer Ledgerful";
+                let mut session = spawn_session(&root);
+                session.initialize();
+                let status =
+                    assert_structured_success(&session.call_tool("ledger_status", json!({})));
+                assert!(
+                    status["help"].as_str().is_some_and(|h| h.contains(NEWER)),
+                    "{status}"
+                );
+                let packet =
+                    assert_structured_success(&session.call_tool("change_context", json!({})));
+                let actions = packet["nextActions"].to_string();
+                assert!(actions.contains(NEWER), "{packet}");
+                assert!(!actions.contains(ADVICE), "{packet}");
+            }
+
+            // The whole file is blanked: neither tool opens it.
+            for suffix in ["-wal", "-shm"] {
+                let _ = std::fs::remove_file(db.with_file_name(format!("ledger.db{suffix}")));
+            }
+            std::fs::write(&db, [0u8; 4096]).expect("blank");
+            let mut session = spawn_session(&root);
+            session.initialize();
+            for tool in ["ledger_status", "change_context"] {
+                let result = session.call_tool(tool, json!({}));
+                assert_eq!(result["isError"], true, "{tool}: {result}");
+                let text = result["content"][0]["text"].as_str().expect("text");
+                assert!(text.contains("help: "), "{tool}: {text}");
+                assert!(text.contains(ADVICE), "{tool}: {text}");
+            }
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
         fn mcp_unknown_tool__not_implemented__is_error() {
             let tmp = tempdir().expect("tempdir");
             setup_git_repo(tmp.path());

@@ -145,6 +145,10 @@ pub(super) fn executed_json(
     if let Some(outcome) = selection.fast_check {
         root = root.with_fast_check(fast_outcome::executed_json(outcome, report));
     }
+    if report.overall_pass {
+        (root.not_examined_count, root.not_examined_paths) =
+            fast_outcome::not_examined_json(selection.not_examined);
+    }
     root.base = selection.base.cloned();
     offer_capture(capture, CaptureRoot::Executed(&root, execution));
     root
@@ -233,6 +237,8 @@ pub(super) fn emit_verify_dry_run_json(
             })
             .collect()
     };
+    let (not_examined_count, not_examined_paths) =
+        fast_outcome::not_examined_json(selection.not_examined);
     let payload = VerifyDryRunJson {
         schema_version: diagnostic_schema_version(),
         kind: verify_dry_run_kind(),
@@ -254,6 +260,8 @@ pub(super) fn emit_verify_dry_run_json(
         execution_assurance: Some(assurance.clone()),
         selection_evidence: Some(selection.build(steps, &[], plan, true, warning_count)),
         fast_check: selection.fast_check.map(fast_outcome::planned_json),
+        not_examined_count,
+        not_examined_paths,
         base: selection.base.cloned(),
     };
     offer_capture(capture, CaptureRoot::Preview(&payload));

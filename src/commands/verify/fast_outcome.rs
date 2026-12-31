@@ -345,12 +345,111 @@ fn path_list(paths: &[String]) -> String {
     }
 }
 
+/// 0874: the changed files that a run without an outcome did not examine.
+pub(super) fn not_examined_line(paths: &[String]) -> Option<String> {
+    (!paths.is_empty()).then(|| {
+        format!(
+            "Not examined: {} (the fast check has no rule for these files).",
+            path_list(paths)
+        )
+    })
+}
+
+/// The `notExaminedPaths` of the JSON, cut as `uncheckedPaths` is, and the
+/// `notExaminedCount` of all of them.
+pub(super) fn not_examined_json(paths: &[String]) -> (Option<usize>, Vec<String>) {
+    (
+        (!paths.is_empty()).then_some(paths.len()),
+        paths.iter().take(JSON_PATHS_LIMIT).cloned().collect(),
+    )
+}
+
 fn check_count_phrase(count: usize) -> String {
     if count == 1 {
         "1 check".to_string()
     } else {
         format!("{count} checks")
     }
+}
+
+/// 0878: true for a command of the automatic plan that runs tests.
+fn runs_tests(command: &str) -> bool {
+    [
+        "cargo test ",
+        "cargo nextest run",
+        "deno test ",
+        "python -m pytest",
+        "go test ",
+    ]
+    .iter()
+    .any(|prefix| command.starts_with(prefix))
+        || command == "deno task test:ci"
+        || ["npm", "pnpm", "yarn", "bun"].iter().any(|manager| {
+            command
+                .strip_prefix(manager)
+                .is_some_and(|rest| matches!(rest, " run test" | " run test:ci"))
+        })
+}
+
+/// 0878: the result lines of a passing full run of the automatic plan that ran
+/// no test; empty for a quick check, a manual command, configured steps and
+/// steps from `rules.toml`. Without a fast outcome they take the place of
+/// `Verification passed`. A full run that a quick check started (`fast`) keeps
+/// its 0698 lines and these follow them; after the whitespace-only line, which
+/// already says that no test was planned, only the remedy does. `node` says
+/// whether a `test:ci` script would be run; it is read only when lines apply.
+pub(super) fn no_tests_lines(
+    report: &VerificationReport,
+    manual: bool,
+    config_plan: bool,
+    fast_scope: bool,
+    fast: Option<&FastCheckOutcome>,
+    node: impl FnOnce() -> bool,
+) -> Vec<String> {
+    use crate::verify::plan::PlanSource;
+    let Some(plan) = report.plan.as_ref() else {
+        return Vec::new();
+    };
+    let full = !fast_scope
+        || plan
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("; running full"));
+    let automatic = matches!(
+        plan.source,
+        Some(PlanSource::AutoPolicy | PlanSource::HistoricalRulesFallback)
+    ) && !plan.steps.iter().any(|step| {
+        step.description.contains("From rules: ") || step.description.contains("Predicted impact (")
+    });
+    if manual
+        || config_plan
+        || !full
+        || !automatic
+        || !report.overall_pass
+        || report.results.is_empty()
+        || report
+            .results
+            .iter()
+            .any(|result| runs_tests(&result.command))
+    {
+        return Vec::new();
+    }
+    let remedy = if node() {
+        "For tests, add a `test:ci` script to package.json, or set verify.mode = \"explicit\" and [[verify.steps]] in config."
+    } else {
+        "For tests, set verify.mode = \"explicit\" and [[verify.steps]] in config."
+    };
+    // The 0698 lines are printed only when every planned check has a result.
+    let said = fast.filter(|outcome| outcome.planned.len() == report.results.len());
+    let first = match said.map(|outcome| outcome.kind) {
+        Some(FastKind::WhitespaceOnly) => None,
+        Some(_) => Some("None of these checks is known to run tests.".to_string()),
+        None => Some(format!(
+            "Verification passed: {} ran, none of them is known to run tests.",
+            check_count_phrase(report.results.len())
+        )),
+    };
+    first.into_iter().chain([remedy.to_string()]).collect()
 }
 
 /// `unchecked_paths` is read only for `DocumentsOnly`.
@@ -1762,6 +1861,143 @@ mod tests {
         assert!(no_checks_marker(Some(&no_checks), true).is_none());
     }
 
+    fn full_run_report(commands: &[&str], source: PlanSource) -> VerificationReport {
+        let steps = commands
+            .iter()
+            .map(|command| VerificationStep {
+                command: command.to_string(),
+                description: "step".to_string(),
+                timeout_secs: 1,
+                shell: false,
+                budget_source: None,
+            })
+            .collect();
+        let results = commands
+            .iter()
+            .map(|command| sample_result(command, 0))
+            .collect();
+        VerificationReport::new(
+            Some(VerificationPlan {
+                source: Some(source),
+                steps,
+                fallback_reason: None,
+                refused: false,
+            }),
+            results,
+        )
+    }
+
+    #[test]
+    fn a_full_run_without_a_test_step_says_so() {
+        let report = full_run_report(
+            &["git diff --check", "npm run lint", "npm run build"],
+            PlanSource::AutoPolicy,
+        );
+        assert_eq!(
+            no_tests_lines(&report, false, false, false, None, || false),
+            [
+                "Verification passed: 3 checks ran, none of them is known to run tests.",
+                "For tests, set verify.mode = \"explicit\" and [[verify.steps]] in config.",
+            ]
+        );
+        let node = no_tests_lines(&report, false, false, false, None, || true);
+        assert!(node[1].contains("`test:ci` script"), "{node:?}");
+        // Controls: a manual command, configured steps, a quick check.
+        assert_eq!(
+            no_tests_lines(&report, true, false, false, None, || true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            no_tests_lines(&report, false, true, false, None, || true),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            no_tests_lines(&report, false, false, true, None, || true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_full_fallback_of_a_fast_run_is_a_full_run() {
+        let mut report = full_run_report(&["git diff --check"], PlanSource::AutoPolicy);
+        if let Some(plan) = report.plan.as_mut() {
+            plan.fallback_reason = Some("fast scope unavailable; running full".to_string());
+        }
+        assert_eq!(
+            no_tests_lines(&report, false, false, true, None, || false).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_full_run_of_a_quick_check_adds_to_its_lines() {
+        for (commands, first) in [
+            (
+                &["git diff --check", "npm run lint"][..],
+                Some("None of these checks is known to run tests."),
+            ),
+            (&["git diff --check"][..], None),
+        ] {
+            let mut report = full_run_report(commands, PlanSource::AutoPolicy);
+            if let Some(plan) = report.plan.as_mut() {
+                plan.fallback_reason = Some("fast scope unavailable; running full".to_string());
+            }
+            let outcome = report
+                .plan
+                .as_ref()
+                .map(|plan| classify(FastLanguage::Node, WorkingTreeMaterial::Dirty, plan, None));
+            let lines = no_tests_lines(&report, false, false, true, outcome.as_ref(), || false);
+            let mut want: Vec<&str> = first.into_iter().collect();
+            want.push("For tests, set verify.mode = \"explicit\" and [[verify.steps]] in config.");
+            assert_eq!(lines, want, "{commands:?}");
+        }
+    }
+
+    #[test]
+    fn a_full_run_with_tests_or_own_steps_keeps_its_line() {
+        for command in [
+            "cargo test --workspace --all-features",
+            "cargo nextest run --workspace --all-features",
+            "deno test --cached-only",
+            "deno task test:ci",
+            "python -m pytest",
+            "go test ./...",
+            "npm run test",
+            "pnpm run test:ci",
+            "yarn run test",
+            "bun run test",
+        ] {
+            let report = full_run_report(&["git diff --check", command], PlanSource::AutoPolicy);
+            assert_eq!(
+                no_tests_lines(&report, false, false, false, None, || false),
+                Vec::<String>::new(),
+                "{command}"
+            );
+        }
+        let explicit = full_run_report(&["git diff --check"], PlanSource::ExplicitConfig);
+        assert_eq!(
+            no_tests_lines(&explicit, false, false, false, None, || false),
+            Vec::<String>::new()
+        );
+        for description in ["From rules: x", "Predicted impact (y) on z"] {
+            let mut rules = full_run_report(&["git diff --check"], PlanSource::AutoPolicy);
+            if let Some(plan) = rules.plan.as_mut() {
+                plan.steps[0].description = description.to_string();
+            }
+            assert_eq!(
+                no_tests_lines(&rules, false, false, false, None, || false),
+                Vec::<String>::new(),
+                "{description}"
+            );
+        }
+        let mut failed = full_run_report(&["git diff --check"], PlanSource::AutoPolicy);
+        failed.overall_pass = false;
+        assert_eq!(
+            no_tests_lines(&failed, false, false, false, None, || false),
+            Vec::<String>::new()
+        );
+    }
+
     #[cfg(feature = "web")]
     #[test]
     fn health_message_clauses_match_the_fast_outcome_lines() {
@@ -1917,7 +2153,7 @@ mod tests {
         assert_eq!(
             pass_lines(&whitespace, &passing(&neutral), false),
             vec![
-                "Only whitespace checks ran and passed (git diff --cached --check; git diff --check). No Node scripts (lint, test:ci or build) were planned for this project."
+                "Only whitespace checks ran and passed (git diff --cached --check; git diff --check). No Node scripts (lint, test:ci, test or build) were planned for this project."
                     .to_string()
             ]
         );
@@ -1952,5 +2188,21 @@ mod tests {
         let executed =
             serde_json::to_value(executed_json(&outcome, &passing(&one))).expect("executed json");
         assert_eq!(executed["language"], "node");
+    }
+
+    #[test]
+    fn not_examined_names_a_few_files_and_is_silent_without_any() {
+        assert_eq!(not_examined_line(&[]), None);
+        assert_eq!(not_examined_json(&[]), (None, Vec::new()));
+        let paths: Vec<String> = (0..25).map(|n| format!("f{n:02}.rb")).collect();
+        assert_eq!(
+            not_examined_line(&paths).as_deref(),
+            Some(
+                "Not examined: f00.rb, f01.rb, f02.rb, f03.rb, f04.rb and 20 more (the fast check has no rule for these files)."
+            )
+        );
+        let (count, shown) = not_examined_json(&paths);
+        assert_eq!(count, Some(25));
+        assert_eq!(shown.len(), 20);
     }
 }

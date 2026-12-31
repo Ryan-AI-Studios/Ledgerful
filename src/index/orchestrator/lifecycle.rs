@@ -1,11 +1,15 @@
 use super::ProjectIndexer;
 use crate::index::analysis::analyze_file;
 use crate::index::derived_rows::{self, Built, FileRows};
-use crate::index::derived_steps::GO_MODULES_KEY;
+use crate::index::derived_steps::{GO_MODULES_KEY, MANIFESTS_KEY};
 use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
-use crate::index::resolve::{RUST_FACTS, RUST_FACTS_KEY};
+use crate::index::resolve::manifest_digest;
+use crate::index::resolve::{
+    C_FACTS, C_FACTS_KEY, Family, GO_FACTS, GO_FACTS_KEY, JAVA_FACTS, JAVA_FACTS_KEY, RUST_FACTS,
+    RUST_FACTS_KEY, file_family,
+};
 use crate::index::rows as row_helpers;
 use crate::index::types::{ProjectFile, ProjectSymbol, symbol_to_project_symbol};
 use crate::index::worker_pool::{
@@ -316,6 +320,13 @@ pub(crate) fn incremental_index_with(
     // and forms that the grammar cannot read. 0845: and which names of a class
     // are no method. 0846: and what `X.name = Y` gives a function or a class.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
+    // 0868: and C and C++ files, for the marks of declarations and internal
+    // linkage and for the source files that they include.
+    let reread_c = lacks_facts(&indexer.storage, C_FACTS_KEY, C_FACTS)?;
+    // 0870: and Java files, for their imports and what their types declare.
+    let reread_java = lacks_facts(&indexer.storage, JAVA_FACTS_KEY, JAVA_FACTS)?;
+    // 0877: and Go files, for what their declarations say of types.
+    let reread_go = lacks_facts(&indexer.storage, GO_FACTS_KEY, GO_FACTS)?;
     let mut files_to_reindex = Vec::new();
     let mut current_relatives: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -332,6 +343,9 @@ pub(crate) fn incremental_index_with(
                     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
                     if existing.content_hash.as_deref() != Some(&hash)
                         || (reread_rust && relative.ends_with(".rs"))
+                        || (reread_c && file_family(&relative) == Some(Family::C))
+                        || (reread_java && file_family(&relative) == Some(Family::Java))
+                        || (reread_go && file_family(&relative) == Some(Family::Go))
                         || (reread_scripts
                             && [
                                 ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".py",
@@ -1128,6 +1142,25 @@ fn go_modules_digest(
     Ok(found.then(|| hasher.finalize().to_hex().to_string()))
 }
 
+/// [`manifest_digest`] of the files that are indexed and not deleted, which are
+/// the ones that the call graph is built from.
+fn resolver_manifests_digest(
+    conn: &rusqlite::Connection,
+    repo: &std::path::Path,
+) -> Result<String> {
+    let mut read = conn
+        .prepare(
+            "SELECT file_path FROM project_files WHERE COALESCE(parse_status, '') <> 'DELETED'",
+        )
+        .into_diagnostic()?;
+    let files = read
+        .query_map([], |row| row.get::<_, String>(0))
+        .into_diagnostic()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .into_diagnostic()?;
+    manifest_digest(&files, |path| std::fs::read_to_string(repo.join(path)).ok()).into_diagnostic()
+}
+
 pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
     let repo_path = indexer.repo_path.clone();
     let conn = indexer.storage.get_connection_mut();
@@ -1140,6 +1173,9 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
         ("schema_version", "1"),
         (RUST_FACTS_KEY, RUST_FACTS),
         (SCRIPT_FACTS_KEY, SCRIPT_FACTS),
+        (C_FACTS_KEY, C_FACTS),
+        (JAVA_FACTS_KEY, JAVA_FACTS),
+        (GO_FACTS_KEY, GO_FACTS),
     ] {
         tx.execute(
             "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",
@@ -1158,6 +1194,13 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
             [GO_MODULES_KEY],
         ),
     }
+    .into_diagnostic()?;
+
+    let manifests = resolver_manifests_digest(&tx, repo_path.as_std_path())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",
+        (MANIFESTS_KEY, manifests),
+    )
     .into_diagnostic()?;
 
     // Honest HEAD metadata for verify fast-scope staleness (0135).

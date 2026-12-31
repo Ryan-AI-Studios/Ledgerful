@@ -192,7 +192,9 @@ pub(crate) enum SemanticGather {
         /// The call graph query failed: the chunks say nothing about links.
         kg_failed: bool,
     },
-    /// Semantic path not usable (no Cozo, backend not configured, etc.).
+    /// No embedding backend is configured. Nothing is wrong.
+    NotConfigured,
+    /// Semantic path not usable (no Cozo, no index, etc.).
     Skipped { reason: String },
     /// Backend should work but embed/query failed at runtime.
     Failed { reason: String },
@@ -239,9 +241,7 @@ pub(crate) fn gather_semantic_chunks(
     };
 
     if !crate::embed::client::is_embedding_backend_configured(config) {
-        return SemanticGather::Skipped {
-            reason: "embedding backend not configured".to_string(),
-        };
+        return SemanticGather::NotConfigured;
     }
 
     // Without an index there is nothing to compare the question with.
@@ -485,10 +485,11 @@ mod tests {
             true,
         );
         match outcome {
+            SemanticGather::NotConfigured => {}
             SemanticGather::Skipped { reason } => {
                 assert!(
-                    reason.contains("not configured") || reason.contains("Cozo"),
-                    "skipped reason should name config/backend: {reason}"
+                    reason.contains("Cozo"),
+                    "skipped reason should name the store: {reason}"
                 );
             }
             SemanticGather::Chunks { chunks, .. } => {

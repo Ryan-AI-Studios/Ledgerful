@@ -13,6 +13,7 @@ use crate::impact::packet::{
     BlastEdge, BlastRadius, ChangedFile, CoveringTest, ImpactPacket, StructuralCoupling,
     SymbolChange, TestCoverage, primary_changes,
 };
+use crate::index::resolve::{Family, c_definitions, file_family};
 use crate::index::symbols::{META_IN_TESTS, Symbol};
 use crate::index::unnamed_tests;
 use crate::platform::process_policy::{ProcessPolicy, check_policy};
@@ -154,6 +155,37 @@ pub(crate) const NO_CALLER_NOTE: &str = "No reverse callers found for bound seed
 
 pub(crate) const NO_REMOVED_CALLER_NOTE: &str =
     "No call that still names a removed function was found (zero edges is not isolation)";
+
+pub(crate) const JAVA_CALLERS_UNKNOWN_NOTE: &str = "Callers may be missing for Java: a call is not followed on a value whose type is not written (a chain of calls, a lambda parameter), through a method reference or reflection, or into a type from outside the project.";
+
+/// What to say about the callers of a changed symbol of `family`, or `None` when
+/// an ordinary call from another file is followed. Every indexed language is
+/// listed, and `cli_misleading_messages` checks each against the index.
+fn unknown_callers_note(family: Family) -> Option<&'static str> {
+    match family {
+        Family::Rust | Family::Script | Family::C | Family::Python | Family::Go => None,
+        Family::Java => Some(JAVA_CALLERS_UNKNOWN_NOTE),
+    }
+}
+
+/// Add [`unknown_callers_note`] for the changed files that define symbols. When
+/// all of them have one, "no callers found" would read as a result, so it goes.
+pub(crate) fn push_unknown_callers(changes: &[ChangedFile], notes: &mut Vec<String>) {
+    let found: Vec<Option<&str>> = changes
+        .iter()
+        .filter(|change| change.symbols.as_ref().is_some_and(|s| !s.is_empty()))
+        .map(|change| file_family(&change.path.to_string_lossy()).and_then(unknown_callers_note))
+        .collect();
+    if found.iter().all(Option::is_none) {
+        return;
+    }
+    if found.iter().all(Option::is_some) {
+        notes.retain(|note| note != NO_CALLER_NOTE && note != NO_REMOVED_CALLER_NOTE);
+    }
+    notes.extend(found.into_iter().flatten().map(str::to_string));
+    notes.sort_unstable();
+    notes.dedup();
+}
 
 fn unavailable_sentence(label: &str, exe: &str) -> String {
     format!(
@@ -491,6 +523,39 @@ fn query_callers_of(
     Ok(out)
 }
 
+/// The one definition of each edited seed that only declares a C or C++
+/// function, by its id, with the id of the seed (0868). A call goes to the
+/// definition, so a change of the declaration alone has no callers of its own.
+fn defined_elsewhere(conn: &Connection, seeds: &[Seed]) -> Result<BTreeMap<i64, i64>> {
+    let edited: BTreeSet<i64> = seeds
+        .iter()
+        .filter(|s| !s.is_unchanged() && file_family(&s.file_path) == Some(Family::C))
+        .map(|s| s.symbol_id)
+        .collect();
+    let mut defined = BTreeMap::new();
+    if edited.is_empty() {
+        return Ok(defined);
+    }
+    let mut definitions: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for pair in c_definitions(conn)? {
+        if edited.contains(&pair.declaration) {
+            definitions
+                .entry(pair.declaration)
+                .or_default()
+                .push(pair.definition);
+        }
+    }
+    for (declaration, found) in definitions {
+        // A definition that changed as well shows its callers as itself.
+        if let [one] = found.as_slice()
+            && !seeds.iter().any(|s| s.symbol_id == *one)
+        {
+            defined.insert(*one, declaration);
+        }
+    }
+    Ok(defined)
+}
+
 /// A file that uses a function outside any function (0798). No symbol is the
 /// caller, so it is no edge of the blast radius.
 struct FileUseOf {
@@ -648,6 +713,9 @@ pub(crate) fn compute_blast_with_removed(
     }
 
     let seed_ids: Vec<i64> = seeds.iter().map(|s| s.symbol_id).collect();
+    // The calls of a definition count for the declaration that was edited.
+    let defined = defined_elsewhere(conn, seeds)?;
+    let called_ids: Vec<i64> = seed_ids.iter().chain(defined.keys()).copied().collect();
     let total_budget = caps.total_edges;
     let mut all_edges: Vec<BlastEdge> = Vec::new();
 
@@ -659,7 +727,12 @@ pub(crate) fn compute_blast_with_removed(
         .map(|s| s.symbol_id)
         .chain(removed.ids.iter().copied())
         .collect();
-    let mut found = query_callers_of(conn, &seed_ids, false)?;
+    let mut found = query_callers_of(conn, &called_ids, false)?;
+    for raw in &mut found {
+        if let Some(&declaration) = defined.get(&raw.callee_id) {
+            raw.callee_id = declaration;
+        }
+    }
     found.extend(removed.edges.iter().cloned());
     let mut hop1_raw = collapse_pairs(found);
     // A reader has the changed files open already.
@@ -779,7 +852,12 @@ pub(crate) fn compute_blast_with_removed(
             .push("Hop >1 requested but no high-confidence hop-1 nodes to expand".to_string());
     }
 
-    let file_uses = query_file_uses_of(conn, &seed_ids)?;
+    let mut file_uses = query_file_uses_of(conn, &called_ids)?;
+    for used in &mut file_uses {
+        if let Some(&declaration) = defined.get(&used.callee_id) {
+            used.callee_id = declaration;
+        }
+    }
 
     // Bound seeds and zero edges: native resolution ran. Capability notes are
     // separate facts and are omitted when any edge or use was found.
@@ -933,7 +1011,14 @@ pub(crate) fn file_use_couplings(
     notes: &mut Vec<String>,
 ) -> Result<Vec<(i64, StructuralCoupling)>> {
     let touched: Vec<i64> = touched_seeds(seeds, packet).into_iter().collect();
-    let uses = query_file_uses_of(conn, &touched)?;
+    let defined = defined_elsewhere(conn, seeds)?;
+    let called: Vec<i64> = touched.iter().chain(defined.keys()).copied().collect();
+    let mut uses = query_file_uses_of(conn, &called)?;
+    for used in &mut uses {
+        if let Some(&declaration) = defined.get(&used.callee_id) {
+            used.callee_id = declaration;
+        }
+    }
     let seed_files: BTreeSet<&str> = seeds.iter().map(|s| s.file_path.as_str()).collect();
     let files: BTreeSet<(bool, String)> = uses
         .iter()

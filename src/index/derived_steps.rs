@@ -23,6 +23,9 @@ const KEY: &str = "derived_steps_done";
 /// A digest of the `go.mod` files: they say where a Go call goes (0863) and
 /// have no row in `project_files`.
 pub(crate) const GO_MODULES_KEY: &str = "go_modules";
+/// A digest of what the resolver takes from `Cargo.toml`, `package.json` and
+/// the script project files (0872): they have no row that changes with them.
+pub(crate) const MANIFESTS_KEY: &str = "resolver_manifests";
 
 /// The names that the output gives the skipped steps.
 pub(crate) const STEP_NAMES: [&str; 4] = ["call_graph", "routes", "data_models", "observability"];
@@ -283,15 +286,18 @@ fn inputs(conn: &Connection, program: &str) -> Result<String> {
         .into_diagnostic()?
         .collect::<std::result::Result<Vec<_>, _>>()
         .into_diagnostic()?;
-    let go_modules: Option<String> = conn
-        .query_row(
+    let metadata = |key: &str| -> Result<Option<String>> {
+        conn.query_row(
             "SELECT value FROM index_metadata WHERE key = ?1",
-            [GO_MODULES_KEY],
+            [key],
             |row| row.get(0),
         )
         .optional()
-        .into_diagnostic()?;
-    let bytes = serde_json::to_vec(&(program, generation, files, generated, go_modules))
+        .into_diagnostic()
+    };
+    let go_modules = metadata(GO_MODULES_KEY)?;
+    let manifests = metadata(MANIFESTS_KEY)?;
+    let bytes = serde_json::to_vec(&(program, generation, files, generated, go_modules, manifests))
         .into_diagnostic()?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }

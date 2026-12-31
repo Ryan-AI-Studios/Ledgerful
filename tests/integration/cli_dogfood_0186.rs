@@ -843,9 +843,10 @@ fn security_impact_changed_scope_is_changed__slow() {
         !human.contains("Security Policy Impact Analysis"),
         "never Analysis: {human}"
     );
+    // 0874: the "0 of N" line says that this is declared coverage.
     assert!(
-        !contains_declared_not_enforced(&human),
-        "CleanDiff must omit the declared one-liner: {human}"
+        contains_declared_not_enforced(&human),
+        "CleanDiff match count must carry the declared one-liner: {human}"
     );
     assert!(
         human.contains("0 of 8 policies match changed files"),
@@ -870,8 +871,8 @@ fn security_impact_human_titles_for_diff_and_inventory__slow() {
         "bare CleanDiff denominator: {human}"
     );
     assert!(
-        !contains_declared_not_enforced(&human),
-        "bare CleanDiff omits the declared one-liner: {human}"
+        contains_declared_not_enforced(&human),
+        "bare CleanDiff match count carries the declared one-liner: {human}"
     );
 
     let (human, stderr, code) = run_cli(root, &["security", "impact", "--inventory"]);

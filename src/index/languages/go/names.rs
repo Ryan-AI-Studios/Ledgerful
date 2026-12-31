@@ -2,6 +2,8 @@
 //! parameter, a variable, a constant or a type of a function has the name.
 
 use super::common::node_text;
+use super::facts::receiver_arguments;
+use super::receivers::Declarations;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
@@ -36,23 +38,75 @@ impl GoNames {
     }
 
     pub(crate) fn of(root: Node, content: &str) -> Self {
+        Self::walk(root, content, None)
+    }
+
+    /// [`Self::of`], and what each local name is given (0877).
+    pub(crate) fn with_declarations<'t>(root: Node<'t>, content: &str) -> (Self, Declarations<'t>) {
+        let mut declared = Declarations::default();
+        let names = Self::walk(root, content, Some(&mut declared));
+        (names, declared)
+    }
+
+    /// The imports alone, without a walk of the functions.
+    pub(crate) fn imports_only(root: Node, content: &str) -> Self {
         let mut names = Self::default();
         let mut cursor = root.walk();
-        // Without recursion. With each node, where the block around it ends;
-        // `None` outside every function.
-        let mut nodes = vec![(root, None::<usize>)];
-        while let Some((node, end)) = nodes.pop() {
-            names.take(node, end, content);
-            let inner = if opens_scope(node.kind()) {
-                Some(node.end_byte())
-            } else {
-                end
-            };
-            nodes.extend(node.children(&mut cursor).map(|child| (child, inner)));
+        for declaration in root.named_children(&mut cursor) {
+            if declaration.kind() != "import_declaration" {
+                continue;
+            }
+            let mut inner = declaration.walk();
+            for child in declaration.named_children(&mut inner) {
+                if child.kind() == "import_spec" {
+                    names.import(child, content);
+                    continue;
+                }
+                let mut specs = child.walk();
+                for spec in child.named_children(&mut specs) {
+                    if spec.kind() == "import_spec" {
+                        names.import(spec, content);
+                    }
+                }
+            }
         }
+        names.sort_imports();
         names
-            .imports
+    }
+
+    fn sort_imports(&mut self) {
+        self.imports
             .sort_by(|a, b| a.path.cmp(&b.path).then(a.alias.cmp(&b.alias)));
+    }
+
+    fn walk<'t>(
+        root: Node<'t>,
+        content: &str,
+        mut declared: Option<&mut Declarations<'t>>,
+    ) -> Self {
+        let mut names = Self::default();
+        let mut cursor = root.walk();
+        // Without recursion, in the order of the source. With each node, where
+        // the block around it starts and ends; `None` outside every function.
+        let mut nodes = vec![(root, None::<(usize, usize)>)];
+        while let Some((node, scope)) = nodes.pop() {
+            names.take(node, scope.map(|scope| scope.1), content);
+            if let Some(declared) = declared.as_deref_mut() {
+                declared.take(node, scope, content);
+            }
+            let inner = if opens_scope(node.kind()) {
+                Some((node.start_byte(), node.end_byte()))
+            } else {
+                scope
+            };
+            let first = nodes.len();
+            nodes.extend(node.children(&mut cursor).map(|child| (child, inner)));
+            nodes[first..].reverse();
+        }
+        if let Some(declared) = declared {
+            declared.sort();
+        }
+        names.sort_imports();
         for ranges in names.local.values_mut() {
             ranges.sort_unstable();
             ranges.dedup_by(|next, kept| {
@@ -125,13 +179,26 @@ impl GoNames {
             return;
         };
         let range = (body.start_byte(), body.end_byte());
+        // A type parameter counts from the signature on.
+        let whole = (function.start_byte(), body.end_byte());
         let mut cursor = function.walk();
         for field in ["type_parameters", "receiver", "parameters", "result"] {
+            let range = if field == "type_parameters" {
+                whole
+            } else {
+                range
+            };
             let Some(list) = function.child_by_field_name(field) else {
                 continue;
             };
             for declaration in list.named_children(&mut cursor) {
                 self.named(declaration, range, content);
+            }
+        }
+        // `T` of `func (s *Stack[T])` is a type parameter too.
+        if let Some(receiver) = function.child_by_field_name("receiver") {
+            for name in receiver_arguments(receiver, content) {
+                self.add(name, whole);
             }
         }
     }
@@ -171,7 +238,15 @@ impl GoNames {
     /// The imports that the name `x` can be at the byte `at`: the one with that
     /// alias, else every one without an alias, as only the package says its name.
     pub(crate) fn imports_of(&self, x: &str, at: usize) -> Vec<&GoImport> {
-        if self.is_local(x, at) || x == "." {
+        if self.is_local(x, at) {
+            return Vec::new();
+        }
+        self.imports_named(x)
+    }
+
+    /// [`Self::imports_of`] where no local name can hide one, as in a type.
+    pub(crate) fn imports_named(&self, x: &str) -> Vec<&GoImport> {
+        if x == "." {
             return Vec::new();
         }
         let aliased = |import: &&GoImport| import.alias.as_deref() == Some(x);

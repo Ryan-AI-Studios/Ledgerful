@@ -5,7 +5,7 @@ use crate::commands::hook_sidecar::{
 };
 use crate::ledger::*;
 use crate::state::StateError;
-use crate::state::damaged_database::damaged_database_help;
+use crate::state::damaged_database::{Look, damaged_database_help, ledger_table_advice};
 use crate::state::storage::StorageManager;
 use crate::util::clock::{Clock, SystemClock};
 use chrono::{DateTime, Utc};
@@ -184,13 +184,21 @@ fn apply_exit_code(
     let strict = strict_observe_signal || strict_env;
 
     if config.gate.is_enforce() {
-        std::process::exit(1);
+        std::process::exit(blocked_exit_code(
+            pending_count,
+            unaudited_count,
+            run_by_ledger_gate(),
+        ));
     }
 
     // Single emission via cli_summary (0093 DoD-9). Level-split writer routes
     // warn! → stderr so `ledger status --json` keeps stdout JSON-only.
+    let only_open =
+        unaudited_count == 0 && !signals.promote_orphan && !signals.head_uncovered && !strict;
     let remediation = if signals.promote_orphan {
         RECOVER_HINT
+    } else if only_open {
+        open_transactions_hint(pending_count, config.intent.required != "never")
     } else {
         "Set gate to enforce for blocking exit codes, or pass --strict-observe-signal for exit 2."
     };
@@ -204,7 +212,33 @@ fn apply_exit_code(
         remediation
     );
     if strict {
-        std::process::exit(2);
+        // The ledger gate hook reads one code for work that blocks.
+        std::process::exit(if run_by_ledger_gate() {
+            blocked_exit_code(pending_count, unaudited_count, true)
+        } else {
+            2
+        });
+    }
+}
+
+/// The end of the observe warning when open transactions are its only reason.
+/// The commit hook links one open transaction to the next commit, whatever that
+/// commit holds, and of several only the one of the same entity. With
+/// `intent.required = "never"` it does nothing.
+fn open_transactions_hint(pending_count: usize, hooks_record: bool) -> &'static str {
+    match (pending_count, hooks_record) {
+        (1, true) => {
+            "This warning blocks nothing. With the Ledgerful commit hooks, your next commit records the open transaction. To close it without a commit, run `ledgerful ledger commit <tx-id> --summary '...' --reason '...'`."
+        }
+        (1, false) => {
+            "This warning blocks nothing. Close the open transaction with `ledgerful ledger commit <tx-id> --summary '...' --reason '...'`."
+        }
+        (_, false) => {
+            "This warning blocks nothing. Close each open transaction with `ledgerful ledger commit <tx-id> --summary '...' --reason '...'`."
+        }
+        (_, true) => {
+            "This warning blocks nothing. With the Ledgerful commit hooks, your next commit records the open transaction of the same file or folder, if there is one. The others stay open until you run `ledgerful ledger commit <tx-id> --summary '...' --reason '...'`."
+        }
     }
 }
 
@@ -223,24 +257,76 @@ pub struct LedgerStatusOpts {
     pub strict_observe_signal: bool,
 }
 
+/// The ledger gate hook sets this on the check it runs (0874). The hook names
+/// the steps for open transactions and drift on exit 1 only, so under it a check
+/// that fails for another reason ends with `GATE_OTHER_REASON_EXIT`. A release
+/// that does not read it ends with 1 for every reason.
+const LEDGER_GATE_ENV: &str = "LEDGERFUL_LEDGER_GATE";
+const GATE_OTHER_REASON_EXIT: i32 = 3;
+
+fn run_by_ledger_gate() -> bool {
+    std::env::var_os(LEDGER_GATE_ENV).is_some_and(|value| !value.is_empty())
+}
+
+/// The exit code of a would-block in enforce mode.
+fn blocked_exit_code(pending_count: usize, unaudited_count: usize, by_gate: bool) -> i32 {
+    if by_gate && pending_count == 0 && unaudited_count == 0 {
+        GATE_OTHER_REASON_EXIT
+    } else {
+        1
+    }
+}
+
+/// The advice of `doctor` for a ledger table that is missing or cannot be read
+/// (0874). An older database keeps its own message, as it does not open here. A
+/// newer one opens, and gets the text for a newer database in this place (0876).
+fn unreadable_table_advice() -> Option<String> {
+    let layout = get_layout().ok()?;
+    let storage = StorageManager::open_read_only_sqlite_only(&layout).ok()?;
+    let version: i64 = storage
+        .get_connection()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .ok()?;
+    if usize::try_from(version).ok()? < crate::state::migrations::get_migrations_count() {
+        return None;
+    }
+    ledger_table_advice(
+        storage.get_connection(),
+        layout.state_subdir().as_std_path(),
+        Look::Whole,
+    )
+}
+
 pub fn execute_ledger_status(opts: LedgerStatusOpts) -> Result<()> {
     let gate = opts.exit_code;
     let result = ledger_status(opts);
-    // The hooks that call this print advice on pending work and drift after a
-    // failure; it does not fit a database that this release cannot read (0849)
-    // or that is damaged (0851).
-    if gate
-        && let Err(error) = &result
-        && (matches!(
+    let Err(error) = result else {
+        return Ok(());
+    };
+    let advice = unreadable_table_advice();
+    if gate {
+        // The hooks print advice on pending work and drift after exit 1; it does
+        // not fit a check that could not be made.
+        if run_by_ledger_gate() {
+            crate::output::requested_exit::replace_exit(GATE_OTHER_REASON_EXIT);
+        }
+        // A database that this release cannot read (0849) or that is damaged
+        // (0851, 0874): an older hook prints its advice whatever the reason.
+        if matches!(
             error.downcast_ref::<StateError>(),
             Some(StateError::SchemaTooNew { .. })
-        ) || damaged_database_help(error).is_some())
-    {
-        eprintln!(
-            "[Ledgerful] The project data could not be read, so pending transactions and drift were not checked."
-        );
+        ) || advice.is_some()
+            || damaged_database_help(&error).is_some()
+        {
+            eprintln!(
+                "[Ledgerful] The project data could not be read, so pending transactions and drift were not checked."
+            );
+        }
     }
-    result
+    match advice {
+        Some(advice) => Err(miette::miette!(help = advice, "{error}")),
+        None => Err(error),
+    }
 }
 
 fn ledger_status(opts: LedgerStatusOpts) -> Result<()> {
@@ -1342,5 +1428,15 @@ mod status_json_tests {
             "Ledger [/repo]: 0 pending, 0 unaudited drift. CRITICAL [HEAD_UNCOVERED]"
         );
         assert!(recover.is_none());
+    }
+
+    #[test]
+    fn only_the_gate_hook_gets_another_code_for_a_block_without_work() {
+        assert_eq!(blocked_exit_code(1, 0, true), 1);
+        assert_eq!(blocked_exit_code(0, 1, true), 1);
+        assert_eq!(blocked_exit_code(0, 0, true), GATE_OTHER_REASON_EXIT);
+        // Without the hook every block stays 1.
+        assert_eq!(blocked_exit_code(0, 0, false), 1);
+        assert_eq!(blocked_exit_code(1, 1, false), 1);
     }
 }

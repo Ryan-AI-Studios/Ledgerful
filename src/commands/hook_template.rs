@@ -19,7 +19,7 @@ use crate::commands::hook_repair::{
 
 /// Product template version stamped into marker comments (`:vN`).
 pub const VERIFY_GATE_TEMPLATE_VERSION: u32 = 4;
-pub const LEDGER_GATE_TEMPLATE_VERSION: u32 = 3;
+pub const LEDGER_GATE_TEMPLATE_VERSION: u32 = 4;
 pub const INTENT_GATE_TEMPLATE_VERSION: u32 = 3;
 pub const POST_COMMIT_GATE_TEMPLATE_VERSION: u32 = 3;
 pub const POST_MERGE_GATE_TEMPLATE_VERSION: u32 = 1;
@@ -93,17 +93,28 @@ impl GateKind {
 // ---------------------------------------------------------------------------
 
 /// Ledger cleanliness gate (pre-commit / pre-push). `{bypass_command}` substituted.
+///
+/// The steps for open transactions and drift, and the bypass, come after exit 1
+/// only (0874). Under `LEDGERFUL_LEDGER_GATE` the check ends with another code
+/// for every other reason. Older binaries ignore it and end with 1, or with 2 in
+/// strict observe mode, which keeps the steps. The code is taken with `||`, so a hook with `set -e` goes on.
 pub fn ledger_gate_block(bypass_command: &str) -> String {
     format!(
         "\
 # ledgerful-ledger-gate:v{LEDGER_GATE_TEMPLATE_VERSION} auto-installed by `ledgerful init`
 if command -v ledgerful >/dev/null 2>&1; then
-    if ! ledgerful ledger status --compact --exit-code --verify-signatures; then
+    ledgerful_gate=0
+    LEDGERFUL_LEDGER_GATE=1 ledgerful ledger status --compact --exit-code --verify-signatures || ledgerful_gate=$?
+    if [ \"$ledgerful_gate\" -eq 1 ] || [ \"$ledgerful_gate\" -eq 2 ]; then
         echo \"[Ledgerful] Blocked by ledger state.\"
         echo \"[Ledgerful] Resolve with:\"
         echo \"[Ledgerful]   Pending tx:  ledgerful ledger commit <tx-id> --summary '...' --reason '...'\"
         echo \"[Ledgerful]   Drift:       ledgerful ledger reconcile --all --reason '...'\"
         echo \"[Ledgerful] Fix the issues or bypass with: {bypass_command}\"
+        exit 1
+    fi
+    if [ \"$ledgerful_gate\" -ne 0 ]; then
+        echo \"[Ledgerful] Blocked: the ledger check failed for the reason above.\"
         exit 1
     fi
 fi
@@ -168,7 +179,23 @@ fi
 // ---------------------------------------------------------------------------
 
 fn historical_ledger_gate_bodies(bypass_command: &str) -> Vec<String> {
-    vec![format!(
+    // Unstamped, then v3: the steps after every failure.
+    let v3 = format!(
+        "\
+# ledgerful-ledger-gate:v3 auto-installed by `ledgerful init`
+if command -v ledgerful >/dev/null 2>&1; then
+    if ! ledgerful ledger status --compact --exit-code --verify-signatures; then
+        echo \"[Ledgerful] Blocked by ledger state.\"
+        echo \"[Ledgerful] Resolve with:\"
+        echo \"[Ledgerful]   Pending tx:  ledgerful ledger commit <tx-id> --summary '...' --reason '...'\"
+        echo \"[Ledgerful]   Drift:       ledgerful ledger reconcile --all --reason '...'\"
+        echo \"[Ledgerful] Fix the issues or bypass with: {bypass_command}\"
+        exit 1
+    fi
+fi
+"
+    );
+    let unstamped = format!(
         "\
 # ledgerful-ledger-gate: auto-installed by `ledgerful init`
 if command -v ledgerful &>/dev/null; then
@@ -182,7 +209,8 @@ if command -v ledgerful &>/dev/null; then
     fi
 fi
 "
-    )]
+    );
+    vec![unstamped, v3]
 }
 
 fn historical_verify_gate_bodies(bypass_command: &str) -> Vec<String> {
@@ -1402,6 +1430,33 @@ mod tests {
     }
 
     #[test]
+    fn classify_v3_ledger_gate_as_stale() {
+        let bypass = "git commit --no-verify";
+        let v3 = &historical_ledger_gate_bodies(bypass)[1];
+        assert!(v3.starts_with("# ledgerful-ledger-gate:v3 "), "{v3}");
+        assert_eq!(
+            classify_block(GateKind::Ledger, v3, bypass),
+            TemplateClass::Stale
+        );
+        let current = ledger_gate_block(bypass);
+        assert!(
+            current.starts_with("# ledgerful-ledger-gate:v4 "),
+            "{current}"
+        );
+        assert!(current.contains("-eq 1 ] || "), "{current}");
+        assert_eq!(
+            classify_block(GateKind::Ledger, &current, bypass),
+            TemplateClass::Current
+        );
+        // The whole block, with its nested ifs, is what a refresh replaces.
+        let hook = format!("#!/bin/sh\n{current}echo after\n");
+        assert!(matches!(
+            extract_marker_block(&hook, GateKind::Ledger),
+            MarkerExtract::Found { block, .. } if block == current
+        ));
+    }
+
+    #[test]
     fn classify_custom_verify_as_unknown() {
         let custom = "\
 # ledgerful-verify-gate: full quality gate before push
@@ -1588,7 +1643,7 @@ if command -v ledgerful &>/dev/null; then
         );
         let after = fs::read_to_string(&hook).unwrap();
         assert!(after.contains("# ledgerful-verify-gate:v4"));
-        assert!(after.contains("# ledgerful-ledger-gate:v3"));
+        assert!(after.contains("# ledgerful-ledger-gate:v4"));
 
         let r2 = refresh_product_templates_at(&root, false).unwrap();
         assert!(r2.refreshed.is_empty(), "second apply should no-op");

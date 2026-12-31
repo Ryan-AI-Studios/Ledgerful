@@ -13,8 +13,9 @@ use std::path::Path;
 use super::ecosystem::{FastEcosystem, NO_PLANNER_TRIGGER};
 use super::embedded::{self, EmbeddedDecision};
 use super::non_code::{
-    all_non_code_cheap, any_include_str_material, any_packaging_or_bump_script, is_git_ignore_file,
-    is_legacy_material_path, is_non_code_cheap_path, union_include_str_material_stems,
+    all_non_code_cheap, any_include_str_material, any_packaging_or_bump_script,
+    is_document_or_image, is_git_ignore_file, is_legacy_material_path, is_non_code_cheap_path,
+    is_packaging_or_bump_script, normalize_cheap_path, union_include_str_material_stems,
 };
 use super::shared_infra::touches_shared_infra;
 
@@ -24,6 +25,34 @@ use super::shared_infra::touches_shared_infra;
 mod bounded_mapping;
 
 const BUMP_MANIFESTS_STEM: &str = "bump_manifests";
+
+/// The path of a change, and the one it was renamed from.
+fn both_paths(change: &crate::impact::packet::ChangedFile) -> impl Iterator<Item = &Path> {
+    std::iter::once(change.path.as_path()).chain(change.old_path.as_deref())
+}
+
+/// 0874: the changed files of a Rust run that no check of the fast plan covers:
+/// no document or image, no file type the fast check knows, and none that Rust
+/// code reads. The run passes all the same, and names them. The sources are read
+/// only when there is such a file.
+pub(crate) fn paths_not_examined(repo_root: &Path, packet: &ImpactPacket) -> Vec<String> {
+    let candidates: Vec<String> = packet
+        .changes
+        .iter()
+        .flat_map(both_paths)
+        .filter(|path| {
+            // A known type is mapped to tests or refused, but not below `docs/`.
+            !is_document_or_image(path)
+                && (!is_legacy_material_path(path) || is_non_code_cheap_path(path))
+                && !is_packaging_or_bump_script(path)
+        })
+        .map(normalize_cheap_path)
+        .collect();
+    embedded::decide(repo_root, &candidates, |_| false)
+        .no_dependency
+        .into_iter()
+        .collect()
+}
 
 /// Query `test_mapping` for the test files that cover the changed source
 /// files. Returns a sorted, deduplicated list of nextest `test()` stems.
@@ -756,6 +785,25 @@ pub(crate) fn classify_fast_plan_prefix(
         }
         Some(FastEcosystem::Node) => {
             emb.needs_mapping.is_empty() && super::node::only_cheap_docs(packet)
+        }
+        // 0874: without a planner documents and images pass without a check, and
+        // nothing else does. Packaging templates keep their own step (0203).
+        None if !packet
+            .changes
+            .iter()
+            .flat_map(both_paths)
+            .all(|path| is_document_or_image(path) || is_packaging_or_bump_script(path)) =>
+        {
+            false
+        }
+        None if !packet.changes.is_empty()
+            && packet
+                .changes
+                .iter()
+                .flat_map(both_paths)
+                .all(is_document_or_image) =>
+        {
+            emb.needs_mapping.is_empty()
         }
         _ => {
             emb.needs_mapping.is_empty()

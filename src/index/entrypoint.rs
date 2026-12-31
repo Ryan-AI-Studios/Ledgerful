@@ -1,7 +1,9 @@
 use crate::index::symbols::Symbol;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 
+mod go;
 mod python;
 mod rust;
 pub(crate) mod typescript;
@@ -71,6 +73,40 @@ pub struct SymbolClassification {
     pub kind: EntrypointKind,
     pub confidence: f64,
     pub evidence: String,
+}
+
+/// Sets `entrypoint_kind` on each function of `content` that is an entry point or
+/// a handler, for a change run, which reads symbols from the source and not from
+/// the index. The classification is the one of the index; Go has its own here,
+/// which the index does not use. Only a mark about the function itself counts
+/// (confidence 0.9 and up): one that a file gives to all its public symbols, as an
+/// entry file, a default export or a Flask application file does, names no one.
+pub(crate) fn mark_own_entrypoints(path: &Path, content: &str, symbols: &mut [Symbol]) {
+    let Some(extension) = path.extension().and_then(|e| e.to_str()) else {
+        return;
+    };
+    let file = path.to_string_lossy().replace('\\', "/");
+    let found = match extension {
+        "rs" => detect_rust_entrypoints(content, symbols),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => {
+            detect_typescript_entrypoints(content, symbols, &file)
+        }
+        "py" => detect_python_entrypoints(content, symbols, &file),
+        "go" => go::detect_go_entrypoints(path, content, symbols),
+        _ => return,
+    };
+    for class in found {
+        let told = matches!(
+            class.kind,
+            EntrypointKind::Entrypoint | EntrypointKind::Handler
+        );
+        if !told || class.confidence < 0.9 {
+            continue;
+        }
+        if let Some(symbol) = class.position.and_then(|at| symbols.get_mut(at)) {
+            symbol.entrypoint_kind = Some(class.kind.as_str().to_string());
+        }
+    }
 }
 
 /// The attributes or decorators of the functions of a file: name, then the start of
@@ -158,6 +194,59 @@ mod tests {
                 "{told:?}"
             );
         }
+    }
+
+    /// `name KIND` of each symbol that a change run marks.
+    fn marked(file: &str, content: &str) -> Vec<String> {
+        let path = std::path::Path::new(file);
+        let symbols = crate::index::languages::parse_symbols(path, content);
+        let mut symbols = symbols.unwrap().unwrap();
+        mark_own_entrypoints(path, content, &mut symbols);
+        let mut told: Vec<String> = symbols
+            .iter()
+            .filter_map(|s| Some(format!("{} {}", s.name, s.entrypoint_kind.as_ref()?)))
+            .collect();
+        told.sort();
+        told
+    }
+
+    /// 0875: a change run marks an entry point or handler, and nothing else.
+    #[test]
+    fn a_change_run_marks_entry_points_and_handlers() {
+        let rust = "fn main() {}\n#[actix_web::get(\"/\")]\nasync fn index() {}\n\
+                    pub fn helper() {}\nfn plain() {}\n";
+        assert_eq!(
+            marked("src/main.rs", rust),
+            ["index HANDLER", "main ENTRYPOINT"]
+        );
+        let python = "@app.get('/')\ndef index():\n    pass\n\ndef main():\n    pass\n\n\
+                      def helper():\n    pass\n\nif __name__ == '__main__':\n    main()\n";
+        assert_eq!(
+            marked("app/a.py", python),
+            ["index HANDLER", "main ENTRYPOINT"]
+        );
+        let typescript = "export function getUser(req, res) {}\nexport function helper() {}\n\
+                          app.get('/u', getUser);\n";
+        assert_eq!(marked("src/index.ts", typescript), ["getUser HANDLER"]);
+        let go = "package main\n\nimport \"net/http\"\n\n\
+                  func health(w http.ResponseWriter, r *http.Request) {}\n\n\
+                  func helper() {}\n\n\
+                  func main() {\n\thttp.HandleFunc(\"/health/{id}\", health)\n}\n";
+        assert_eq!(marked("main.go", go), ["health HANDLER", "main ENTRYPOINT"]);
+    }
+
+    /// 0875: a mark that a file gives to all its public symbols names no one, and
+    /// `main` of a Go package other than `main` is no entry point.
+    #[test]
+    fn a_change_run_marks_no_symbol_for_its_file_alone() {
+        let export = "export default function App() {}\nexport function helper() {}\n";
+        assert_eq!(marked("src/index.ts", export), Vec::<String>::new());
+        let flask = "app = Flask(__name__)\n\ndef helper():\n    pass\n";
+        assert_eq!(marked("app/a.py", flask), Vec::<String>::new());
+        assert_eq!(
+            marked("lib/a.go", "package lib\n\nfunc main() {}\n"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

@@ -538,48 +538,49 @@ impl IncrementalSyncEngine {
                     .get(&caller_symbol_id)
                     .cloned()
                     .unwrap_or_else(|| symbol_urn(NodeKind::Symbol, &relative, &call.caller_name));
-                let resolved = resolve_edge(call, input);
-                if !keeps_row(call, caller_symbol_id, &resolved, &mut linked) {
-                    continue;
-                }
-                let resolution_status = resolved.status.as_str();
-                let kind = call.row_kind(resolved.callee_symbol_id.is_some());
-                let confidence = if kind == call.call_kind {
-                    call.confidence
-                } else {
-                    kind.default_confidence()
-                };
+                for resolved in resolve_edge(call, input).each() {
+                    if !keeps_row(call, caller_symbol_id, &resolved, &mut linked) {
+                        continue;
+                    }
+                    let resolution_status = resolved.status.as_str();
+                    let kind = call.row_kind(resolved.callee_symbol_id.is_some());
+                    let confidence = if kind == call.call_kind {
+                        call.confidence
+                    } else {
+                        kind.default_confidence()
+                    };
 
-                tx.execute(
-                    "INSERT INTO structural_edges \
-                     (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, \
-                      unresolved_callee, call_kind, resolution_status, confidence, evidence) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                    rusqlite::params![
-                        caller_symbol_id,
-                        file_id,
-                        resolved.callee_symbol_id,
-                        resolved.callee_file_id,
-                        resolved.unresolved_callee,
-                        kind.as_str(),
-                        resolution_status,
-                        confidence,
-                        stored_evidence(&call.evidence),
-                    ],
-                )
-                .into_diagnostic()?;
+                    tx.execute(
+                        "INSERT INTO structural_edges \
+                         (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, \
+                          unresolved_callee, call_kind, resolution_status, confidence, evidence) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        rusqlite::params![
+                            caller_symbol_id,
+                            file_id,
+                            resolved.callee_symbol_id,
+                            resolved.callee_file_id,
+                            resolved.unresolved_callee,
+                            kind.as_str(),
+                            resolution_status,
+                            confidence,
+                            stored_evidence(&call.evidence),
+                        ],
+                    )
+                    .into_diagnostic()?;
 
-                if resolution_status == "RESOLVED"
-                    && let Some(callee_id) = resolved.callee_symbol_id
-                    && let Some(target) = symbol_maps.urn_by_symbol_id.get(&callee_id)
-                {
-                    record.new_edges.push(GraphEdge {
-                        source: caller_urn.clone(),
-                        target: target.clone(),
-                        relation: EdgeKind::Calls,
-                        confidence,
-                        provenance_id: "incremental_sync".to_string(),
-                    });
+                    if resolution_status == "RESOLVED"
+                        && let Some(callee_id) = resolved.callee_symbol_id
+                        && let Some(target) = symbol_maps.urn_by_symbol_id.get(&callee_id)
+                    {
+                        record.new_edges.push(GraphEdge {
+                            source: caller_urn.clone(),
+                            target: target.clone(),
+                            relation: EdgeKind::Calls,
+                            confidence,
+                            provenance_id: "incremental_sync".to_string(),
+                        });
+                    }
                 }
             }
             // No graph store edge: there is no caller node.
@@ -775,7 +776,7 @@ impl IncrementalSyncEngine {
 
         let bindings_by_file = load_all_file_bindings(conn)?;
         // As in the call graph builder: no import means a file that is gone.
-        let imports = ImportIndex::new(
+        let mut imports = ImportIndex::new(
             repo_path,
             file_paths
                 .iter()
@@ -783,6 +784,16 @@ impl IncrementalSyncEngine {
                 .map(|(id, path)| (*id, path.as_str())),
         );
 
+        imports.read_java(
+            declared
+                .iter()
+                .map(|(id, _, _, metadata)| (*id, Some(metadata.as_str()))),
+        );
+        imports.read_go(
+            declared
+                .iter()
+                .map(|(id, _, _, metadata)| (*id, Some(metadata.as_str()))),
+        );
         let rust_facts = RustFacts::new(
             &imports,
             declared.iter().map(|(id, fid, name, metadata)| {

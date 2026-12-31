@@ -1,6 +1,6 @@
 use super::*;
 use crate::index::call_facts::LOOSE_CALLS;
-use crate::index::resolve::{Family, file_family};
+use crate::index::resolve::{Family, c_definitions, file_family};
 use crate::index::unnamed_tests;
 
 impl<'a> ConfidenceScorer<'a> {
@@ -50,6 +50,28 @@ impl<'a> ConfidenceScorer<'a> {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether the row only declares a C or C++ function whose definition is
+    /// used (0868): the calls go to the definition, so the declaration has none.
+    pub(super) fn declares_used_function(&self, symbol: &Symbol, file_path: &Path) -> Result<bool> {
+        if file_family(&file_path.to_string_lossy()) != Some(Family::C) {
+            return Ok(false);
+        }
+        let Some(symbol_id) = self.find_symbol_id(symbol, file_path)? else {
+            return Ok(false);
+        };
+        if let Some(ids) = self.used_c_declarations.borrow().as_ref() {
+            return Ok(ids.contains(&symbol_id));
+        }
+        let loaded: HashSet<i64> = c_definitions(self.storage.get_connection())?
+            .into_iter()
+            .filter(|pair| pair.used)
+            .map(|pair| pair.declaration)
+            .collect();
+        let hit = loaded.contains(&symbol_id);
+        *self.used_c_declarations.borrow_mut() = Some(loaded);
+        Ok(hit)
     }
 
     /// A method that an unbound call may reach is unknown, not dead (lock 4,

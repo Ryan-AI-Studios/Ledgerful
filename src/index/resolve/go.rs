@@ -2,14 +2,16 @@
 //!
 //! `package.Function()` follows the import: the `go.mod` files say which folder
 //! the path is, and the `package` line of its files says its name. A plain call
-//! stays in its folder. Nothing tells the type of another receiver, so such a
-//! method call is matched by name.
+//! stays in its folder. A method call follows the written type of its receiver
+//! (0877, [`super::go_types`]); where that is not known, it is matched by name.
+//! A function that is written once for each build is linked in each (0880).
 
+use super::go_types::{prefer_type_methods, typed_method};
 use super::{
     Family, ImportIndex, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, resolved,
     unlinked_call, unresolved,
 };
-use crate::index::call_graph::{CallEdge, CallKind, GO_EVIDENCE};
+use crate::index::call_graph::{CallEdge, CallKind, go_marks};
 use crate::index::languages::go::{default_package_name, top_words};
 use std::collections::{HashMap, HashSet};
 
@@ -20,6 +22,8 @@ pub(super) struct GoProject {
     modules: Vec<(String, String)>,
     /// The folders with indexed Go files.
     packages: HashMap<String, Package>,
+    /// The name in the `package` clause of each file.
+    clauses: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -39,12 +43,13 @@ impl GoProject {
         read: &impl Fn(&str) -> Option<String>,
     ) -> Self {
         let mut folders: HashMap<String, Vec<&str>> = HashMap::new();
-        for (_, path) in files {
+        for (_, path) in files.filter(|(_, path)| !ignored(path)) {
             folders
                 .entry(folder_of(path).to_string())
                 .or_default()
                 .push(path);
         }
+        let mut clauses = HashMap::new();
         let packages = folders
             .into_iter()
             .map(|(folder, mut paths)| {
@@ -61,9 +66,13 @@ impl GoProject {
                     if let Some(words) = words.as_mut() {
                         top_words(&text, words);
                     }
+                    let clause = package_clause(&text);
+                    if let Some(clause) = &clause {
+                        clauses.insert(path.to_string(), clause.clone());
+                    }
                     let settled = name.as_deref().is_some_and(|name| name != "main");
                     if !settled && !path.ends_with("_test.go") {
-                        name = package_clause(&text).or(name);
+                        name = clause.or(name);
                     }
                 }
                 (folder, Package { name, words })
@@ -82,12 +91,42 @@ impl GoProject {
             })
             .collect();
         modules.sort_unstable();
-        Self { modules, packages }
+        Self {
+            modules,
+            packages,
+            clauses,
+        }
+    }
+
+    /// Whether a call of the file `caller` can mean what the file `path` has,
+    /// by their packages: a folder can also hold a generator of package `main`.
+    /// In its own folder that is the caller's package, or the one that its
+    /// `_test` package tests; elsewhere the package of the folder.
+    fn reachable(&self, caller: &str, path: &str) -> bool {
+        let folder = folder_of(path);
+        let own_folder = folder == folder_of(caller);
+        // The test files of a folder are built with no other one.
+        if !own_folder && path.ends_with("_test.go") {
+            return false;
+        }
+        let Some(package) = self.clauses.get(path) else {
+            return true;
+        };
+        if own_folder {
+            self.clauses.get(caller).is_none_or(|own| {
+                own == package || own.strip_suffix("_test") == Some(package.as_str())
+            })
+        } else {
+            self.packages
+                .get(folder)
+                .and_then(|found| found.name.as_ref())
+                .is_none_or(|name| name == package)
+        }
     }
 
     /// The folder of the project that the file `caller` means by the import
     /// `path`; `None` for a package from outside.
-    fn folder(&self, caller: &str, path: &str) -> Option<String> {
+    pub(super) fn folder(&self, caller: &str, path: &str) -> Option<String> {
         let matches = self
             .modules
             .iter()
@@ -124,7 +163,7 @@ impl GoProject {
 
     /// The name of the package that the import `path` of `caller` brings in
     /// without an alias, and its folder when it is of the project.
-    fn package<'p>(&'p self, caller: &str, path: &'p str) -> (&'p str, Option<String>) {
+    pub(super) fn package<'p>(&'p self, caller: &str, path: &'p str) -> (&'p str, Option<String>) {
         let folder = self
             .folder(caller, path)
             .filter(|folder| self.packages.contains_key(folder));
@@ -138,7 +177,7 @@ impl GoProject {
     /// it by name, can only be one of `paths` (0865): the folder declares no
     /// `x`, and one of them is from outside, so its package name is not known.
     /// A `.` among them means that this cannot be told.
-    fn only_outside<'p>(
+    pub(super) fn only_outside<'p>(
         &self,
         caller: &str,
         x: &str,
@@ -175,7 +214,7 @@ fn below<'p>(path: &'p str, module: &str) -> Option<&'p str> {
     }
 }
 
-fn folder_of(path: &str) -> &str {
+pub(super) fn folder_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
@@ -250,11 +289,11 @@ pub(crate) fn resolve_go(
     }
     let index = input.imports?.index;
     let caller = index.path_of(input.caller_file_id)?;
-    let (evidence, mark) = call
-        .evidence
-        .rsplit_once(GO_EVIDENCE)
-        .unwrap_or((&call.evidence, ""));
-    let mut words = mark.split(' ').filter(|word| !word.is_empty());
+    let (evidence, receiver, mark) = go_marks(&call.evidence);
+    let mut words = mark
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|word| !word.is_empty());
     let x = words.next().unwrap_or_default();
     let name = input.callee_name.rsplit('.').next().unwrap_or_default();
 
@@ -288,9 +327,17 @@ pub(crate) fn resolve_go(
         (Some(("C", None)), None) if input.may_be_foreign_call() => ambiguous(&written),
         (Some(_), _) => unresolved(&written),
         (None, _) if evidence.starts_with("generic_call:") => unresolved(&written),
-        (None, _) if !methods => unlinked_call(name),
-        (None, _) if index.go().only_outside(caller, x, paths) => unresolved(&written),
-        (None, _) => method(input, index, caller, name),
+        (None, _) => {
+            let typed =
+                receiver.and_then(|receiver| typed_method(input, index, caller, receiver, name));
+            match typed {
+                // Outside every function only a link counts.
+                Some(found) if methods || found.callee_symbol_id.is_some() => found,
+                _ if !methods => unlinked_call(name),
+                _ if index.go().only_outside(caller, x, paths) => unresolved(&written),
+                _ => method(input, index, caller, name),
+            }
+        }
     })
 }
 
@@ -327,11 +374,12 @@ fn method(
 ) -> ResolveResult {
     let in_test = caller.ends_with("_test.go");
     let exported = name.starts_with(char::is_uppercase);
-    let targets = functions(input, index, name, |c, path| {
+    let mut targets = functions(input, index, name, |c, path| {
         c.qualified_name.contains('.')
             && (exported || folder_of(path) == folder_of(caller))
             && (in_test || !path.ends_with("_test.go"))
     });
+    prefer_type_methods(index, &mut targets);
     one_of(input, name, targets)
 }
 
@@ -344,12 +392,25 @@ fn functions<'a>(
 ) -> Vec<&'a ResolveCandidate> {
     let named = input.candidates_by_bare_name.get(name);
     let mut found = input.callable(named.map(Vec::as_slice).unwrap_or_default());
-    found.retain(|c| index.path_of(c.file_id).is_some_and(|path| keep(c, path)));
+    found.retain(|c| {
+        let path = index.path_of(c.file_id);
+        path.is_some_and(|path| {
+            (!ignored(path) || c.file_id == input.caller_file_id) && keep(c, path)
+        })
+    });
     found
 }
 
-/// The only target, or of several the only one of the calling file.
-fn one_of(
+/// Whether Go never builds the file, on no system: its name begins with `_`,
+/// as that of a disabled copy (`_open_darwin.go`), or with `.` (0880).
+pub(super) fn ignored(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with(['_', '.'])
+}
+
+/// The only target, or of several the only one of the calling file. Several
+/// that are one function for several builds are all linked.
+pub(super) fn one_of(
     input: &ResolveInput<'_>,
     written: &str,
     mut targets: Vec<&ResolveCandidate>,
@@ -360,8 +421,43 @@ fn one_of(
     match targets.as_slice() {
         [] => unresolved(written),
         [one] => resolved(one),
-        _ => ambiguous(written),
+        _ => twins(input, &targets).unwrap_or_else(|| ambiguous(written)),
     }
+}
+
+/// The link to several targets when they are one function written once for each
+/// build: one qualified name in one folder and package, each in a file of its
+/// own, all in `_test.go` files or none. Valid Go has that only behind build
+/// constraints, which are not read. The first by path is the target, so that
+/// row ids, which differ between indexes, do not choose it.
+fn twins(input: &ResolveInput<'_>, targets: &[&ResolveCandidate]) -> Option<ResolveResult> {
+    let index = input.imports?.index;
+    let project = index.go();
+    let caller = index.path_of(input.caller_file_id)?;
+    let mut rows = Vec::with_capacity(targets.len());
+    for &target in targets {
+        let path = index.path_of(target.file_id)?;
+        if project.reachable(caller, path) {
+            rows.push((path, target));
+        }
+    }
+    rows.sort_by(|a, b| a.0.cmp(b.0));
+    let ((path, first), rest) = rows.split_first()?;
+    let twin = |(other, target): &(&str, &ResolveCandidate)| {
+        target.qualified_name == first.qualified_name
+            && folder_of(other) == folder_of(path)
+            && other.ends_with("_test.go") == path.ends_with("_test.go")
+            && project.clauses.get(*other) == project.clauses.get(*path)
+    };
+    let in_own_files = rows.windows(2).all(|pair| pair[0].0 != pair[1].0);
+    (in_own_files && rest.iter().all(twin)).then(|| {
+        let mut found = resolved(first);
+        found.also = rest
+            .iter()
+            .map(|(_, target)| (target.symbol_id, target.file_id))
+            .collect();
+        found
+    })
 }
 
 #[cfg(test)]

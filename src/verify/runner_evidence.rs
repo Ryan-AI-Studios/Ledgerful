@@ -2389,12 +2389,26 @@ pub(crate) fn mocha_project_gate(
     }
     read_mocha_install(&root)?;
     let has_key = read_root_manifest(&root, "mocha")?.contains_key("mocha");
-    scan_mocha_settings(&root, launch, has_key, &entry_exists)?;
+    mocha_settings_gate(&root, launch, has_key, options)?;
+    Ok(root)
+}
+
+/// Refuses any Mocha setting, which can add or drop test files or start a
+/// watcher: a settings file, a `mocha` key in `package.json` (`has_key`) or
+/// `MOCHA_OPTIONS`. `root` is canonical. The quick check and the full plan
+/// (0878) both ask here.
+pub(crate) fn mocha_settings_gate(
+    root: &Path,
+    launch: &Path,
+    has_key: bool,
+    options: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    scan_mocha_settings(root, launch, has_key, &entry_exists)?;
     let blank = |text: &std::ffi::OsStr| text.to_str().is_some_and(|text| text.trim().is_empty());
     if options.is_some_and(|text| !blank(text)) {
         return Err("MOCHA_OPTIONS is set in the environment, which Mocha reads as extra options on top of the command line, so fast scope cannot tell what the run would do".to_string());
     }
-    Ok(root)
+    Ok(())
 }
 
 /// Names the two folders when `launch` is not the canonical `root`.

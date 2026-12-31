@@ -20,7 +20,8 @@ use super::python::{FOREIGN_MARKERS, MANIFEST_NAMES, MARKERS, is_root_project_do
 use crate::impact::packet::ImpactPacket;
 use crate::platform::repository::{DetectionEvidence, RepositoryProfile};
 use crate::verify::runner_evidence::{
-    VITEST_ENTRY, VitestRelease, is_safe_path, vitest_flag_list, vitest_project_gate,
+    VITEST_ENTRY, VitestRelease, is_safe_path, mocha_settings_gate, vitest_flag_list,
+    vitest_project_gate,
 };
 use crate::verify::timeouts::DEFAULT_AUTO_TIMEOUT_SECS;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +50,7 @@ const NODE_DOC_EXTS: &[&str] = &[
 ];
 const REMEDY: &str = concat!(
     own_checks_remedy!(),
-    " (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)"
+    " (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci, test and build, `test` only when there is no test:ci and it is exactly `node --test`, `vitest run`, `mocha` or `jest`; none if package.json cannot be parsed or the package manager is ambiguous)"
 );
 
 /// True when the entry exists and is not a directory, or cannot be inspected
@@ -476,6 +477,7 @@ fn list_folders(
 struct ProjectScripts {
     test: Option<String>,
     lifecycle: bool,
+    mocha_key: bool,
 }
 
 /// Reads the root `package.json` once: a regular file of at most 1 MiB that is
@@ -502,7 +504,12 @@ fn read_project_scripts(repo_root: &Path) -> Option<ProjectScripts> {
         .map(str::to_string);
     let lifecycle =
         scripts.is_some_and(|map| map.contains_key("pretest") || map.contains_key("posttest"));
-    Some(ProjectScripts { test, lifecycle })
+    let mocha_key = object.contains_key("mocha");
+    Some(ProjectScripts {
+        test,
+        lifecycle,
+        mocha_key,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,7 +726,29 @@ pub(super) fn plan_fast_steps_for_host(
 
 const MOCHA_SCRIPT: &str = "mocha";
 const JEST_SCRIPT: &str = "jest";
-const VITEST_SCRIPTS: [&str; 2] = ["vitest run", "vitest"];
+const VITEST_RUN_SCRIPT: &str = "vitest run";
+const VITEST_SCRIPTS: [&str; 2] = [VITEST_RUN_SCRIPT, "vitest"];
+
+/// 0878: true when the root `package.json` has a `test` script that the quick
+/// check recognizes and that ends by itself, so the full plan may run it. Bare
+/// `vitest` starts a watcher in a terminal and is not one. `mocha` is one only
+/// without Mocha settings, which can ask for a watcher. `vitest run` overrides a
+/// `watch` setting, and a Jest one fails the run while standard input is closed
+/// (0700 trials), so neither needs that test.
+pub(crate) fn test_script_ends_by_itself(repo_root: &Path) -> bool {
+    let Some(project) = read_project_scripts(repo_root) else {
+        return false;
+    };
+    match project.test.as_deref().map(str::trim) {
+        Some(NODE_TEST_COMMAND | VITEST_RUN_SCRIPT | JEST_SCRIPT) => true,
+        // The package manager starts the script at the root.
+        Some(MOCHA_SCRIPT) => dunce::canonicalize(repo_root).is_ok_and(|root| {
+            let options = std::env::var_os("MOCHA_OPTIONS");
+            mocha_settings_gate(&root, &root, project.mocha_key, options.as_deref()).is_ok()
+        }),
+        _ => false,
+    }
+}
 const MAX_RUNNER_FILES: usize = 4;
 const RELATED_STEP_TIMEOUT_SECS: u64 = 100;
 const RELATED_CODE_EXTS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];

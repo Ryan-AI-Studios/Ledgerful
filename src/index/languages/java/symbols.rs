@@ -2,6 +2,7 @@ use super::common::{
     field_text, is_public_declaration, join_qualified, package_name,
     skip_anonymous_or_enum_constant_body, sort_symbols,
 };
+use super::facts::{META_JAVA, type_facts};
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use tree_sitter::{Node, Parser};
@@ -168,6 +169,11 @@ fn push_named_type<'t>(
         is_public_declaration(node, above, node.kind()),
         symbols,
     );
+    if let Some(symbol) = symbols.last_mut()
+        && let Ok(facts) = serde_json::to_string(&type_facts(node, above, content))
+    {
+        symbol.metadata.insert(META_JAVA.to_string(), facts);
+    }
     enclosing.push(name);
     walk_children_skipping_bodies(node, above, content, package, enclosing, symbols);
     enclosing.pop();

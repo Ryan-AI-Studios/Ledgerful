@@ -6,6 +6,44 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** a Go function that is written once for each system, such as `Open` in `open_unix.go` and `open_windows.go`, now has a link from each caller in another file to each version. Before, such a call was `AMBIGUOUS`, so a changed version named no caller. More callers can raise `riskLevel`. The next `ledgerful index` rebuilds the call graph. Details in `docs/breaking.md` (0880).
+
+**Breaking:** a Go alias (`type A = B`) and each name of a `var (..)` block have a symbol. A change or removal of one is named in `riskReasons`, a method call follows its type, and symbol counts of a Go project change. `_` gets no symbol as a type, variable or constant. Details in `docs/breaking.md` (0879).
+
+**Breaking:** the full plan of a Node project now runs the `test` script when there is no `test:ci` and the script is exactly `node --test`, `vitest run`, `jest` or `mocha` (`mocha` only without Mocha settings and without `MOCHA_OPTIONS`). A project that passed with no test run can now fail. Details in `docs/breaking.md` (0878).
+
+**Breaking:** a passing full run of the automatic plan that ran no test now says `Verification passed: <n> checks ran, none of them is known to run tests.` and what to do, not `Verification passed`. A full run that the quick check starts keeps its lines and says it in a line after them. Details in `docs/breaking.md` (0878).
+
+**Breaking:** a Go method call follows the written type of its receiver. `f.Close()` on an `*os.File` no longer links a `Close` of the project, and `r.Fetch()` on a `*store.Repo` links `Repo.Fetch` also when an interface declares `Fetch`. Links can change or go, so `riskLevel` can differ. Details in `docs/breaking.md` (0877).
+
+**Breaking:** `verify --health` names a test runner only in a project with Rust; elsewhere the `Runner:` line is left out and `runner.selected` is `none`. Details in `docs/breaking.md` (0876).
+
+**Breaking:** on a database of a newer Ledgerful with a missing table, `ledger status`, `change-context` and the MCP tools say that it is newer, `ledger status` only where the missing table makes it fail. `change-context` and the MCP tools no longer advise to move `ledger.db` away there. Details in `docs/breaking.md` (0876).
+
+**Breaking:** a new route reads `Public API route added: ...` in `riskReasons`, not `Public API route change: ...`. Details in `docs/breaking.md` (0876).
+
+`ledger graph <transaction>` now shows the decision that the transaction made (0876).
+
+**Breaking:** `riskReasons` now names a changed, removed or added `main` or route handler as `Entry point ...` or `Handler ...`, in place of its `Public symbol` or `Internal symbol` line. Before, these reasons never came. A private one that is edited or removed now has a reason, so `riskLevel` can be higher: medium for an edit, medium or high for a removal. `entrypointKind` of such a symbol is no longer `null`. Details in `docs/breaking.md` (0875).
+
+**Breaking:** `scan --impact` and `impact` as text list the risk reasons under `Risk reasons:`, the first eight and the number of the rest. `change-context` now sets `flowCapped` when its sample of routes is cut, and the text no longer calls `impact --json` the full list of routes where it is cut too (0875).
+
+**Breaking:** in a project without a planner (such as Ruby, PHP, C#, Swift or Elixir, or Python and Node together), `verify --scope fast` now refuses every uncommitted change that is no document, image or `.gitignore`, and exits 1; a rename counts with both names. Shared infrastructure, such as a CI workflow, still runs the full plan, and packaging templates and the bump scripts keep their own step. Before, it said that there was nothing it examines, or that it planned no step, and exited 0. A push with such uncommitted changes is now stopped by the pre-push hook (0874).
+
+**Breaking:** the ledger gate hook (`ledger-gate:v4`) prints the steps for open transactions and drift, and the `--no-verify` bypass, only when open work is the reason. Under `LEDGERFUL_LEDGER_GATE`, which the hook sets, `ledger status --exit-code` ends with 3 for every other reason: an unreadable configuration, a bad signature, a damaged database. An installed older block is replaced by `init`, `doctor --apply-hook-refresh` and `update --repair-hooks` (0874).
+
+**Breaking:** `ledger adr update-status`, `link` and `review` accept only decisions, the entries that `ledger adr list` shows. Before, they also changed any other entry and reported success. The `ID` column of `ledger adr list` is now the start of the transaction ID, which these commands take, not a row number; a number of fewer than 8 digits is refused. `--json` is unchanged: pass `txId`, not `id`. Details in `docs/breaking.md` (0873).
+
+**Breaking:** `reset --include-ledger` now also removes the graph store `ledger.cozo` and the files beside it, which held summaries, reasons and transaction IDs of the removed ledger. The next run no longer says that the database was gone. Without the option the store is listed as preserved. Backups beside the database (`ledger.db.*.bak`) stay. Details in `docs/breaking.md` (0873).
+
+**Breaking:** `scan --impact` and `change-context` now name a new, removed or changed `require` of `go.mod`, such as `Dependency added: github.com/a/b v1.0.0`, also with a `replace` of it. Before, a change of `go.mod` alone read `Minimal changes detected`. It is medium like a dependency of `Cargo.toml`, so `riskLevel` can be higher. Details in `docs/breaking.md` (0872).
+
+**Breaking:** when the open transactions cannot be read, `change-context --json` and `session --json` give `ledger.pendingCount: null`, not `0`. A clean tree is then `not_ready`, not `empty`, and a saved `doctor` result is no longer reported as ready. `doctor` now blocks when a ledger table is missing or cannot be read. The MCP tools `change_context` and `ledger_status` give the advice for a damaged database, and a removed `ledger.db` is reported once when a new one is made. Details in `docs/breaking.md`.
+
+**Breaking:** a Java call now follows the type that the file writes: `cart.total()` on a parameter or field, `Money.of()`, `new Order()` and inherited methods reach the method of that type in another file, so a changed method names its callers. Before, a call into another file was followed only where it named the class in full. Where a type or a method can come from outside the project, there is no link. The next `ledgerful index` reads the Java files of an older index again. Details in `docs/breaking.md` (0870).
+
+**Breaking:** in C and C++ a call now goes to the definition of a function, not to its declaration in a header. Before, such a call was `AMBIGUOUS`, so a changed function could miss its callers. A `static` function of another source file is no longer a target, and a change of a declaration alone names the callers. A C++ call on another object, such as `list.push_back()`, is no longer linked when the standard library has a method of that name or several methods have it, and `std::move()` is never linked: some of these had a wrong target before. More callers can raise `riskLevel`. Run `ledgerful index --analyze-graph` to read the C and C++ files again and rebuild the call graph. Details in `docs/breaking.md` (0868).
+
 **Breaking:** in Go `cart.New()` is now a call of the function `New` of that package, found through `go.mod`, so a changed function names its callers and affected routes in other packages. Before, such calls were almost never linked. Links that Go does not have are gone, such as `len()` to a method `len`. Run `ledgerful index --analyze-graph` to rebuild the call graph. Details in `docs/breaking.md` (0863).
 
 **Breaking:** in Python `Kit.create()` on a class of the project is now a call of the method `create` of `Kit`, also for an imported class and as `kit.Kit.create()` with a module. Before, such a call often had no target or was `AMBIGUOUS`, so a changed method could miss its callers. More callers can raise `riskLevel`. Only a sure class and method count, and a call that was already linked keeps its target. Run `ledgerful index --analyze-graph` to rebuild the call graph. Details in `docs/breaking.md` (0850).
@@ -15,6 +53,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 **Breaking:** in JavaScript, TypeScript and Python `kit.run()` on a variable that holds `new Kit()` or `Kit()`, and Python's `Kit().run()`, are now calls of the method `run` of `Kit`. Before, `kit.run()` had no target and `Kit().run()` was linked by the name `run` alone, so a changed method could miss its callers. More callers can raise `riskLevel`. Only a sure class and method count. Run `ledgerful index --analyze-graph` to read the script and Python files again and rebuild the call graph. Details in `docs/breaking.md` (0845).
 
 **Breaking:** a folder `spec` alone no longer makes a file a test. Below it a file is a test by its name (`user_spec.rb`, `userSpec.js`), by being `spec_helper.*` or `rails_helper.*`, or by a folder such as `support` or `fixtures`; for Rust, Go, Python, C and C++ files the folder says nothing. A test `spec/foo.js` whose name does not say so is product code now. Run `ledgerful index --incremental` to make the stored rows again. Details in `docs/breaking.md` (0846).
+
+A decision of this project, also one that team sync brought, is in the graph from the next graph build, as `proposed`, not only after `update-status`, and its link to its transaction ends at a node that exists. A decision of a linked project is in the graph once it has a status, link or review here, as before (0873).
 
 ### Added
 
@@ -40,6 +80,20 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Advice that works when `verify --scope fast` cannot choose tests. A project that is not Rust, Deno, Python, Go or Node is told so, without talk of Cargo. There, and in Deno, Python, Go and Node projects, `Next:` shows the config lines for your own checks and no longer index commands, which could not help. The time guess "(~5-8 min)" is gone.
 - Cleaner output, also in a young project. Log lines have color codes only on a terminal without `NO_COLOR`, and without `--verbose` or `RUST_LOG` they are the level and the message (servers and `watch` keep the time). Fewer than ten commits is no longer logged as a failure: `impact`, `change-context` and `verify` say once that the temporal analysis was not run, with the numbers, and `verify` no longer logs as a warning what it prints itself. `viz` and `graph export` now say when the call graph has not been built and name `ledgerful index --analyze-graph` (0854).
 - A command that needs the project database, in a project without one, now says that Ledgerful is not set up there, names the path and advises `ledgerful init`. Before, it said `unable to open database file`, or advised `ledgerful scan`, which makes no database. `change-context` reports this as a missing database, not as a folder that is not writable, and its `nextActions` name `ledgerful init`. Outside a Git repository, `Could not find a git repository` now comes with advice too, and the MCP server no longer advises `ledgerful init` there (0853).
+
+### Fixed
+
+- A passing fast run of a Rust project names the changed files that no check covers: a `Not examined:` line, and `notExaminedCount` and `notExaminedPaths` in the JSON (0874).
+- `ledger status` on a database with a missing ledger table gives the advice of `doctor` (0874).
+- `security impact` says that a match is declared coverage and no enforcement: under the title when a policy matches, after the count when none does (0874).
+- `index --incremental` now builds the call graph again when only a `Cargo.toml`, `package.json`, `tsconfig.json` or `jsconfig.json` changed in a way that moves a link, such as another `[lib] name`. Before, they said `Up to date, not built again` and kept the old links until `ledgerful index`. A new version number builds nothing (0872).
+- A `git commit` of a file with an open transaction was refused with "already has a PENDING transaction" when other transactions were open too, also in observe mode. The commit now records the transaction of its own file or folder, and the others stay open (0867).
+- `change-context` on a damaged `ledger.db` or graph store gives the same advice as `doctor` in `nextActions`, in place of `init` and `index --incremental`, which fail on it (0867).
+- In observe mode, when open transactions are the only reason and `--strict-observe-signal` is not set, the would-block warning now says that it blocks nothing and what closes them, in place of the advice to change the gate mode (0867).
+- `ask` no longer warns that semantic context was skipped when no embedding backend is configured. A configured backend that fails still warns (0867).
+- A change in Java code now says what callers can be missing: those of a call on a value whose type is not written, through a method reference or reflection, or into a type from outside the project. `change-context` says it in `summary` and `blast.honestyNotes` (0867, 0870).
+- The post-commit hook offers `recover-orphan` only when there is a pending entry. Otherwise it says in one line that it was skipped and why, for example for a config file that cannot be read, and does no further work for that commit (0867).
+- The help of a refused `ledger start` no longer offers `--force` for an entity that already has an open transaction, and names `ledger rollback` in place of `abort` (0867).
 
 ## [0.2.27] - 2026-12-29
 

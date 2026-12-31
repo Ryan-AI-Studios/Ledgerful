@@ -39,10 +39,7 @@ pub fn execute_change_context(opts: ChangeContextOpts, json: bool) -> Result<()>
                     info: 0,
                     top_findings: Vec::new(),
                 },
-                LedgerSection {
-                    pending_count: 0,
-                    active_tx: Vec::new(),
-                },
+                LedgerSection::unreadable(),
                 NotReadyErrorClass::LayoutUnavailable,
             );
             return emit_packet(&packet, json);
@@ -55,16 +52,14 @@ pub fn execute_change_context(opts: ChangeContextOpts, json: bool) -> Result<()>
     let storage = match open_storage_for_change_context(&layout) {
         Ok(s) => s,
         Err((e, class)) => {
-            let packet = not_ready_packet(
+            let mut packet = not_ready_packet(
                 storage_unavailable_reason(&e, class),
                 opts.base_ref.clone(),
                 read_doctor_section(&layout),
-                LedgerSection {
-                    pending_count: 0,
-                    active_tx: Vec::new(),
-                },
+                LedgerSection::unreadable(),
                 class,
             );
+            build::advise_on_damage(&mut packet, &e, &layout);
             return emit_packet(&packet, json);
         }
     };

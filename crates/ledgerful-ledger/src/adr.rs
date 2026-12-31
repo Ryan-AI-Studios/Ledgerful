@@ -1,5 +1,9 @@
 use crate::types::{AdrStatus, LedgerEntry};
 
+/// SQL condition on `ledger_entries` for an entry that is a decision: what
+/// `ledger adr list` shows and what the `ledger adr` commands accept.
+pub const DECISION_CONDITION: &str = "(entry_type = 'ARCHITECTURE' OR is_breaking = 1)";
+
 fn lifecycle_status_token(lifecycle: AdrStatus) -> &'static str {
     match lifecycle {
         AdrStatus::Proposed => "proposed",

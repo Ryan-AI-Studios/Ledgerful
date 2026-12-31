@@ -765,6 +765,19 @@ fn execute_verify_inner(
         .then(|| fast_outcome::unowned_no_checks(&run_facts))
         .flatten();
 
+    // 0874: a run without an outcome also names the changes that no check covers.
+    // A full fallback runs the whole suite and does not.
+    let not_examined = match (&fast_check, &plan, &fast_packet) {
+        (None, Some(planned), Some(packet))
+            if run_facts.applies()
+                && planned.fallback_reason.is_none()
+                && working_material == WorkingTreeMaterial::Dirty =>
+        {
+            crate::verify::plan::paths_not_examined(layout.root.as_std_path(), packet)
+        }
+        _ => Vec::new(),
+    };
+
     let fast_check = match &compared {
         Some(_) => fast_check.map(fast_outcome::FastCheckOutcome::since_base),
         None => fast_check,
@@ -803,6 +816,7 @@ fn execute_verify_inner(
         prediction_state,
         impact_freshness: impact_freshness.as_ref(),
         fast_check: fast_check.as_ref(),
+        not_examined: &not_examined,
         base: base_json.as_ref(),
     };
     let plan_refused = plan.as_ref().is_some_and(|p| p.refused);
@@ -1025,6 +1039,9 @@ fn execute_verify_inner(
         }
         if let Some(plan) = plan.as_ref() {
             print_sources_without_tests(plan);
+        }
+        if let Some(line) = fast_outcome::not_examined_line(&not_examined) {
+            println!("{line}");
         }
         if let Some(line) = &base_line {
             println!("{line}");
@@ -1261,6 +1278,22 @@ fn execute_verify_inner(
         false,
         report.plan.as_ref().is_some_and(|p| p.refused),
     );
+    // 0878: a full run of the automatic plan that ran no test says so.
+    let no_tests = fast_outcome::no_tests_lines(
+        report,
+        manual_requested,
+        config_plan_used,
+        scope.is_fast(),
+        fast_check.as_ref(),
+        || {
+            crate::platform::repository::detect_repository(layout.root.as_std_path())
+                .node
+                .is_some_and(|node| {
+                    node.package_manager
+                        != crate::platform::repository::NodePackageManager::Ambiguous
+                })
+        },
+    );
     if !json {
         if !report.overall_pass
             && let Some(block) = crate::verify::fail_block::format_fail_block_from_report(report)
@@ -1279,8 +1312,16 @@ fn execute_verify_inner(
             );
             print_cheap_command_line(&report.results, report.overall_pass);
             fast_outcome::print_after_assurance(fast_check.as_ref(), report);
+            for line in &no_tests {
+                println!("{line}");
+            }
             if let Some(reason) = unowned_no_checks {
                 println!("{}", fast_outcome::no_checks_line(Some(reason), &[]));
+            }
+            if report.overall_pass
+                && let Some(line) = fast_outcome::not_examined_line(&not_examined)
+            {
+                println!("{line}");
             }
         } else {
             // Quiet green: still surface prediction warnings on stderr; no
@@ -1298,20 +1339,30 @@ fn execute_verify_inner(
                     tests_ran.as_ref()
                 )
             );
-            if !print_cheap_command_line(&report.results, report.overall_pass)
-                && !fast_outcome::print_pass_lines(
+            if !print_cheap_command_line(&report.results, report.overall_pass) {
+                if fast_outcome::print_pass_lines(
                     fast_check.as_ref(),
                     report,
                     false,
                     tests_ran.as_ref(),
-                )
-            {
-                match unowned_no_checks {
-                    Some(reason) => {
-                        println!("{}", fast_outcome::no_checks_line(Some(reason), &[]))
+                ) {
+                    for line in &no_tests {
+                        println!("{line}");
                     }
-                    None => println!("Verification passed"),
+                } else if let Some(reason) = unowned_no_checks {
+                    println!("{}", fast_outcome::no_checks_line(Some(reason), &[]));
+                } else if no_tests.is_empty() {
+                    println!("Verification passed");
+                } else {
+                    for line in &no_tests {
+                        println!("{line}");
+                    }
                 }
+            }
+            if report.overall_pass
+                && let Some(line) = fast_outcome::not_examined_line(&not_examined)
+            {
+                println!("{line}");
             }
         }
     }
@@ -1935,11 +1986,22 @@ fn classify_working_tree_material(
         crate::verify::plan::repo_has_rust_crates,
     );
     widen_gate_for_planner_owned_repository(repo_root, changes, outcome, detect_nested, |root| {
-        crate::verify::plan::fast_planner_owns_repository(
-            &crate::platform::repository::detect_repository(root),
-            root,
-        )
+        let profile = crate::platform::repository::detect_repository(root);
+        // 0874: without a planner such a change must reach the 0687 refusal.
+        crate::verify::plan::fast_planner_owns_repository(&profile, root)
+            || (changes.iter().any(change_needs_a_planner)
+                && crate::verify::plan::has_no_fast_planner(&profile, root))
     })
+}
+
+/// 0874: a change that a project without a planner cannot leave unjudged. A rename
+/// also removes the file it came from.
+fn change_needs_a_planner(change: &crate::git::FileChange) -> bool {
+    let needs = |path: &std::path::Path| {
+        is_material_verify_path(path) && !crate::verify::plan::is_document_or_image(path)
+    };
+    needs(&change.path)
+        || matches!(&change.change_type, crate::git::ChangeType::Renamed { old_path } if needs(old_path))
 }
 
 /// 0697: on a repository where a Deno, Python, Go or Node fast planner owns the
@@ -1948,6 +2010,8 @@ fn classify_working_tree_material(
 /// tuple element is the overlay's `non_rust_present` lever; here it means "keep
 /// strict non-legacy paths" even when no scanned source exists on disk.
 /// `owns` is called at most once, and only when a path could change the result.
+/// 0874: it is also true for a repository without a planner that has a change
+/// which needs one, so that the change is kept and refused.
 fn widen_gate_for_planner_owned_repository(
     repo_root: &std::path::Path,
     changes: &[crate::git::FileChange],
@@ -2124,6 +2188,8 @@ struct SelectionInvocation<'a> {
     impact_freshness: Option<&'a ImpactFreshness>,
     /// 0698: the Deno, Python, Go or Node fast outcome, when one applies.
     fast_check: Option<&'a fast_outcome::FastCheckOutcome>,
+    /// 0874: changed files that no check of this run covers.
+    not_examined: &'a [String],
     /// `--base-ref`, when it was given.
     base: Option<&'a VerifyBaseJson>,
 }

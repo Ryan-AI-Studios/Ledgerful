@@ -47,6 +47,32 @@ pub fn extract_calls(path: &Path, content: &str, symbols: &[Symbol]) -> Result<V
     Ok(edges)
 }
 
+/// What a call names before the function: `a.B` for `a::B<T>::run()`, `this` for
+/// `this->run()`, and an empty text for `::run()`. `None` for `run()` and for a
+/// call on another object, whose type is not known.
+fn written_owner(function: tree_sitter::Node<'_>, content: &str) -> Option<String> {
+    match function.kind() {
+        "field_expression" => function
+            .child_by_field_name("argument")
+            .filter(|object| object.kind() == "this")
+            .map(|_| "this".to_string()),
+        "qualified_identifier" => {
+            let mut path = Vec::new();
+            let mut next = Some(function);
+            while let Some(node) = next.filter(|node| node.kind() == "qualified_identifier") {
+                if let Some(scope) = node.child_by_field_name("scope") {
+                    let text = node_text(scope, content);
+                    let name = text.split('<').next().unwrap_or("").trim();
+                    path.push(name.to_string());
+                }
+                next = node.child_by_field_name("name");
+            }
+            Some(path.join("."))
+        }
+        _ => None,
+    }
+}
+
 /// `above` holds the nodes above `node`, the root first; see
 /// [`crate::index::syntax_tree::Surroundings`] for why the walk carries them.
 fn collect_cpp_call_edges<'t>(
@@ -88,7 +114,7 @@ fn collect_cpp_call_edges<'t>(
                     resolution_status,
                     confidence,
                     evidence: format!("call_expr:{full}"),
-                    self_type: None,
+                    self_type: written_owner(function_node, content),
                     args: None,
                     at: Some(node.start_byte()),
                 });
@@ -110,6 +136,27 @@ mod tests {
     use crate::index::call_graph::{CallKind, ResolutionStatus};
     use crate::index::languages::cpp::extract_symbols;
     use std::path::Path;
+
+    #[test]
+    fn a_call_keeps_what_it_names_before_the_function() {
+        let content = "void f() { plain(); ::top(); std::move(x); a::B<int>::run(); \
+            this->own(); x.other(); p->far(); }\n";
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        let edges = extract_calls(Path::new("m.cpp"), content, &symbols).unwrap();
+        let owner = |name: &str| {
+            let edge = edges.iter().find(|edge| edge.callee_name == name);
+            edge.unwrap_or_else(|| panic!("no {name}: {edges:?}"))
+                .self_type
+                .clone()
+        };
+        assert_eq!(owner("plain"), None);
+        assert_eq!(owner("top").as_deref(), Some(""));
+        assert_eq!(owner("move").as_deref(), Some("std"));
+        assert_eq!(owner("run").as_deref(), Some("a.B"));
+        assert_eq!(owner("own").as_deref(), Some("this"));
+        assert_eq!(owner("other"), None);
+        assert_eq!(owner("far"), None);
+    }
 
     #[test]
     fn same_file_direct_call_resolved() {

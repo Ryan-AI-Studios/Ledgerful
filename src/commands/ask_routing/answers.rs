@@ -40,7 +40,11 @@ fn file_users(conn: &Connection, name: &str, like_pattern: &str) -> Result<Vec<S
             ))
         })
         .into_diagnostic()?;
-    Ok(rows.flatten().collect())
+    let mut users: Vec<String> = rows.flatten().collect();
+    // A Go file has a row for each twin of a function (0880), and one line.
+    let mut seen = std::collections::HashSet::new();
+    users.retain(|user| !user.contains(".go (line ") || seen.insert(user.clone()));
+    Ok(users)
 }
 
 pub fn resolve_intent(intent: &ExactIntent, conn: &Connection) -> Result<Option<String>> {

@@ -11811,8 +11811,7 @@ fn node_fixture(files: &[&str]) -> (tempfile::TempDir, camino::Utf8PathBuf) {
     node_fixture_with(NODE_PKG_TEST, files)
 }
 
-/// A Node profile with only a `test` script (so its full plan is the two
-/// whitespace checks), empty evidence like `node_profile`.
+/// A Node profile with only a `test` script, empty evidence like `node_profile`.
 fn node_script_profile() -> crate::platform::repository::RepositoryProfile {
     crate::platform::repository::RepositoryProfile {
         node: Some(crate::platform::repository::NodeProfile {
@@ -12039,7 +12038,7 @@ fn node_full_pin_node_project_full_plan_unchanged() {
     got.sort();
     assert_eq!(got, g2, "ambiguous");
 
-    // (c) A `node --test` project's full plan holds no node command.
+    // (c) A `node --test` project's full plan runs `test` through npm.
     let plan = py_full_plan(
         &root,
         &node_script_profile(),
@@ -12047,7 +12046,9 @@ fn node_full_pin_node_project_full_plan_unchanged() {
         &config,
         &[],
     );
-    assert_eq!(node_sorted_commands(&plan), g2, "(c): {plan:?}");
+    let mut want = g2.clone();
+    want.push("npm run test".to_string());
+    assert_eq!(node_sorted_commands(&plan), want, "(c): {plan:?}");
     for command in commands(&plan) {
         assert!(!command.starts_with("node "), "(c): {command}");
     }
@@ -12171,12 +12172,14 @@ fn node_fast_pin_shared_infrastructure_path_runs_full_plan() {
         &[],
     );
     assert_eq!(commands(&plan), commands(&full), "{plan:?}");
-    assert_eq!(node_sorted_commands(&plan), PY_FULL_G2.to_vec(), "{plan:?}");
+    let mut want = PY_FULL_G2.to_vec();
+    want.push("npm run test");
+    assert_eq!(node_sorted_commands(&plan), want, "{plan:?}");
 }
 
 // ---- 0696: red probe for the Node fast planner ----
 
-const NODE_REMEDY: &str = "set verify.mode = \"explicit\" and [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci and build, none if package.json cannot be parsed or the package manager is ambiguous, and never the test script)";
+const NODE_REMEDY: &str = "set verify.mode = \"explicit\" and [[verify.steps]] in config (the automatic plan of `ledgerful verify --scope full` runs at most the package.json scripts lint, test:ci, test and build, `test` only when there is no test:ci and it is exactly `node --test`, `vitest run`, `mocha` or `jest`; none if package.json cannot be parsed or the package manager is ambiguous)";
 
 const NODE_NO_RUNNER: &str = "package.json has no `test` script, or it is the npm placeholder or anything other than exactly `node --test`, `vitest run`, `vitest`, `mocha` or `jest`, so fast scope cannot tell which test files cover a change";
 

@@ -278,6 +278,8 @@ impl ImpactProvider for DependencyImpactProvider {
                         for route in routes {
                             let what = if route.removed {
                                 "removal"
+                            } else if route.added {
+                                "route added"
                             } else {
                                 "route change"
                             };

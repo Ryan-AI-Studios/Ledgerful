@@ -9,7 +9,7 @@ type File<'f> = (&'f str, &'f str, &'f [&'f str]);
 const MODULE: File = ("go.mod", "module ex.com/m // the app\n\ngo 1.22\n", &[]);
 
 /// The target of each call of `caller`, in the order of the text: a
-/// `path:function`, or `AMBIGUOUS` or `UNRESOLVED` with the stored name.
+/// `path:function` (twins joined by ` + `), or `AMBIGUOUS` or `UNRESOLVED` with the stored name.
 fn targets(project: &[File], caller: &str) -> Vec<String> {
     let mut candidates = Vec::new();
     let mut names = Vec::new();
@@ -73,14 +73,19 @@ fn targets(project: &[File], caller: &str) -> Vec<String> {
                 reach: None,
             };
             let found = resolve_go(&input, call, true).unwrap();
-            match found.callee_symbol_id {
-                Some(id) => names[id as usize].clone(),
-                None => format!(
+            if found.callee_symbol_id.is_none() {
+                return format!(
                     "{} {}",
                     found.status.as_str(),
                     found.unresolved_callee.unwrap_or_default()
-                ),
+                );
             }
+            found
+                .each()
+                .filter_map(|one| one.callee_symbol_id)
+                .map(|id| names[id as usize].clone())
+                .collect::<Vec<_>>()
+                .join(" + ")
         })
         .collect()
 }
@@ -130,7 +135,7 @@ func main() {
             "cart/cart.go:New",
             "my-util/u.go:Trim",
             "redis/v8/r.go:Open",
-            "AMBIGUOUS os.Args",
+            "os/a_linux.go:Args + os/a_windows.go:Args",
             "UNRESOLVED cart.Item",
             "UNRESOLVED cart.OnlyInTests",
             "UNRESOLVED cart.Save",
@@ -337,4 +342,179 @@ fn an_unsure_name_keeps_the_match_by_name() {
     // An alias says the name.
     assert_eq!(project("y \"g.com/y\""), kept);
     assert_eq!(project("\"g.com/y\""), ["UNRESOLVED x.Open"]);
+}
+
+const UNIX: &str = "plat/open_unix.go:Open";
+const WINDOWS: &str = "plat/open_windows.go:Open";
+const BOTH: &str = "plat/open_unix.go:Open + plat/open_windows.go:Open";
+
+/// 0880: `Open` written once for each build, and `Hold` of one type. Windows is
+/// listed first, so that the order can only come from the paths.
+const PLAT: &[File] = &[
+    MODULE,
+    (
+        "plat/open_windows.go",
+        "package plat\nfunc again() { Open() }\n",
+        &["Open", "Lock.Hold", "A.Close"],
+    ),
+    (
+        "plat/open_unix.go",
+        "package plat\n",
+        &["Open", "Lock.Hold", "B.Close"],
+    ),
+    (
+        "plat/use.go",
+        "package plat\nfunc use(v T) {\n Open()\n v.Hold()\n v.Close()\n}\n",
+        &[],
+    ),
+    (
+        "main.go",
+        "package main\nimport \"ex.com/m/plat\"\nfunc main() { plat.Open() }\n",
+        &[],
+    ),
+    (
+        "dot/dot.go",
+        "package dot\nimport . \"ex.com/m/plat\"\nfunc use() { Open() }\n",
+        &[],
+    ),
+];
+
+#[test]
+fn a_function_written_for_each_build_is_linked_in_each() {
+    // A plain call, a method by its name, and methods of two types.
+    assert_eq!(
+        targets(PLAT, "plat/use.go"),
+        [
+            BOTH,
+            "plat/open_unix.go:Lock.Hold + plat/open_windows.go:Lock.Hold",
+            "AMBIGUOUS Close",
+        ]
+    );
+    // A package call and a dot import.
+    assert_eq!(targets(PLAT, "main.go"), [BOTH]);
+    assert_eq!(targets(PLAT, "dot/dot.go"), [BOTH]);
+    // The function of the calling file is the only one of its build.
+    assert_eq!(targets(PLAT, "plat/open_windows.go"), [WINDOWS]);
+}
+
+#[test]
+fn three_twins_are_all_linked_and_other_folders_are_none() {
+    let main = "package main\nimport . \"ex.com/m/plat\"\n\
+                func main(v T) {\n Only()\n v.Far()\n}\n";
+    let project: &[File] = &[
+        MODULE,
+        ("app/main.go", main, &[]),
+        ("plat/c.go", "package plat\n", &["Only"]),
+        ("plat/a.go", "package plat\n", &["Only"]),
+        ("plat/b.go", "package plat\n", &["Only"]),
+        ("lib/l.go", "package lib\n", &["U.Far"]),
+        ("lib2/l.go", "package lib2\n", &["U.Far"]),
+    ];
+    assert_eq!(
+        targets(project, "app/main.go"),
+        [
+            "plat/a.go:Only + plat/b.go:Only + plat/c.go:Only",
+            "AMBIGUOUS Far",
+        ]
+    );
+}
+
+#[test]
+fn another_package_in_the_folder_is_no_twin() {
+    let caller = "package main\nimport \"ex.com/m/plat\"\nfunc main() { plat.Open() }\n";
+    let own = "package plat\nfunc use() { Open() }\n";
+    // A generator beside the package, as behind `//go:build ignore`.
+    let project: &[File] = &[
+        MODULE,
+        ("main.go", caller, &[]),
+        ("plat/gen.go", "package main\n", &["Open"]),
+        ("plat/open_unix.go", "package plat\n", &["Open"]),
+        ("plat/use.go", own, &[]),
+    ];
+    assert_eq!(targets(project, "main.go"), [UNIX]);
+    assert_eq!(targets(project, "plat/use.go"), [UNIX]);
+    let twins: Vec<File> = project
+        .iter()
+        .copied()
+        .chain([(
+            "plat/open_windows.go",
+            "package plat\n",
+            &["Open"] as &[&str],
+        )])
+        .collect();
+    assert_eq!(targets(&twins, "main.go"), [BOTH]);
+    assert_eq!(targets(&twins, "plat/use.go"), [BOTH]);
+}
+
+/// Go builds no file whose name begins with `_`.
+#[test]
+fn a_disabled_file_is_no_twin() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "main.go",
+            "package main\nimport \"ex.com/m/plat\"\nfunc main() {\n plat.Open()\n plat.Once()\n plat.Gone()\n}\n",
+            &[],
+        ),
+        ("plat/open_unix.go", "package plat\n", &["Open"]),
+        ("plat/open_windows.go", "package plat\n", &["Open", "Once"]),
+        (
+            "plat/_open_darwin.go",
+            "package other\nfunc again() { Open() }\n",
+            &["Open", "Once", "Gone"],
+        ),
+    ];
+    assert_eq!(
+        targets(project, "main.go"),
+        [BOTH, "plat/open_windows.go:Once", "UNRESOLVED plat.Gone"]
+    );
+    // Its own calls stay in it.
+    assert_eq!(
+        targets(project, "plat/_open_darwin.go"),
+        ["plat/_open_darwin.go:Open"]
+    );
+}
+
+/// By its name, a method in the test files of another folder is one candidate
+/// of many: nothing builds them with the caller.
+#[test]
+fn twins_in_the_test_files_of_another_folder_are_not_linked() {
+    let project: &[File] = &[
+        MODULE,
+        (
+            "q/q_test.go",
+            "package q\nfunc check(v T) { v.Reset() }\n",
+            &[],
+        ),
+        ("p/l_unix_test.go", "package p\n", &["L.Reset"]),
+        ("p/l_windows_test.go", "package p\n", &["L.Reset"]),
+    ];
+    assert_eq!(targets(project, "q/q_test.go"), ["AMBIGUOUS Reset"]);
+}
+
+#[test]
+fn twins_in_test_files_are_twins_of_their_package_alone() {
+    let test = "package plat\nfunc check() {\n fixture()\n helper()\n}\n";
+    let outside = "package plat_test\nfunc check() { helper() }\n";
+    let project: &[File] = &[
+        MODULE,
+        ("plat/x_test.go", test, &[]),
+        ("plat/y_test.go", outside, &["helper"]),
+        ("plat/a_unix_test.go", "package plat\n", &["fixture"]),
+        ("plat/a_windows_test.go", "package plat\n", &["fixture"]),
+        ("plat/h_test.go", "package plat\n", &["helper"]),
+    ];
+    // The `_test` package is another one: the package does not reach it.
+    assert_eq!(
+        targets(project, "plat/x_test.go"),
+        [
+            "plat/a_unix_test.go:fixture + plat/a_windows_test.go:fixture",
+            "plat/h_test.go:helper",
+        ]
+    );
+    // From the file of the `_test` package, its own function wins.
+    assert_eq!(
+        targets(project, "plat/y_test.go"),
+        ["plat/y_test.go:helper"]
+    );
 }

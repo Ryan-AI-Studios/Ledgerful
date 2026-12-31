@@ -1,4 +1,5 @@
 use super::common::{extract_receiver_type, is_exported, node_text};
+use super::facts::{META_GO, declared};
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -32,8 +33,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     // Methods with receiver qualification
     extract_methods(&tree, &around, content, &mut symbols)?;
 
-    // Type specs: struct / interface / other
-    extract_type_specs(&tree, content, &mut symbols)?;
+    // Type specs: struct / interface / other, and aliases (0879)
+    extract_type_specs(&tree, &around, content, &mut symbols)?;
 
     // Top-level const only (skip nested inside funcs/methods/closures)
     extract_via_query(
@@ -46,7 +47,8 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         &around,
     )?;
 
-    // Top-level var only (skip nested inside funcs/methods/closures)
+    // Top-level var only (skip nested inside funcs/methods/closures), alone
+    // or in a `var (..)` (0879)
     extract_via_query(
         query_cache::get(&query_cache::GO_VARIABLES)?,
         &tree,
@@ -56,6 +58,17 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
         &mut symbols,
         &around,
     )?;
+
+    // What each declaration says of its types (0877).
+    let mut facts = declared(tree.root_node(), content);
+    for symbol in &mut symbols {
+        let start = symbol.byte_start.and_then(|at| usize::try_from(at).ok());
+        if let Some(start) = start
+            && let Some(found) = facts.remove(&(start, symbol.name.clone()))
+        {
+            symbol.metadata.insert(META_GO.to_string(), found);
+        }
+    }
 
     // Deterministic order for stable index output
     symbols.sort_by(|a, b| {
@@ -92,7 +105,8 @@ fn extract_via_query(
                 continue;
             }
             let name = node_text(capture.node, content);
-            if name.is_empty() {
+            // `var _ I = x` and `const _ = 1` declare no name.
+            if name.is_empty() || (kind != SymbolKind::Function && name == "_") {
                 continue;
             }
             let above = around.above(capture.node);
@@ -219,6 +233,7 @@ fn extract_methods(
 
 fn extract_type_specs(
     tree: &tree_sitter::Tree,
+    around: &Surroundings<'_>,
     content: &str,
     symbols: &mut Vec<Symbol>,
 ) -> Result<()> {
@@ -243,8 +258,22 @@ fn extract_type_specs(
             continue;
         }
 
+        // `type _ int` declares no name.
+        if name == "_" {
+            continue;
+        }
+        // `type A = B` gets a row only at package level (0879).
+        let alias = spec_node.filter(|spec| spec.kind() == "type_alias");
+        if let Some(spec) = alias
+            && is_nested_in_function_scope(spec, &around.above(spec))
+        {
+            continue;
+        }
+
         let type_node = spec_node.and_then(|spec| spec.child_by_field_name("type"));
         let kind = type_node
+            // An alias declares no struct or interface of its own.
+            .filter(|_| alias.is_none())
             .map(|type_node| match type_node.kind() {
                 "struct_type" => SymbolKind::Struct,
                 "interface_type" => SymbolKind::Interface,
@@ -533,6 +562,88 @@ func (r *Reader) unused() {}
                 .iter()
                 .any(|s| s.name == "DefaultName" && s.kind == SymbolKind::Variable && s.is_public)
         );
+    }
+
+    #[test]
+    fn aliases_and_the_names_of_a_var_block_have_rows() {
+        let content = r#"
+package demo
+
+type A = B
+type Gen[T any] = []T
+type (
+    C = os.File
+    d = string
+    E int
+    I = interface{ M() }
+)
+type _ = int
+type _ struct{}
+
+var Single = 1
+var _ = 2
+var (
+    One = 1
+    two, Three = 1, 2
+    Four, _ = pair()
+    Five A
+    _ = 3
+)
+
+func pair() (int, int) {
+    type Local = int
+    var (
+        inner = 1
+    )
+    _ = func() {
+        type Deeper = int
+        var (
+            deep = 1
+        )
+    }
+    return 0, 0
+}
+"#;
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        let mut rows: Vec<(&str, &str, bool)> = symbols
+            .iter()
+            .filter(|s| s.kind != SymbolKind::Function)
+            .map(|s| (s.name.as_str(), s.kind.as_str(), s.is_public))
+            .collect();
+        rows.sort_unstable();
+        // No row for `_`, for a local declaration, or for a method of the
+        // interface that an alias writes.
+        assert_eq!(
+            rows,
+            [
+                ("A", "Type", true),
+                ("C", "Type", true),
+                ("E", "Type", true),
+                ("Five", "Variable", true),
+                ("Four", "Variable", true),
+                ("Gen", "Type", true),
+                ("I", "Type", true),
+                ("One", "Variable", true),
+                ("Single", "Variable", true),
+                ("Three", "Variable", true),
+                ("d", "Type", false),
+                ("two", "Variable", false),
+            ]
+        );
+        // Each row whose type can be known says it; a plain number has none.
+        for name in ["A", "C", "Gen", "Five", "Four"] {
+            let symbol = symbols.iter().find(|s| s.name == name).expect(name);
+            assert!(symbol.metadata.contains_key(META_GO), "{name}");
+        }
+    }
+
+    #[test]
+    fn each_name_of_a_constant_line_has_a_row() {
+        let content = "package demo\n\nconst A, B = 1, 2\n\nconst (\n\t_ = iota\n\tC, d, E Kind = One, 2, 3\n\tF, G, H\n)\n";
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        let names: Vec<_> = symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C", "E", "F", "G", "H", "d"]);
+        assert!(symbols.iter().all(|s| s.kind == SymbolKind::Constant));
     }
 
     #[test]

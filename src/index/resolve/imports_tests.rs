@@ -690,3 +690,77 @@ fn a_tag_goes_only_to_what_the_file_declares_or_imports() {
         assert_eq!(tag(project, caller, name), expected, "{caller}: {name}");
     }
 }
+
+#[test]
+fn the_manifest_digest_is_of_what_is_resolved_with() {
+    let files = ["crates/app/src/lib.rs", "crates/kit/src/lib.rs", "web/a.ts"].map(String::from);
+    let base = [
+        (
+            "Cargo.toml",
+            "[workspace]\n[workspace.dependencies]\nkit = { path = \"crates/kit\" }\n",
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+             [dependencies]\nkit = { workspace = true }\nserde = \"1\"\n",
+        ),
+        (
+            "crates/kit/Cargo.toml",
+            "[package]\nname = \"kit\"\n[lib]\nname = \"kit_lib\"\n",
+        ),
+        ("web/package.json", r#"{"name":"web","version":"1.0.0"}"#),
+    ];
+    // `path` gets `text`, or is gone without one.
+    let digest = |path: &str, text: Option<&str>| {
+        manifest_digest(&files, |asked| {
+            if asked == path {
+                return text.map(str::to_string);
+            }
+            let found = base.iter().find(|file| file.0 == asked);
+            found.map(|file| file.1.to_string())
+        })
+        .unwrap()
+    };
+    let now = digest("", None);
+    for _ in 0..8 {
+        assert_eq!(digest("", None), now);
+    }
+    let text = |path: &str| base.iter().find(|file| file.0 == path).unwrap().1;
+    for (path, from, to) in [
+        ("crates/app/Cargo.toml", "1.0.0", "2.0.0"),
+        ("crates/app/Cargo.toml", "serde = \"1\"", "serde = \"2\""),
+        ("web/package.json", "1.0.0", "2.0.0"),
+    ] {
+        let edited = text(path).replace(from, to);
+        assert_eq!(digest(path, Some(&edited)), now, "{path}: {to}");
+    }
+    for (path, from, to) in [
+        ("Cargo.toml", "crates/kit", "crates/other"),
+        ("crates/app/Cargo.toml", "name = \"app\"", "name = \"tool\""),
+        ("crates/app/Cargo.toml", "serde", "other"),
+        ("crates/kit/Cargo.toml", "kit_lib", "renamed"),
+        (
+            "crates/kit/Cargo.toml",
+            "[lib]\n",
+            "[lib]\npath = \"lib/a.rs\"\n",
+        ),
+        ("web/package.json", "\"web\"", "\"site\""),
+    ] {
+        let edited = text(path).replace(from, to);
+        assert_ne!(digest(path, Some(&edited)), now, "{path}: {to}");
+    }
+    // Removed, added, and the files that only mark a project.
+    for (path, _) in base {
+        assert_ne!(digest(path, None), now, "{path}");
+    }
+    for path in [
+        "crates/Cargo.toml",
+        "web/tsconfig.json",
+        "tsconfig.json",
+        "jsconfig.json",
+    ] {
+        let added = digest(path, Some("[package]\nname = \"new\"\n"));
+        // `web` is a project by its `package.json` already.
+        assert_eq!(added == now, path == "web/tsconfig.json", "{path}");
+    }
+}

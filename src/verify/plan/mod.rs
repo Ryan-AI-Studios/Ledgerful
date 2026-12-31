@@ -106,16 +106,19 @@ pub(crate) use scoped::{
 };
 
 pub(crate) use coverage::{FastLanguage, documents_only, fast_language, is_document};
-pub(crate) use ecosystem::fast_planner_owns_repository;
+pub(crate) use ecosystem::{fast_planner_owns_repository, has_no_fast_planner};
 pub(crate) use full::build_plan_with_scope;
 #[cfg(test)]
 pub(crate) use full::{append_full_tier_commands, nextest_has_profile};
 pub(crate) use go::go_full_step;
+pub(crate) use node::test_script_ends_by_itself;
 #[cfg(test)]
 pub(crate) use non_code::INCLUDE_STR_MATERIAL;
-pub(crate) use non_code::{is_legacy_material_path, is_non_code_cheap_path};
+pub(crate) use non_code::{is_document_or_image, is_legacy_material_path, is_non_code_cheap_path};
 pub(crate) use python::python_full_step;
-pub(crate) use scoped::{FastPlanPrefix, classify_fast_plan_prefix, test_file_to_nextest_stem};
+pub(crate) use scoped::{
+    FastPlanPrefix, classify_fast_plan_prefix, paths_not_examined, test_file_to_nextest_stem,
+};
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) use scoped::{build_fast_mapping_plan, decide_fast_plan_with_qualified_mapping};
 #[cfg(test)]

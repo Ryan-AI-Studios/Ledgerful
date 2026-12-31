@@ -446,7 +446,7 @@ fn session_pending_and_dirty_emits_collisions() {
 
     let envelope = build_session(&layout, &storage, &Config::default()).unwrap();
     assert!(
-        envelope.ledger.pending_count >= 1,
+        envelope.ledger.pending_count.is_some_and(|n| n >= 1),
         "pending must be visible: {:?}",
         envelope.ledger
     );

@@ -77,7 +77,13 @@ pub fn execute_hook_commit_msg(msg_file: &Path) -> Result<()> {
         .and_then(|_| pending_merge_parents(repo_root));
 
     // 3b. Provenance SoT classifier — after raw msg, BEFORE adaptive / conventional / LLM (B1).
-    match resolve_provenance_sot(&raw_commit_msg, &layout, &config, merge_parents.is_some())? {
+    match resolve_provenance_sot(
+        &raw_commit_msg,
+        &entity,
+        &layout,
+        &config,
+        merge_parents.is_some(),
+    )? {
         ProvenanceSotClass::AlreadyCommitted { tx_id } => {
             tracing::info!(
                 target: "cli_summary",

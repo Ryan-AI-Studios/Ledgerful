@@ -5,9 +5,12 @@
 //! given only when the file itself fails a check that writes nothing to the
 //! database and creates no file beside it. Nothing is repaired here.
 
+use crate::state::StateError;
 use crate::state::layout::get_layout_or_cwd_if_not_git;
-use miette::{IntoDiagnostic, Result, miette};
+use crate::state::migrations::get_migrations_count;
+use miette::{Diagnostic, IntoDiagnostic, Result, miette};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite_migration::MigrationDefinitionError;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -19,6 +22,16 @@ const DAMAGE_TEXTS: [&str; 2] = ["file is not a database", "database disk image 
 const HEADER_MAGIC: &[u8] = b"SQLite format 3\0";
 /// A database that stays locked this long is left unjudged.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// The tables that hold the recorded work. A write open leaves all of them.
+const LEDGER_TABLES: [&str; 6] = [
+    "transactions",
+    "ledger_entries",
+    "token_provenance",
+    "transaction_links",
+    "tx_tombstones",
+    "ledger_recovery_manifest",
+];
 
 /// What the check of one file showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +49,103 @@ enum Health {
 /// its text and nothing else.
 pub fn damaged_database_help(error: &miette::Report) -> Option<String> {
     advice(&state_of_damage(error)?)
+}
+
+/// [`damaged_database_help`] for the state folder that the caller already has.
+pub(crate) fn damaged_database_help_in(error: &miette::Report, state: &Path) -> Option<String> {
+    names_damage(error).then(|| advice(state)).flatten()
+}
+
+/// How much of a ledger table is read to judge it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// Its first row: cheap enough for every answer. It finds a missing table
+    /// and damage at its beginning.
+    FirstRow,
+    /// All its pages and those of its indexes.
+    Whole,
+}
+
+/// The first ledger table of an open database that is missing or cannot be
+/// read, and the advice for it (0871). Damage elsewhere in the file is not
+/// found here.
+pub(crate) fn unreadable_ledger_table(
+    conn: &Connection,
+    state: &Path,
+    look: Look,
+) -> Option<(&'static str, String)> {
+    let table = LEDGER_TABLES
+        .into_iter()
+        .find(|table| table_fails(conn, table, look))?;
+    let db = absolute(&state.join("ledger.db"));
+    Some((table, help_text(&db, newest_backup(&db).as_deref())))
+}
+
+/// The advice of [`unreadable_ledger_table`] as a command gives it. Where a
+/// newer Ledgerful upgraded the database, that is said in its place: the newer
+/// release may have removed or moved the table (0876).
+pub(crate) fn ledger_table_advice(conn: &Connection, state: &Path, look: Look) -> Option<String> {
+    let (_, damage) = unreadable_ledger_table(conn, state, look)?;
+    Some(newer_database_text(conn).unwrap_or(damage))
+}
+
+/// The message and help of [`StateError::SchemaTooNew`], for a database that
+/// still opens read-only.
+fn newer_database_text(conn: &Connection) -> Option<String> {
+    let found: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .ok()?;
+    let found = usize::try_from(found).ok()?;
+    let supported = get_migrations_count();
+    if found <= supported {
+        return None;
+    }
+    let error = StateError::SchemaTooNew {
+        found,
+        supported,
+        source: rusqlite_migration::Error::MigrationDefinition(
+            MigrationDefinitionError::DatabaseTooFarAhead,
+        ),
+    };
+    let text = match error.help() {
+        Some(help) => format!("{error} {help}"),
+        None => error.to_string(),
+    };
+    Some(text)
+}
+
+/// Missing, or damaged. A busy or locked database proves neither.
+fn table_fails(conn: &Connection, table: &str, look: Look) -> bool {
+    let checked = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        )
+        .and_then(|present| {
+            if !present {
+                return Ok(false);
+            }
+            // `table` is one of the fixed names above.
+            if look == Look::FirstRow {
+                let first = format!("SELECT * FROM {table} NOT INDEXED LIMIT 1");
+                return match conn.query_row(&first, [], |_| Ok(())) {
+                    Ok(()) | Err(rusqlite::Error::QueryReturnedNoRows) => Ok(true),
+                    Err(error) => Err(error),
+                };
+            }
+            conn.query_row(&format!("PRAGMA quick_check({table})"), [], |row| {
+                row.get::<_, String>(0)
+            })
+            .map(|first| first == "ok")
+        });
+    match checked {
+        Ok(sound) => !sound,
+        Err(error) => matches!(
+            error.sqlite_error_code(),
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+        ),
+    }
 }
 
 /// What the files in the state folder call for.
@@ -58,15 +168,18 @@ fn advice(state: &Path) -> Option<String> {
 
 /// The project's state folder, looked up only for an error that names damage.
 fn state_of_damage(error: &miette::Report) -> Option<PathBuf> {
-    let names_damage = error.chain().any(|cause| {
-        let text = cause.to_string();
-        DAMAGE_TEXTS.iter().any(|damage| text.contains(damage))
-    });
-    if !names_damage {
+    if !names_damage(error) {
         return None;
     }
     let layout = get_layout_or_cwd_if_not_git().ok()?;
     Some(layout.state_subdir().into_std_path_buf())
+}
+
+fn names_damage(error: &miette::Report) -> bool {
+    error.chain().any(|cause| {
+        let text = cause.to_string();
+        DAMAGE_TEXTS.iter().any(|damage| text.contains(damage))
+    })
 }
 
 /// Absolute, and with the separators of this system.
@@ -423,6 +536,98 @@ mod tests {
         let some = help_text(&db, Some(&backup));
         assert!(some.contains(&backup.display().to_string()), "{some}");
         assert!(!some.contains('\n') && !none.contains('\n'));
+    }
+
+    /// A database at the current schema, closed.
+    fn ledger_database(dir: &Path) -> PathBuf {
+        let db = dir.join("ledger.db");
+        let mut conn = Connection::open(&db).expect("open");
+        crate::state::migrations::get_migrations()
+            .to_latest(&mut conn)
+            .expect("migrate");
+        drop(conn);
+        db
+    }
+
+    /// Both looks, which agree on what these tests do.
+    fn unreadable(dir: &Path) -> Option<(&'static str, String)> {
+        let conn = Connection::open(dir.join("ledger.db")).expect("open");
+        let whole = unreadable_ledger_table(&conn, dir, Look::Whole);
+        assert_eq!(unreadable_ledger_table(&conn, dir, Look::FirstRow), whole);
+        whole
+    }
+
+    #[test]
+    fn a_missing_ledger_table_is_found_and_a_sound_schema_is_not() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = ledger_database(tmp.path());
+        assert_eq!(unreadable(tmp.path()), None);
+
+        Connection::open(&db)
+            .expect("open")
+            .execute_batch("DROP TABLE ledger_recovery_manifest;")
+            .expect("drop");
+        let (table, advice) = unreadable(tmp.path()).expect("a finding");
+        assert_eq!(table, "ledger_recovery_manifest");
+        assert!(advice.contains("database is damaged"), "{advice}");
+    }
+
+    #[test]
+    fn a_newer_database_with_a_missing_table_is_not_called_damaged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = ledger_database(tmp.path());
+        let conn = Connection::open(&db).expect("open");
+        let advice = || ledger_table_advice(&conn, tmp.path(), Look::Whole);
+        let newer = crate::state::migrations::get_migrations_count() + 1;
+        let raise = || {
+            conn.pragma_update(None, "user_version", newer as i64)
+                .expect("raise version");
+        };
+
+        conn.execute_batch("DROP TABLE ledger_recovery_manifest;")
+            .expect("drop");
+        let damaged = advice().expect("advice");
+        assert!(damaged.contains("database is damaged"), "{damaged}");
+
+        raise();
+        let text = advice().expect("advice");
+        assert!(text.contains("upgraded by a newer Ledgerful"), "{text}");
+        assert!(text.contains("Update this Ledgerful"), "{text}");
+        assert!(!text.contains("damaged"), "{text}");
+
+        // With every table there, there is nothing to say.
+        let sound = tempfile::tempdir().expect("tempdir");
+        let conn = Connection::open(ledger_database(sound.path())).expect("open");
+        conn.pragma_update(None, "user_version", newer as i64)
+            .expect("raise version");
+        assert_eq!(ledger_table_advice(&conn, sound.path(), Look::Whole), None);
+    }
+
+    #[test]
+    fn a_ledger_table_with_a_blanked_page_is_found() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = ledger_database(tmp.path());
+        let (page, size): (usize, usize) = {
+            let conn = Connection::open(&db).expect("open");
+            let page = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE name = 'transactions'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("root page");
+            let size = conn
+                .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+                .expect("page size");
+            (page as usize, size as usize)
+        };
+        let mut bytes = std::fs::read(&db).expect("read");
+        bytes[(page - 1) * size..page * size].fill(0);
+        std::fs::write(&db, bytes).expect("damage");
+        assert_eq!(
+            unreadable(tmp.path()).map(|(table, _)| table),
+            Some("transactions")
+        );
     }
 
     #[test]

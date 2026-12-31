@@ -65,6 +65,11 @@ pub struct VerifyDryRunJson {
     /// other run and on legacy payloads. schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
     pub fast_check: Option<FastCheckJson>,
+    /// As on `VerifyCliJson` (0874).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_examined_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_examined_paths: Vec<String>,
     /// `baseRef`, `baseCommit` and `baseUsed`. schemaVersion stays 1.
     #[serde(flatten)]
     pub base: Option<VerifyBaseJson>,
@@ -535,6 +540,8 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            not_examined_count: None,
+            not_examined_paths: Vec::new(),
             base: None,
         };
         let json = payload.to_json_string().unwrap();
@@ -578,6 +585,8 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            not_examined_count: None,
+            not_examined_paths: Vec::new(),
             base: None,
         };
         let json = payload.to_json_string().unwrap();
@@ -634,6 +643,8 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            not_examined_count: None,
+            not_examined_paths: Vec::new(),
             base: None,
         };
         let absent = payload.to_json_string().unwrap();
@@ -673,6 +684,8 @@ mod diagnostic_dto_tests {
             execution_assurance: None,
             selection_evidence: None,
             fast_check: None,
+            not_examined_count: None,
+            not_examined_paths: Vec::new(),
             base: None,
         };
         let absent = payload.to_json_string().unwrap();

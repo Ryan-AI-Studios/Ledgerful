@@ -9,9 +9,10 @@ use crate::index::resolve::{
     Around, Family, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput,
     ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
     is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
-    resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_loaded, resolve_made,
-    resolve_member, resolve_module_call, resolve_own_name, resolve_required, resolve_script_method,
-    resolve_tag, resolve_this, resolve_value, rust_method_call, unlinked_call,
+    resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_java, resolve_loaded,
+    resolve_made, resolve_member, resolve_module_call, resolve_own_name, resolve_required,
+    resolve_script_method, resolve_tag, resolve_this, resolve_value, rust_method_call,
+    unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -200,32 +201,33 @@ impl CallContext {
                 .get(&caller_symbol_id)
                 .copied()
                 .unwrap_or(false);
-            let resolved = resolve_edge(call_edge, input);
-            if !keeps_row(call_edge, caller_symbol_id, &resolved, &mut linked) {
-                continue;
+            for resolved in resolve_edge(call_edge, input).each() {
+                if !keeps_row(call_edge, caller_symbol_id, &resolved, &mut linked) {
+                    continue;
+                }
+
+                let callee_is_public = resolved
+                    .callee_symbol_id
+                    .and_then(|cid| self.symbol_id_to_public.get(&cid).copied())
+                    .unwrap_or(false);
+
+                let kind = call_edge.row_kind(resolved.callee_symbol_id.is_some());
+                let confidence = kind.default_confidence();
+
+                file_edges.push(EdgeRow {
+                    caller_symbol_id,
+                    caller_file_id: file_id,
+                    callee_symbol_id: resolved.callee_symbol_id,
+                    callee_file_id: resolved.callee_file_id,
+                    unresolved_callee: resolved.unresolved_callee,
+                    call_kind: kind.as_str().to_string(),
+                    resolution_status: resolved.status.as_str().to_string(),
+                    confidence,
+                    evidence: stored_evidence(&call_edge.evidence).to_string(),
+                    // Used for sorting/cap prioritization:
+                    public_priority: caller_is_public || callee_is_public,
+                });
             }
-
-            let callee_is_public = resolved
-                .callee_symbol_id
-                .and_then(|cid| self.symbol_id_to_public.get(&cid).copied())
-                .unwrap_or(false);
-
-            let kind = call_edge.row_kind(resolved.callee_symbol_id.is_some());
-            let confidence = kind.default_confidence();
-
-            file_edges.push(EdgeRow {
-                caller_symbol_id,
-                caller_file_id: file_id,
-                callee_symbol_id: resolved.callee_symbol_id,
-                callee_file_id: resolved.callee_file_id,
-                unresolved_callee: resolved.unresolved_callee,
-                call_kind: kind.as_str().to_string(),
-                resolution_status: resolved.status.as_str().to_string(),
-                confidence,
-                evidence: stored_evidence(&call_edge.evidence).to_string(),
-                // Used for sorting/cap prioritization:
-                public_priority: caller_is_public || callee_is_public,
-            });
         }
 
         // 5. Edge cap: if > 50,000 edges per file, sort by public priority first
@@ -493,6 +495,10 @@ pub(crate) fn around_call<'w>(
 /// stays as the other rules leave it. A call on a class that is surely that of
 /// the name also replaces `AMBIGUOUS` (0850).
 pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
+    // Java has its own rules, and no lookup by name after them (0870).
+    if let Some(found) = resolve_java(&input, call) {
+        return found;
+    }
     let bare = !call.callee_name.contains('.');
     if bare && let Some(found) = resolve_made(&input) {
         return found;
@@ -870,7 +876,7 @@ impl<'a> CallGraphBuilder<'a> {
 
         // No import means a file that is gone, whose row stays: after `x.ts` became
         // `x.tsx`, `./x` is the new one.
-        let imports = ImportIndex::new(
+        let mut imports = ImportIndex::new(
             &self.repo_path,
             file_rows
                 .iter()
@@ -878,6 +884,8 @@ impl<'a> CallGraphBuilder<'a> {
                 .map(|(id, path, _, _)| (*id, path.as_str())),
         );
 
+        imports.read_java(symbol_rows.iter().map(|row| (row.0, row.6.as_deref())));
+        imports.read_go(symbol_rows.iter().map(|row| (row.0, row.6.as_deref())));
         let rust_facts = RustFacts::new(
             &imports,
             symbol_rows

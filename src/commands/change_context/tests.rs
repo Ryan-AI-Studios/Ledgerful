@@ -190,7 +190,7 @@ fn next_actions_missing_doctor_does_not_claim_block_findings() {
         top_findings: Vec::new(),
     };
     let ledger = LedgerSection {
-        pending_count: 0,
+        pending_count: Some(0),
         active_tx: Vec::new(),
     };
     let actions = compose_next_actions("empty", &doctor, &ledger, false, false, false, None);
@@ -217,7 +217,7 @@ fn next_actions_block_count_suggests_resolve() {
         top_findings: Vec::new(),
     };
     let ledger = LedgerSection {
-        pending_count: 0,
+        pending_count: Some(0),
         active_tx: Vec::new(),
     };
     let actions = compose_next_actions("ready", &doctor, &ledger, false, true, false, None);
@@ -393,7 +393,7 @@ fn packet_schema_version_is_one() {
             top_findings: Vec::new(),
         },
         LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: Vec::new(),
         },
         NotReadyErrorClass::Other,
@@ -415,7 +415,7 @@ fn empty_doctor_ledger() -> (DoctorSection, LedgerSection) {
             top_findings: Vec::new(),
         },
         LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: Vec::new(),
         },
     )
@@ -652,7 +652,7 @@ fn build_empty_clean_tree() {
 
     assert_eq!(packet.status, "empty");
     assert_eq!(packet.schema_version, 1);
-    assert_eq!(packet.ledger.pending_count, 0);
+    assert_eq!(packet.ledger.pending_count, Some(0));
     assert_eq!(packet.doctor.status, "missing");
     assert!(packet.read_set.is_empty());
     // No fake high risk on empty
@@ -723,7 +723,7 @@ fn build_clean_tree_with_pending_ledger_is_ready() {
     let packet = build_change_context(&opts, &layout, &storage, &config).unwrap();
 
     assert_eq!(packet.status, "ready");
-    assert!(packet.ledger.pending_count >= 1);
+    assert!(packet.ledger.pending_count.is_some_and(|n| n >= 1));
     assert!(packet.summary.to_lowercase().contains("pending"));
     assert!(packet.summary.to_lowercase().contains("no file"));
     let _ = storage.shutdown();
@@ -1031,7 +1031,7 @@ fn json_roundtrip_camel_case_keys() {
             top_findings: Vec::new(),
         },
         LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: Vec::new(),
         },
         NotReadyErrorClass::Other,
@@ -1305,7 +1305,7 @@ fn change_context_blast_confidence_summary_counts_only_no_edges() {
             top_findings: Vec::new(),
         },
         LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: Vec::new(),
         },
         NotReadyErrorClass::Other,
@@ -1401,6 +1401,8 @@ fn summarize_affected_flows_sample_caps_by_detail() {
     // Counts pass through full report — not the sample size.
     assert_eq!(minimal.flow_count, 15);
     assert_eq!(minimal.flow_total, 15);
+    // 0875: the list is cut, and the flag says so.
+    assert!(minimal.flow_capped);
 
     let standard = summarize_affected_flows(&storage, &impact, ChangeContextDetail::Standard);
     assert_eq!(standard.flows.len(), AFFECTED_FLOWS_SAMPLE_STANDARD);
@@ -1422,6 +1424,7 @@ fn summarize_affected_flows_sample_caps_by_detail() {
     };
     let few = summarize_affected_flows(&storage, &few, ChangeContextDetail::Minimal);
     assert!(!few.notes.iter().any(|note| note.contains("routes shown")));
+    assert!(!few.flow_capped);
     let _ = storage.shutdown();
 }
 
@@ -1599,7 +1602,7 @@ fn change_context_schema_version_stays_one_with_affected_flows_key() {
             top_findings: vec![],
         },
         ledger: LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: vec![],
         },
         analysis_warnings: vec![],
@@ -1670,7 +1673,7 @@ fn change_hints_greenfield_on_pure_add_fixture() {
         top_findings: vec![],
     };
     let ledger = LedgerSection {
-        pending_count: 0,
+        pending_count: Some(0),
         active_tx: vec![],
     };
     let summary = compose_summary("ready", true, &impact, &ledger, &doctor, Some(&hints));
@@ -1708,7 +1711,7 @@ fn change_hints_omitted_on_not_ready_and_empty_changes() {
             top_findings: Vec::new(),
         },
         LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: Vec::new(),
         },
         NotReadyErrorClass::Other,
@@ -1801,7 +1804,7 @@ fn change_context_json_emits_freshness_rows() {
             top_findings: vec![],
         },
         ledger: LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: vec![],
         },
         analysis_warnings: vec![],
@@ -1877,7 +1880,7 @@ fn change_context_packet__additive_completeness_omit_when_complete() {
             top_findings: vec![],
         },
         ledger: LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: vec![],
         },
         analysis_warnings: vec![],
@@ -1942,7 +1945,7 @@ fn change_context_human_prints_freshness_block() {
             top_findings: vec![],
         },
         ledger: LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: vec![],
         },
         analysis_warnings: vec![],
@@ -2147,7 +2150,7 @@ fn change_context_says_when_callers_are_unknown() {
         top_findings: vec![],
     };
     let ledger = LedgerSection {
-        pending_count: 0,
+        pending_count: Some(0),
         active_tx: vec![],
     };
     for (label, blast_radius, unknown) in [
@@ -2405,7 +2408,7 @@ fn top_symbols_lists_changed_symbols_before_their_container() {
 fn summary_names_a_missing_stale_or_unreadable_health_report() {
     let impact = base_packet(vec![make_changed("src/a.rs")]);
     let ledger = LedgerSection {
-        pending_count: 0,
+        pending_count: Some(0),
         active_tx: vec![],
     };
     for (status, expected) in [
@@ -2663,6 +2666,7 @@ fn risk_reason_kinds_have_their_rank() {
             2,
         ),
         ("Public API route change: GET /a", 2),
+        ("Public API route added: GET /a", 2),
         ("Internal symbol removed: a", 3),
         ("Internal symbol deleted: a", 3),
         ("Internal symbol added: a", 3),
@@ -2733,7 +2737,7 @@ fn risk_reasons_omitted_is_serialized_only_when_set() {
             top_findings: Vec::new(),
         },
         LedgerSection {
-            pending_count: 0,
+            pending_count: Some(0),
             active_tx: Vec::new(),
         },
         NotReadyErrorClass::Other,

@@ -18,16 +18,25 @@ use crate::index::std_methods::{is_script_builtin_method, is_std_method};
 use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
 
+mod c_family;
+pub(crate) use c_family::{
+    C_FACTS, C_FACTS_KEY, INCLUDES_BINDING, META_C_DECLARATION, META_C_INTERNAL, META_C_OUTSIDE,
+    META_C_SCOPE, UNKNOWN_SCOPE, c_definitions,
+};
 mod go;
+mod go_types;
 mod imports;
 mod inline;
+mod java;
 mod module_calls;
 pub(crate) use go::{go_package_folder, resolve_go};
+pub(crate) use go_types::{GO_FACTS, GO_FACTS_KEY};
 pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
 };
-pub(crate) use imports::{join as join_path, python_bases, script_paths};
+pub(crate) use imports::{join as join_path, manifest_digest, python_bases, script_paths};
+pub(crate) use java::{JAVA_FACTS, JAVA_FACTS_KEY, resolve_java};
 pub use module_calls::{Made, ModuleRef};
 pub(crate) use module_calls::{
     resolve_constructed, resolve_constructor, resolve_given, resolve_made, resolve_member,
@@ -206,6 +215,27 @@ pub struct ResolveResult {
     pub callee_file_id: Option<i64>,
     pub status: ResolutionStatus,
     pub unresolved_callee: Option<String>,
+    /// The other twins of the target, as (symbol, file): a Go function that is
+    /// written once for each build (0880). Each gets a row like the target's.
+    /// Empty for every other language.
+    pub also: Vec<(i64, i64)>,
+}
+
+impl ResolveResult {
+    /// One result for each target, none of which has an `also`: who writes a
+    /// row writes one for each.
+    pub(crate) fn each(mut self) -> impl Iterator<Item = ResolveResult> {
+        let also = std::mem::take(&mut self.also);
+        let twins: Vec<ResolveResult> = also
+            .into_iter()
+            .map(|(symbol, file)| ResolveResult {
+                callee_symbol_id: Some(symbol),
+                callee_file_id: Some(file),
+                ..self.clone()
+            })
+            .collect();
+        std::iter::once(self).chain(twins)
+    }
 }
 
 /// Whether `kind` is a callable call target (`Function` or `Method`).
@@ -532,6 +562,7 @@ fn resolved(c: &ResolveCandidate) -> ResolveResult {
         callee_file_id: Some(c.file_id),
         status: ResolutionStatus::Resolved,
         unresolved_callee: None,
+        also: Vec::new(),
     }
 }
 
@@ -541,6 +572,7 @@ fn ambiguous(original: &str) -> ResolveResult {
         callee_file_id: None,
         status: ResolutionStatus::Ambiguous,
         unresolved_callee: Some(original.to_string()),
+        also: Vec::new(),
     }
 }
 
@@ -550,6 +582,7 @@ fn unresolved(original: &str) -> ResolveResult {
         callee_file_id: None,
         status: ResolutionStatus::Unresolved,
         unresolved_callee: Some(original.to_string()),
+        also: Vec::new(),
     }
 }
 
@@ -595,7 +628,9 @@ pub fn resolve_callee(input: ResolveInput<'_>) -> ResolveResult {
     }
 
     let result = resolve_named(&input, original);
-    if result.status == ResolutionStatus::Unresolved && input.may_be_foreign_call() {
+    if (result.status == ResolutionStatus::Unresolved && input.may_be_foreign_call())
+        || (result.status == ResolutionStatus::Resolved && input.is_c_std_method_call())
+    {
         ambiguous(original)
     } else {
         result
@@ -800,6 +835,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
         if !multi_segment {
             input.retain_plain_targets(&normalized, &mut qn_matches);
         }
+        input.retain_c_targets(&mut qn_matches);
         // `lib.load()` is not the function that `lib.js` is (0814).
         if input.family(input.caller_file_id) == Some(Family::Script) {
             qn_matches.retain(|c| !input.is_only_the_module(c));
@@ -841,6 +877,7 @@ fn resolve_named(input: &ResolveInput<'_>, original: &str) -> ResolveResult {
     }
     let mut matches = input.callable(bare_raw);
     input.retain_plain_targets(bare, &mut matches);
+    input.retain_c_targets(&mut matches);
 
     pick_by_name(input, original, matches)
 }
@@ -859,7 +896,7 @@ fn pick_by_name(
                 .into_iter()
                 .filter(|c| c.file_id == input.caller_file_id)
                 .collect();
-            if same_file.len() == 1 {
+            if same_file.len() == 1 && !input.is_c_call_on_unknown_object() {
                 imports::settled(input, same_file[0])
             } else {
                 ambiguous(original)

@@ -35,7 +35,8 @@ pub struct ResetArgs {
     /// Remove local rules
     #[arg(long)]
     pub remove_rules: bool,
-    /// Reset the ledger (history and pending transactions)
+    /// Reset the ledger (history and pending transactions) and the graph store, which copies it;
+    /// backups (`ledger.db.*.bak`) stay
     #[arg(long)]
     pub include_ledger: bool,
     /// Remove all state and configuration (total reset)

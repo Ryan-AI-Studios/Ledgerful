@@ -18,6 +18,111 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A Go function written once for each system is linked (0880)
+
+- A call of a function that is written in several files of one package, such as `Open` in `open_unix.go` and `open_windows.go`, is now stored as `RESOLVED` with a row for each of them. Before, it was one `AMBIGUOUS` row without a target. So a change of either names its callers, `ask "who calls"` finds them, and dead code, hotspots and counts of links can change. `riskLevel` can be higher.
+- A function of another package in the same folder, such as a generator with `package main`, no longer makes a call `AMBIGUOUS`. A file whose name begins with `_`, which Go never builds, is no target of a call from another file.
+- The next `ledgerful index`, incremental or not, rebuilds the call graph. No migration and no `schemaVersion` change.
+- A library caller that builds `ResolveResult` by literal must add `also`.
+
+### Go aliases and `var (..)` blocks have symbols (0879)
+
+- A package-level alias `type A = B` now has a symbol of kind `Type`, and each name of a `var (..)` block one of kind `Variable`, as a single declaration has. `_` gets no symbol as a type, variable or constant; `var _ I = x` had one before. Symbol lists and counts of a Go project change.
+- A change or removal of an exported one is named in `riskReasons`, such as `Public symbol removed: Store` for `type Store = Repo`, where before only `Code outside known symbols changed` could say so. `riskLevel` can differ.
+- A method call on a value of an alias or of a variable of a block follows the type, so links can change or go.
+- The next `ledgerful index`, incremental or not, reads the Go files of an index of an earlier release again. Nothing else needs to be done.
+
+### Node tests in the full plan, and a full run without tests (0878)
+
+- Without a `test:ci` script, the automatic full plan now runs `<manager> run test` when the `test` script is exactly `node --test`, `vitest run`, `jest` or `mocha` (`mocha` only without Mocha settings and without `MOCHA_OPTIONS`). It applies to every project with a root `package.json`, also a Rust, Deno or mixed one, and wherever that plan is built: `--scope full`, a plain `verify`, `--allow-full-fallback`, the shared-infrastructure route (so also the pre-push hook on such a change), `verify --health`, MCP `verify_plan` and `init`. Such a run takes longer and can now fail. The quick check plans are unchanged. To leave tests out, list your own `[[verify.steps]]` with `verify.mode = "explicit"`.
+- A passing full run of the automatic plan that ran no test prints `Verification passed: <n> checks ran, none of them is known to run tests.` and one line with what to do, not `Verification passed`. A script that matches the whole line must also match this one. Where a full run that `--scope fast` started in a Deno, Python, Go or Node project keeps the quick check's wording, `None of these checks is known to run tests.` and the line with what to do follow it (only the latter after `Only whitespace checks ran and passed`). That line now names `test` too: `No Node scripts (lint, test:ci, test or build)`. Exit codes, `ok` and the JSON are unchanged.
+
+### Health runner, newer database and added routes (0876)
+
+- `verify --health` prints no `Runner:` line for a project without Rust, and `runner.selected` of `verify --health --json` is `none` there. Before, both named `cargo test` or nextest. A script that reads `selected` must accept `none`. `nextestAvailable` and `preferNextest` are unchanged.
+- Where a ledger table is missing or cannot be read in a database that a newer Ledgerful upgraded, `ledger status`, `change-context` and the MCP tools `ledger_status` and `change_context` give the text for a newer database. Before, `ledger status` printed only `no such table`, and the others gave the advice for a damaged database. Exit codes are unchanged.
+- A route that the previous version of the files did not have now reads `Public API route added: {method} {path}` in `riskReasons`, not `Public API route change: ...`. A script that matches the old line must also match the new one. The level is unchanged (low).
+
+### Entry points, handlers and reasons in text (0875)
+
+- `riskReasons` now holds `Entry point changed|removed|added: {name}` and `Handler changed|removed|added: {name}`. For a public or `pub(crate)` function the line takes the place of `Public symbol ...` or `Internal symbol ...` of the same function, at the same level. A script that matches `Public symbol modified: {name}` must also match the new kinds.
+- `riskLevel` can be higher than before for the same change: an edited private `main` or route handler is now medium, where it could be low. A removed one is medium, or high when code outside the change still uses it. With ten or more production files such a medium reason makes the change high. An added one is low; so adding a private `main` to a file with public symbols now reads `Entry point added` (low) in place of `Private code changed` (medium). One in test code is low when changed or added; a removed one follows the rule for removed test code (0824).
+- `changes[].symbols[].entrypointKind` is `ENTRYPOINT` or `HANDLER` for such a function; before, it was always `null`. `change-context` can put a file with one higher among its suggested tests, and `changeHints.surfaceTags` holds `new_entrypoint` when an added file has one. The names and types of fields and `schemaVersion` are unchanged.
+- `scan --impact` and `impact` print `Risk reasons:` below the risk level.
+- `flowCapped` of `change-context` is `true` when its sample of `affectedFlows` is cut. When the report itself holds only 20 routes, the text of `scan --impact` no longer calls the JSON the full list.
+
+### A change the fast check cannot judge, and the ledger gate hook (0874)
+
+- In a project without a fast planner, `ledgerful verify --scope fast` refuses (exit 1) every uncommitted change that is no document, image or `.gitignore`, also an untracked, deleted or renamed file. Before, a change such as `app.rb` or `index.php` exited 0. The pre-push hook runs this check, so such a push is stopped while the change is uncommitted. To go on, set `verify.mode = "explicit"` with `[[verify.steps]]`, as the refusal prints. A project with a planner does not begin to fail; a project without a change still exits 0.
+- A document or an image is a `.md`, `.mdx`, `.txt`, `.rst`, `.adoc`, `.pdf`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`, `.ico`, `.bmp`, `.avif`, `.tif` or `.tiff` file, or a project document without an extension: README, CHANGELOG, CHANGES, HISTORY, NEWS, AUTHORS, CONTRIBUTORS, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, COPYING or NOTICE. A `.txt` that lists requirements or constraints, and `CMakeLists.txt`, are none. A file below `docs/` with another extension, such as `docs/conf.yml`, is no document either. Packaging templates and the bump scripts keep their own step, and a change of shared infrastructure, such as a workflow below `.github/`, still runs the full plan. A change set of only documents and images now always passes here; before, some were refused, such as `README.md` with a new `logo.png` where Python and Node are together.
+- The ledger gate block is now `ledger-gate:v4`. It sets `LEDGERFUL_LEDGER_GATE=1` and prints the steps for open transactions and drift only after exit 1 or 2. With that variable set, `ledger status --exit-code` ends with 3 when it fails for another reason; without it the exit codes are unchanged. A `ledgerful` that is older than the hook ignores the variable, so the hook prints the steps after every failure, as before. An older hook does not set the variable and works as before.
+
+### `ledger adr` takes only decisions (0873)
+
+`ledger adr update-status`, `link` and `review` accept only the entries that `ledger adr list` shows: those of the type `ARCHITECTURE` and those marked breaking. Both IDs of `link` must be one. Anything else exits with an error and changes nothing. The `ID` column of the list is the first 8 characters of the transaction ID, not the row number. A script that passed the row number, also `items[].id` of `--json`, must pass `items[].txId`. An argument of fewer than 8 characters that is all digits is refused as a row number.
+
+The list also shows decisions of linked projects and synced devices, and the commands take them too. They write a status, link or review of this project beside such an entry and do not change the entry.
+
+An earlier version could write decision metadata to an entry that is no decision. The metadata stays in the database; `list`, `export` and the SOC 2 export do not show that entry. Where such a command also changed a decision, set the decision again: `ledger adr update-status <ID> <status>` for its status, and `ledger adr link <ID> --supersedes <ID>` with the right decisions for a wrong link. A wrong "superseded by" cannot be cleared, only replaced by the right link. A graph that already has an ADR node for such an entry keeps that node.
+
+### `reset --include-ledger` removes the graph store (0873)
+
+It removes `ledger.cozo` and every file beside it whose name starts with `ledger.cozo`, and `--dry-run` lists them. The graph holds copies of ledger records. Run `ledgerful index --analyze-graph` to build a new one. Without the option the store is preserved. Backups of the database (`ledger.db.*.bak`) stay in both cases and hold the old history: delete them by hand.
+
+### `go.mod` requirements are named (0872)
+
+For a changed `go.mod`, `riskReasons` names each `require` that is added, changed or removed, and says when the file is new or deleted. Before, such a change could read `Minimal changes detected`. These reasons add the same weight as those of `Cargo.toml` and `package.json` (0769), so `riskLevel` can be higher than before for the same change. No `schemaVersion` change.
+
+### Unknown open transactions are `null` (0871)
+
+`ledger.pendingCount` of `change-context --json` and `session --json` is `null` when the open transactions could not be read. For `change-context` that includes a database that does not open; `session` fails then, as before. Before, it was `0`, which reads as none open. A reader that expects a number must handle `null` and treat it as unknown. The same holds for `ledger.unauditedDrift` of `session --json` and for `pending`, `unaudited_drift` and `unaudited_file_count` of the MCP tool `ledger_status`.
+
+With it:
+
+- `change-context` on a clean tree is `not_ready` then, not `empty`.
+- `doctor.readyForPublish` is `false` then, and a saved `doctor.status` of `ok` is `stale`. The same holds when another ledger table is missing or its first row cannot be read.
+- `doctor` blocks with `ledger-unreadable` when a ledger table is missing or cannot be read.
+- A `ledger.db` that was removed from a used project is made again as before, now with one notice on standard error.
+
+### Go method calls follow the written type (0877)
+
+`r.Fetch()` is now a call of `Fetch` of the type that `r` has: by a parameter, a variable, a field, a result or an element, also through embedded types. Before, a method call was matched by the name alone, and was `AMBIGUOUS` when two types had the name.
+
+Links can change or go:
+
+- A call on a type from outside the project, such as `f.Close()` on an `*os.File`, is no longer linked.
+- A call that was linked to a method of another type now goes to the method of its receiver, or nowhere.
+- A method that an embedded type from outside can give too is not linked.
+- Where the type is not known, the name still decides, but a method of an interface is not counted beside a method of another type.
+
+Each name of a constant line such as `const A, B = 1, 2` has a symbol; before, only the first had one.
+
+A changed function can name other callers, so `riskLevel` of `scan --impact` and `change-context` can differ, and `dead-code` can list more or less. The next `ledgerful index` reads the Go files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
+
+### Java calls follow the written type (0870)
+
+`cart.total()`, `Money.of()`, `new Order()` and inherited methods are now calls of the method of that type, also in another file. Before, a call into another file was followed only where it named the class in full.
+
+Links can change or go:
+
+- A plain call `name()` no longer reaches a method of another type of the same file that is not around it or a supertype of it.
+- A call of an inherited method, or one on a variable, was `UNRESOLVED` and can now be `RESOLVED` or `AMBIGUOUS`.
+- `new X()` reaches the constructor of `X` also when `X` has several, and an anonymous `new X() {}` reaches it too.
+
+A changed function can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can list less. The next `ledgerful index` reads the Java files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
+
+### Calls in C and C++ go to the definition (0868)
+
+A function that a header declares and a source file defines has two rows. A call now goes to the definition. Before, it was `AMBIGUOUS`, or it went to a prototype in the calling file.
+
+- A `static` function, or one in an unnamed namespace, is no longer the target of a call from another file, unless it is in a header or the calling file includes its file.
+- A change of a declaration alone names the callers of its definition.
+- `list.push_back()` on an object of unknown type is no longer linked when the C++ standard library has a method of that name, or when several methods have it: it is `AMBIGUOUS`. `std::move()` is never linked. Some of these calls had a wrong target.
+- `Status::Bad()` goes to the `Bad` of `Status` when there is one. `::close()` goes only to a function outside every namespace.
+- A function with a parameter such as `std::string` was stored as a method named `std.string`. It now has its own name, and the kind `Function` outside a class.
+
+A changed function can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher. The next `ledgerful index` reads the C and C++ files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
+
 ### Go calls follow the import to their package (0863)
 
 `cart.New()` is now a call of the function `New` of the package that `cart` is, by `go.mod` and the `package` line. Before, a call into another package was almost never linked.

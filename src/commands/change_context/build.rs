@@ -7,11 +7,12 @@ use crate::git::RepoSnapshot;
 use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
 use crate::impact::analysis::gone_imports::{GONE_IMPORT_KIND, GONE_NAME_KIND};
 use crate::impact::budget::is_overall_stop;
-use crate::impact::enrichment::blast::SeedLookup;
+use crate::impact::enrichment::blast::{JAVA_CALLERS_UNKNOWN_NOTE, SeedLookup};
 use crate::impact::enrichment::change_hints::LinkCount;
 use crate::impact::enrichment::coupling::{INCOMPLETE_CALL_GRAPH_NOTE, NO_CALL_GRAPH_NOTE};
 use crate::impact::packet::{ImpactPacket, RiskLevel, RiskReason, SymbolChange, primary_changes};
 use crate::index::symbols::{Symbol, SymbolKind};
+use crate::state::damaged_database::Look;
 use crate::state::layout::Layout;
 use crate::state::storage::StorageManager;
 use chrono::{DateTime, Duration, Utc};
@@ -19,6 +20,9 @@ use miette::Result;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+
+/// The next action when there is nothing to do.
+const NO_WORK: &str = "no structural work required";
 
 /// Build a change-context packet for the current layout/storage/config.
 ///
@@ -71,15 +75,27 @@ pub fn build_change_context(
                 NotReadyErrorClass::Other,
             );
             packet.analysis_warnings.extend(ledger_warnings);
+            advise_on_damage(&mut packet, &e, layout);
             return Ok(packet);
         }
     };
 
     analysis_warnings.extend(impact.analysis_warnings.iter().cloned());
 
-    let doctor = read_doctor_section(layout);
+    let mut doctor = read_doctor_section(layout);
     let (ledger, ledger_warnings) = read_ledger_section_with_warnings(layout, storage, &config);
-    analysis_warnings.extend(ledger_warnings);
+    let damage_advice = crate::state::damaged_database::ledger_table_advice(
+        storage.get_connection(),
+        layout.state_subdir().as_std_path(),
+        if ledger.pending_count.is_none() {
+            Look::Whole
+        } else {
+            Look::FirstRow
+        },
+    );
+    if damage_advice.is_some() || ledger.pending_count.is_none() {
+        doctor.distrust();
+    }
 
     let path_mode =
         crate::impact::path_class::path_mode_from_include_governance(opts.include_governance);
@@ -98,7 +114,25 @@ pub fn build_change_context(
     }
 
     let has_file_changes = !impact.changes.is_empty();
-    let status = if !has_file_changes && ledger.pending_count == 0 {
+    // A clean tree says nothing when the open transactions are unknown (0871).
+    if !has_file_changes && ledger.pending_count.is_none() {
+        let mut packet = not_ready_packet(
+            "the open transactions could not be read".to_string(),
+            opts.base_ref.clone(),
+            doctor,
+            ledger,
+            NotReadyErrorClass::Other,
+        );
+        analysis_warnings.extend(ledger_warnings);
+        analysis_warnings.sort();
+        analysis_warnings.dedup();
+        packet.analysis_warnings = analysis_warnings;
+        if let Some(advice) = damage_advice {
+            packet.next_actions = vec![advice];
+        }
+        return Ok(packet);
+    }
+    let status = if !has_file_changes && ledger.pending_count == Some(0) {
         "empty"
     } else {
         "ready"
@@ -133,6 +167,7 @@ pub fn build_change_context(
     // Never trimmed away: without it a low risk level reads as complete.
     let derived_note = crate::index::derived_rows::risk_note(storage.get_connection());
     warnings.extend(derived_note.clone());
+    warnings.extend(ledger_warnings);
     warnings.sort();
     warnings.dedup();
 
@@ -152,6 +187,11 @@ pub fn build_change_context(
         next_actions.push("ledgerful index --incremental".to_string());
         next_actions.sort();
         next_actions.dedup();
+    }
+    if let Some(advice) = damage_advice {
+        next_actions.retain(|action| action != NO_WORK);
+        next_actions.push(advice);
+        next_actions.sort();
     }
 
     let blast = impact.blast_radius.as_ref().map(|b| BlastSummary {
@@ -316,6 +356,10 @@ pub(crate) fn not_ready_packet(
     ledger: LedgerSection,
     class: NotReadyErrorClass,
 ) -> ChangeContextPacket {
+    let mut doctor = doctor;
+    if ledger.pending_count.is_none() {
+        doctor.distrust();
+    }
     ChangeContextPacket {
         schema_version: CHANGE_CONTEXT_SCHEMA_VERSION,
         status: "not_ready".to_string(),
@@ -342,6 +386,21 @@ pub(crate) fn not_ready_packet(
         impact_schema_version: None,
         completeness: None,
         scope_note: None,
+    }
+}
+
+/// A damaged database or graph store has its own advice (0851). `init` and
+/// `index --incremental` fail on it.
+pub(crate) fn advise_on_damage(
+    packet: &mut ChangeContextPacket,
+    error: &miette::Report,
+    layout: &Layout,
+) {
+    let state = layout.state_subdir();
+    if let Some(help) =
+        crate::state::damaged_database::damaged_database_help_in(error, state.as_std_path())
+    {
+        packet.next_actions = vec![help];
     }
 }
 
@@ -924,6 +983,7 @@ pub(crate) fn summarize_affected_flows(
         let edited = EditedSymbols::of(impact);
         report.flows.sort_by_cached_key(|flow| edited.rank(flow));
         report.flows.truncate(sample_cap);
+        report.flow_capped = true;
         // Nothing to lead with when no function is known to be edited.
         let order = match report.flows.first().map(|flow| edited.rank(flow)) {
             Some(0) => ", edited handlers first",
@@ -966,10 +1026,10 @@ pub(crate) fn compose_summary(
 ) -> String {
     match status {
         "empty" => "No file changes and no pending ledger transactions.".to_string(),
-        "ready" if !has_file_changes && ledger.pending_count > 0 => {
+        "ready" if !has_file_changes && ledger.pending_count.is_some_and(|n| n > 0) => {
             format!(
                 "No file changes; {} pending ledger transaction(s).",
-                ledger.pending_count
+                ledger.pending_count.unwrap_or_default()
             )
         }
         "ready" => {
@@ -979,11 +1039,14 @@ pub(crate) fn compose_summary(
                 Some(gap) => format!("doctor health report {gap}"),
                 None => format!("doctor.readyForPublish={}", doctor.ready_for_publish),
             };
+            let open = match ledger.pending_count {
+                Some(count) => format!("ledger.pending={count}"),
+                None => "the open transactions could not be read".to_string(),
+            };
             let mut s = format!(
-                "{} changed file(s), risk={}, {health}, ledger.pending={}.",
+                "{} changed file(s), risk={}, {health}, {open}.",
                 impact.changes.len(),
-                risk,
-                ledger.pending_count
+                risk
             );
             if let Some(hints) = change_hints
                 && hints.kind
@@ -1006,8 +1069,14 @@ pub(crate) fn compose_summary(
             }
             if call_graph_missing(impact) {
                 s.push_str(" Callers are unknown: the index has no call graph.");
-            } else if call_graph_incomplete(impact) {
-                s.push_str(" Callers may be missing: the call graph is incomplete.");
+            } else {
+                if call_graph_incomplete(impact) {
+                    s.push_str(" Callers may be missing: the call graph is incomplete.");
+                }
+                if has_blast_note(impact, JAVA_CALLERS_UNKNOWN_NOTE) {
+                    s.push(' ');
+                    s.push_str(JAVA_CALLERS_UNKNOWN_NOTE);
+                }
             }
             s
         }
@@ -1043,7 +1112,7 @@ pub(crate) fn compose_next_actions(
     if doctor.block > 0 || (doctor.status == "ok" && !doctor.ready_for_publish) {
         actions.push("resolve doctor block findings before publish".to_string());
     }
-    if ledger.pending_count > 0 {
+    if ledger.pending_count != Some(0) {
         actions.push("ledgerful ledger status --json".to_string());
     }
     if read_set_capped {
@@ -1062,7 +1131,7 @@ pub(crate) fn compose_next_actions(
         actions.push(GREENFIELD_SUGGESTED_TESTS_ACTION.to_string());
     }
     if status == "empty" {
-        actions.push("no structural work required".to_string());
+        actions.push(NO_WORK.to_string());
     }
     actions.sort();
     actions.dedup();
@@ -1397,8 +1466,7 @@ pub(crate) fn is_doctor_stale(json: &serde_json::Value, path: &Path) -> bool {
 
 /// In-process pending ledger list (present-tense workspace).
 ///
-/// On DB read failure returns zero pending **and** a warning so callers never
-/// silently treat errors as a clean empty ledger.
+/// On DB read failure the count is unknown (0871) and a warning says why.
 pub(crate) fn read_ledger_section_with_warnings(
     layout: &Layout,
     storage: &StorageManager,
@@ -1413,9 +1481,9 @@ pub(crate) fn read_ledger_section_with_warnings(
             Err(e) => {
                 tracing::warn!("Failed to read pending ledger transactions: {e}");
                 warnings.push(format!(
-                    "ledger pending read failed; pendingCount may be incomplete: {e}"
+                    "ledger pending read failed; pendingCount is unknown: {e}"
                 ));
-                Vec::new()
+                return (LedgerSection::unreadable(), warnings);
             }
         }
     };
@@ -1432,7 +1500,7 @@ pub(crate) fn read_ledger_section_with_warnings(
 
     (
         LedgerSection {
-            pending_count: active_tx.len(),
+            pending_count: Some(active_tx.len()),
             active_tx,
         },
         warnings,
@@ -1458,10 +1526,7 @@ pub fn build_change_context_from_cwd(opts: &ChangeContextOpts) -> Result<ChangeC
                     info: 0,
                     top_findings: vec![],
                 },
-                LedgerSection {
-                    pending_count: 0,
-                    active_tx: vec![],
-                },
+                LedgerSection::unreadable(),
                 NotReadyErrorClass::LayoutUnavailable,
             ));
         }
@@ -1470,16 +1535,15 @@ pub fn build_change_context_from_cwd(opts: &ChangeContextOpts) -> Result<ChangeC
     let storage = match open_storage_for_change_context(&layout) {
         Ok(s) => s,
         Err((e, class)) => {
-            return Ok(not_ready_packet(
+            let mut packet = not_ready_packet(
                 storage_unavailable_reason(&e, class),
                 opts.base_ref.clone(),
                 read_doctor_section(&layout),
-                LedgerSection {
-                    pending_count: 0,
-                    active_tx: vec![],
-                },
+                LedgerSection::unreadable(),
                 class,
-            ));
+            );
+            advise_on_damage(&mut packet, &e, &layout);
+            return Ok(packet);
         }
     };
     let packet = build_change_context(opts, &layout, &storage, &config)?;

@@ -39,7 +39,7 @@ impl FastLanguage {
             Self::Deno => "Deno tasks",
             Self::Python => "Python tests",
             Self::Go => "Go tests",
-            Self::Node => "Node scripts (lint, test:ci or build)",
+            Self::Node => "Node scripts (lint, test:ci, test or build)",
         }
     }
 }
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(FastLanguage::Node.label(), "node");
         assert_eq!(
             FastLanguage::Node.tests_phrase(),
-            "Node scripts (lint, test:ci or build)"
+            "Node scripts (lint, test:ci, test or build)"
         );
     }
 

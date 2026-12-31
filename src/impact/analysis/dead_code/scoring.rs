@@ -102,6 +102,10 @@ impl<'a> ConfidenceScorer<'a> {
             return Ok(None);
         }
 
+        if self.declares_used_function(symbol, file_path)? {
+            return Ok(None);
+        }
+
         let reachability = self.reachability_score(symbol, file_path)?;
         let git_activity = self.git_activity_score(file_path)?;
         let (raw_confidence, test_coverage) = if test_classified {

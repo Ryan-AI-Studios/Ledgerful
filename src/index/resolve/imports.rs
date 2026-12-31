@@ -11,11 +11,13 @@ use super::{ambiguous, inline, is_default_export, resolved, unresolved};
 use crate::index::bindings::{BindingInfo, is_use};
 use crate::index::call_facts::{ALSO_FROM, ASSIGNED, FILE_READ, OPEN_NAMES};
 use crate::index::call_graph::ResolutionStatus;
+use crate::index::languages::go::facts::GoDecl;
+use crate::index::languages::java::facts::JavaType;
 use crate::index::module_exports::GIVEN_ITSELF;
 use crate::index::module_path::expand_rooted_callee;
 use crate::index::python_builtins::is_python_stdlib;
 use regex::Regex;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -89,6 +91,11 @@ const NODE_MODULES: [&str; 51] = [
 pub struct ImportIndex {
     /// The Go modules and packages (0863).
     go: GoProject,
+    /// What the Go declarations say by symbol id (0877), from
+    /// [`ImportIndex::read_go`].
+    pub(super) go_facts: HashMap<i64, GoDecl>,
+    /// The Java types by symbol id (0870), from [`ImportIndex::read_java`].
+    pub(super) java: HashMap<i64, JavaType>,
     paths: HashMap<i64, String>,
     ids: HashMap<String, i64>,
     rust: HashMap<i64, Location>,
@@ -167,6 +174,93 @@ struct Found<'a> {
     external: bool,
 }
 
+/// What the resolver takes from the `Cargo.toml`, `package.json`,
+/// `tsconfig.json` and `jsconfig.json` files.
+struct Manifests {
+    /// See [`ImportIndex::script_projects`].
+    script_projects: HashMap<String, bool>,
+    script_packages: HashSet<String>,
+    packages: HashMap<String, Package>,
+}
+
+impl Manifests {
+    /// `paths` are the indexed files, written with `/`.
+    fn read<'a>(
+        paths: impl Iterator<Item = &'a str> + Clone,
+        read: &impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let script_folders = folders_above(paths.clone(), Family::Script);
+        let script_packages = script_folders
+            .iter()
+            .filter_map(|folder| {
+                let text = read(&in_folder(folder, "package.json"))?;
+                let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+                value.get("name")?.as_str().map(str::to_string)
+            })
+            .collect();
+        let script_projects = script_folders
+            .into_iter()
+            .filter_map(|folder| {
+                let has = |name: &str| read(&in_folder(&folder, name)).is_some();
+                let package = has("package.json");
+                (package || has("tsconfig.json") || has("jsconfig.json"))
+                    .then_some((folder, package))
+            })
+            .collect();
+        let manifests: HashMap<String, toml::Table> = folders_above(paths, Family::Rust)
+            .into_iter()
+            .filter_map(|folder| {
+                let table = read(&in_folder(&folder, "Cargo.toml"))?
+                    .parse::<toml::Table>()
+                    .ok()?;
+                Some((folder, table))
+            })
+            .collect();
+        Self {
+            script_projects,
+            script_packages,
+            packages: packages(&manifests),
+        }
+    }
+}
+
+/// Every folder above the files of `family`, the top one as `""`.
+fn folders_above<'a>(paths: impl Iterator<Item = &'a str>, family: Family) -> HashSet<String> {
+    let mut folders: HashSet<String> = HashSet::new();
+    for path in paths.filter(|path| super::file_family(path) == Some(family)) {
+        let mut folder = parent(path);
+        while folders.insert(folder.to_string()) && !folder.is_empty() {
+            folder = parent(folder);
+        }
+    }
+    folders
+}
+
+/// A digest of what the resolver takes from the manifests of the indexed
+/// `files` (0872). Of the facts, not of the files: a new version number
+/// changes no link.
+pub(crate) fn manifest_digest(
+    files: &[String],
+    read: impl Fn(&str) -> Option<String>,
+) -> serde_json::Result<String> {
+    let paths: Vec<String> = files.iter().map(|path| path.replace('\\', "/")).collect();
+    let found = Manifests::read(paths.iter().map(String::as_str), &read);
+    // In one order, or an unchanged project gives another digest.
+    let projects: BTreeMap<&String, &bool> = found.script_projects.iter().collect();
+    let names: BTreeSet<&String> = found.script_packages.iter().collect();
+    let packages: BTreeMap<&String, _> = found
+        .packages
+        .iter()
+        .map(|(folder, package)| {
+            let dependencies: BTreeMap<&String, &Option<String>> =
+                package.dependencies.iter().collect();
+            (folder, (&package.lib_name, &package.lib_dir, dependencies))
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&(projects, names, packages))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
 impl ImportIndex {
     /// `files` are all indexed files. The `Cargo.toml` files above the Rust
     /// ones, the project files above the scripts, the `go.mod` files above the
@@ -190,56 +284,19 @@ impl ImportIndex {
             index.paths.insert(id, path);
         }
 
-        let folders_above = |family: Family| {
-            let mut folders: HashSet<String> = HashSet::new();
-            let paths = index.paths.values();
-            for path in paths.filter(|path| super::file_family(path) == Some(family)) {
-                let mut folder = parent(path);
-                while folders.insert(folder.to_string()) && !folder.is_empty() {
-                    folder = parent(folder);
-                }
-            }
-            folders
-        };
-        let script_folders = folders_above(Family::Script);
-        let script_packages = script_folders
-            .iter()
-            .filter_map(|folder| {
-                let text = read(&in_folder(folder, "package.json"))?;
-                let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-                value.get("name")?.as_str().map(str::to_string)
-            })
-            .collect();
-        let script_projects = script_folders
-            .into_iter()
-            .filter_map(|folder| {
-                let has = |name: &str| read(&in_folder(&folder, name)).is_some();
-                let package = has("package.json");
-                (package || has("tsconfig.json") || has("jsconfig.json"))
-                    .then_some((folder, package))
-            })
-            .collect();
-        let manifests: HashMap<String, toml::Table> = folders_above(Family::Rust)
-            .into_iter()
-            .filter_map(|folder| {
-                let table = read(&in_folder(&folder, "Cargo.toml"))?
-                    .parse::<toml::Table>()
-                    .ok()?;
-                Some((folder, table))
-            })
-            .collect();
+        let found = Manifests::read(index.paths.values().map(String::as_str), &read);
         let go_files = index
             .paths
             .iter()
             .filter(|(_, path)| super::file_family(path) == Some(Family::Go));
         index.go = GoProject::new(
             go_files.map(|(id, path)| (*id, path.as_str())),
-            folders_above(Family::Go),
+            folders_above(index.paths.values().map(String::as_str), Family::Go),
             &read,
         );
-        index.script_projects = script_projects;
-        index.script_packages = script_packages;
-        index.packages = packages(&manifests);
+        index.script_projects = found.script_projects;
+        index.script_packages = found.script_packages;
+        index.packages = found.packages;
         index.read_names();
 
         for (id, path) in &index.paths {

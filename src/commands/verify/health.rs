@@ -110,23 +110,25 @@ pub(crate) fn execute_verify_health(
         );
     }
 
-    // Show runner selection info
-    let has_nextest = check_executable_exists("cargo-nextest");
-    let prefer_nextest = has_nextest && config.verify.prefer_nextest.unwrap_or(false);
-    println!(
-        "  [{}] Runner: {} (nextest {})",
-        "OK".if_supports_color(Stream::Stdout, |s| s.green()),
-        if prefer_nextest {
-            "cargo nextest"
-        } else {
-            "cargo test"
-        },
-        if has_nextest {
-            "available"
-        } else {
-            "not available"
-        }
-    );
+    // Show runner selection info. Only a Rust project has a runner to name (0876).
+    if profile.rust.is_some() {
+        let has_nextest = check_executable_exists("cargo-nextest");
+        let prefer_nextest = has_nextest && config.verify.prefer_nextest.unwrap_or(false);
+        println!(
+            "  [{}] Runner: {} (nextest {})",
+            "OK".if_supports_color(Stream::Stdout, |s| s.green()),
+            if prefer_nextest {
+                "cargo nextest"
+            } else {
+                "cargo test"
+            },
+            if has_nextest {
+                "available"
+            } else {
+                "not available"
+            }
+        );
+    }
 
     if all_ok {
         println!(
@@ -222,7 +224,9 @@ fn collect_verify_health_json(
         && !ledger_status.has_stale_pending
         && !ledger_status.no_impact_report;
     let nextest_available = check_executable_exists("cargo-nextest");
-    let selected = if nextest_available && prefer_nextest {
+    let selected = if profile.rust.is_none() {
+        "none"
+    } else if nextest_available && prefer_nextest {
         "nextest"
     } else {
         "cargoTest"

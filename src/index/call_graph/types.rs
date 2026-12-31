@@ -81,6 +81,27 @@ pub(crate) fn constructed(evidence: &str) -> Option<&str> {
 /// stands for the dot imports of a plain call.
 pub(crate) const GO_EVIDENCE: &str = " #go:";
 
+/// Before what a Go file says of the receiver of a method call, as JSON, at the
+/// end of the evidence, after [`GO_EVIDENCE`] (0877).
+pub(crate) const GO_RECEIVER_EVIDENCE: &str = " #gorecv:";
+
+/// The evidence of a Go call without its marks, the receiver of
+/// [`GO_RECEIVER_EVIDENCE`], and the imports of [`GO_EVIDENCE`].
+pub(crate) fn go_marks(evidence: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (rest, receiver) = match evidence.rsplit_once(GO_RECEIVER_EVIDENCE) {
+        Some((rest, receiver)) if receiver.starts_with('{') => (rest, Some(receiver)),
+        _ => (evidence, None),
+    };
+    match rest.rsplit_once(GO_EVIDENCE) {
+        Some((text, imports)) => (text, receiver, Some(imports)),
+        None => (rest, receiver, None),
+    }
+}
+
+/// Before what a Java file says of a call, as JSON, at the end of the evidence
+/// (0870).
+pub(crate) const JAVA_EVIDENCE: &str = " #java:";
+
 /// Before `Owner.name` at the end of the evidence of `this.name` or `super.name`
 /// in a script, when the file says which method that is (0816).
 pub(crate) const THIS_EVIDENCE: &str = " #this:";
@@ -157,7 +178,11 @@ pub(crate) fn init_mark(evidence: &str) -> Option<InitMark<'_>> {
 /// The evidence as it is stored and shown, without a mark at its end that only
 /// the resolver reads. Calls are never resolved again from stored rows.
 pub(crate) fn stored_evidence(evidence: &str) -> &str {
-    if let Some((text, _)) = evidence.rsplit_once(GO_EVIDENCE) {
+    if let Some((text, _)) = evidence.split_once(JAVA_EVIDENCE) {
+        return text;
+    }
+    let (text, receiver, imports) = go_marks(evidence);
+    if receiver.is_some() || imports.is_some() {
         return text;
     }
     if this_mark(evidence).is_some()
@@ -189,7 +214,8 @@ pub struct CallEdge {
     pub confidence: f64,
     pub evidence: String,
     /// `T` when a Rust call is written `self.name(..)` or `Self::name(..)` in a
-    /// method of the type or trait `T`.
+    /// method of the type or trait `T`. In C++ what the call names before the
+    /// function: `a.B` for `a::B::run()`, or `this` (0868).
     #[serde(default)]
     pub self_type: Option<String>,
     /// The number of arguments of a Rust call. It is read with the call and is
@@ -375,6 +401,25 @@ pub struct CallGraphStats {
 #[cfg(test)]
 mod this_mark_tests {
     use super::*;
+
+    #[test]
+    fn the_marks_of_go_come_in_one_order_and_are_not_stored() {
+        let text = "method_call:a.b";
+        let imports = " #go:a m/a";
+        let receiver = r#" #gorecv:{"start":{"Package":"a"}}"#;
+        for (marked, with_receiver, with_imports) in [
+            (text.to_string(), false, false),
+            (format!("{text}{imports}"), false, true),
+            (format!("{text}{receiver}"), true, false),
+            (format!("{text}{imports}{receiver}"), true, true),
+        ] {
+            let (found, r, i) = go_marks(&marked);
+            assert_eq!(found, text, "{marked}");
+            assert_eq!(r.is_some(), with_receiver, "{marked}");
+            assert_eq!(i, with_imports.then_some("a m/a"), "{marked}");
+            assert_eq!(stored_evidence(&marked), text);
+        }
+    }
 
     #[test]
     fn the_mark_of_this_is_read_and_not_stored() {

@@ -2,7 +2,9 @@ use super::common::{
     field_text, is_type_kind, join_qualified, node_text, package_name, simple_type_name,
     skip_anonymous_or_enum_constant_body,
 };
-use crate::index::call_graph::{CallEdge, CallKind, ResolutionStatus};
+use super::facts::{JavaCall, JavaTarget, written_type};
+use super::names::Scopes;
+use crate::index::call_graph::{CallEdge, CallKind, JAVA_EVIDENCE, ResolutionStatus};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
 use std::collections::HashMap;
@@ -59,7 +61,8 @@ pub fn extract_calls(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<
         method_counts: &method_counts,
         types: &types,
     };
-    collect_edges(&file, root, &mut Vec::new(), &mut edges);
+    let mut scopes = Scopes::new(content);
+    collect_edges(&file, &mut scopes, root, &mut Vec::new(), &mut edges);
 
     edges.sort_by(|a, b| {
         a.caller_name
@@ -149,13 +152,14 @@ fn count_constructors(type_node: Node) -> usize {
 /// [`crate::index::syntax_tree::Surroundings`] for why the walk carries them.
 fn collect_edges<'t>(
     file: &JavaFile,
+    scopes: &mut Scopes,
     node: Node<'t>,
     above: &mut Vec<Node<'t>>,
     edges: &mut Vec<CallEdge>,
 ) {
     let edge = match node.kind() {
-        "method_invocation" => method_invocation_edge(file, node, above),
-        "object_creation_expression" => object_creation_edge(file, node, above),
+        "method_invocation" => method_invocation_edge(file, scopes, node, above),
+        "object_creation_expression" => object_creation_edge(file, scopes, node, above),
         "explicit_constructor_invocation" => explicit_ctor_edge(file, node, above),
         _ => None,
     };
@@ -167,12 +171,52 @@ fn collect_edges<'t>(
         if skip_anonymous_or_enum_constant_body(node, child) {
             continue;
         }
-        collect_edges(file, child, above, edges);
+        collect_edges(file, scopes, child, above, edges);
     }
     above.pop();
 }
 
-fn method_invocation_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option<CallEdge> {
+/// The types around a call, the innermost first.
+fn types_around(above: &[Node], package: &str, content: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut found = Vec::new();
+    for &parent in above {
+        if is_type_kind(parent.kind()) {
+            let name = field_text(parent, "name", content);
+            if !name.is_empty() {
+                found.push(join_qualified(package, &names, &name));
+                names.push(name);
+            }
+        }
+    }
+    found.reverse();
+    found
+}
+
+/// The evidence with what the file says of the call, for the resolver.
+fn marked(evidence: String, call: &JavaCall) -> String {
+    match serde_json::to_string(call) {
+        Ok(facts) => format!("{evidence}{JAVA_EVIDENCE}{facts}"),
+        Err(_) => evidence,
+    }
+}
+
+fn argument_count(node: Node) -> usize {
+    let Some(list) = node.child_by_field_name("arguments") else {
+        return 0;
+    };
+    let mut cursor = list.walk();
+    list.named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .count()
+}
+
+fn method_invocation_edge(
+    file: &JavaFile,
+    scopes: &mut Scopes,
+    node: Node,
+    above: &[Node],
+) -> Option<CallEdge> {
     let JavaFile {
         path,
         content,
@@ -200,6 +244,12 @@ fn method_invocation_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option
             }
         }
     };
+    let call = JavaCall {
+        within: types_around(above, package, content),
+        name: name.clone(),
+        args: argument_count(node),
+        target: scopes.receiver(node, above),
+    };
     Some(CallEdge {
         caller_name: enclosing_caller(node, above, package, content),
         caller_file: path.to_path_buf(),
@@ -208,7 +258,7 @@ fn method_invocation_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option
         call_kind: CallKind::Direct,
         resolution_status: status,
         confidence: CallKind::Direct.default_confidence(),
-        evidence: format!("call_expr:{name}()"),
+        evidence: marked(format!("call_expr:{name}()"), &call),
         self_type: None,
         args: None,
         at: Some(node.start_byte()),
@@ -334,7 +384,12 @@ fn creation_last_segment(key: &CreationTypeKey) -> String {
     }
 }
 
-fn object_creation_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option<CallEdge> {
+fn object_creation_edge(
+    file: &JavaFile,
+    scopes: &mut Scopes,
+    node: Node,
+    above: &[Node],
+) -> Option<CallEdge> {
     let JavaFile {
         path,
         content,
@@ -369,7 +424,21 @@ fn object_creation_edge(file: &JavaFile, node: Node, above: &[Node]) -> Option<C
         call_kind: CallKind::Direct,
         resolution_status: status,
         confidence: CallKind::Direct.default_confidence(),
-        evidence: format!("new:{last}"),
+        evidence: marked(format!("new:{last}"), &{
+            // `outer.new Inner()` names a member of another type.
+            let qualified = node.child(0).is_none_or(|first| first.kind() != "new");
+            let target = if qualified {
+                JavaTarget::Unknown
+            } else {
+                scopes.construction(written_type(type_node, content), above)
+            };
+            JavaCall {
+                within: types_around(above, package, content),
+                name: "<init>".to_string(),
+                args: argument_count(node),
+                target,
+            }
+        }),
         self_type: None,
         args: None,
         at: Some(node.start_byte()),
@@ -440,6 +509,7 @@ fn enclosing_caller(_node: Node, above: &[Node], package: &str, content: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::call_graph::stored_evidence;
     use crate::index::languages::java::extract_symbols;
     use std::path::Path;
 
@@ -465,7 +535,7 @@ public class User {
             .find(|e| e.callee_name == "obj.save")
             .expect("obj.save");
         assert_eq!(recv.resolution_status, ResolutionStatus::Unresolved);
-        assert_eq!(recv.evidence, "call_expr:save()");
+        assert_eq!(stored_evidence(&recv.evidence), "call_expr:save()");
     }
 
     #[test]
@@ -759,7 +829,7 @@ class Uses {
             .filter(|e| {
                 e.callee_name == "max.external"
                     && e.resolution_status == ResolutionStatus::Unresolved
-                    && e.evidence == "call_expr:max()"
+                    && stored_evidence(&e.evidence) == "call_expr:max()"
             })
             .collect();
         assert_eq!(

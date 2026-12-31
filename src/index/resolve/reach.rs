@@ -4,7 +4,11 @@
 //! Only proven facts count. A symbol without a fact, or a file whose place in
 //! the module tree is not proven, leaves the candidate in.
 
-use super::{ImportIndex, Made, ModuleRef, ResolveCandidate};
+use super::c_family::CFacts;
+use super::{
+    ImportIndex, META_C_DECLARATION, META_C_INTERNAL, META_C_OUTSIDE, META_C_SCOPE, Made,
+    ModuleRef, ResolveCandidate,
+};
 use crate::index::call_graph::{CallEdge, CallKind};
 use crate::index::symbols::META_IN_TESTS;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +54,9 @@ pub struct RustFacts {
     above: HashMap<i64, HashSet<i64>>,
     roots: HashSet<i64>,
     modules: HashMap<i64, String>,
+    /// The marks of C and C++ (0868), which every loader of these facts reads
+    /// along.
+    pub(super) c: CFacts,
 }
 
 /// What stands around a place in a file.
@@ -69,6 +76,9 @@ pub struct Reach<'a> {
     pub args: Option<usize>,
     /// Written `receiver.name(..)`, so `self` is not among the arguments.
     pub method: bool,
+    /// What a C++ call names before the function, `Status` for
+    /// `Status::ok()`, or `this` (0868). Read only for the C family.
+    pub owner: Option<&'a str>,
     /// What is around the call. Empty when no name of the file needs it.
     pub around: &'a Around,
     /// The name of the call, when no function of that name in the calling
@@ -105,11 +115,12 @@ pub struct Hidden {
 }
 
 impl<'a> Reach<'a> {
-    pub fn of(facts: &'a RustFacts, call: &CallEdge, around: &'a Around) -> Self {
+    pub fn of(facts: &'a RustFacts, call: &'a CallEdge, around: &'a Around) -> Self {
         Self {
             facts,
             args: call.args,
             method: call.call_kind == CallKind::MethodCall,
+            owner: call.self_type.as_deref(),
             around,
             unseen: None,
             receiver: &[],
@@ -184,6 +195,10 @@ impl RustFacts {
                     META_CALL_PARAMS,
                     META_CALL_MODULE,
                     META_MOD_FILE,
+                    META_C_DECLARATION,
+                    META_C_INTERNAL,
+                    META_C_SCOPE,
+                    META_C_OUTSIDE,
                 ]
                 .iter()
                 .any(|key| m.contains(key))
@@ -193,6 +208,7 @@ impl RustFacts {
             let Ok(metadata) = serde_json::from_str::<HashMap<String, String>>(metadata) else {
                 continue;
             };
+            facts.c.note(symbol_id, &metadata);
             if let Some(ways) = metadata.get(META_MOD_FILE) {
                 mods.push((file_id, name, ways.clone()));
             }

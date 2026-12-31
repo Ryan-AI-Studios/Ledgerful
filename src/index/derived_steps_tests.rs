@@ -380,3 +380,13 @@ fn the_canonical_spelling_of_a_path_is_the_one_compared_with_disk() {
     );
     assert!(fixture.record());
 }
+
+#[test]
+fn another_digest_of_the_manifests_makes_the_steps_run() {
+    for key in [GO_MODULES_KEY, MANIFESTS_KEY] {
+        assert_runs(
+            &format!("INSERT INTO index_metadata (key, value) VALUES ('{key}', 'other')"),
+            "inputs",
+        );
+    }
+}

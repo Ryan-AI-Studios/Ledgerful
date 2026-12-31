@@ -22,6 +22,64 @@ pub(crate) fn demoted_temporal_sentence(path_mode: &str, count: u32) -> Option<S
     }
 }
 
+/// How many reasons, and routes, the text lists before it counts the rest.
+const REASONS_SHOWN: usize = 8;
+const FLOWS_SHOWN: usize = 8;
+/// A longer reason is cut; `--json` has it whole.
+const REASON_MAX_BYTES: usize = 200;
+
+/// The risk reasons in the order of the report, at most `limit`, and the number
+/// of the rest.
+fn reason_lines(reasons: &[String], limit: usize) -> Vec<String> {
+    if reasons.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec!["  Risk reasons:".to_string()];
+    for reason in reasons.iter().take(limit) {
+        lines.push(format!("    - {}", one_safe_line(reason)));
+    }
+    if reasons.len() > limit {
+        lines.push(format!(
+            "    … and {} more (--json lists all)",
+            reasons.len() - limit
+        ));
+    }
+    lines
+}
+
+/// A reason holds names and paths of the project: a control character prints as
+/// its `escape_default` form, so that it cannot forge a line or move the cursor.
+fn one_safe_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            line.extend(ch.escape_default());
+        } else {
+            line.push(ch);
+        }
+    }
+    crate::util::text::shorten(&line, REASON_MAX_BYTES)
+}
+
+/// What stands for the routes that the text does not list. `listed` is how many
+/// the report holds: when it is `capped`, `--json` does not have them all either.
+fn more_flows_line(listed: usize, total: usize, capped: bool) -> Option<String> {
+    if listed <= FLOWS_SHOWN {
+        return None;
+    }
+    Some(if capped {
+        format!(
+            "  … and {} more (impact --json lists only {listed} of {total})",
+            total.saturating_sub(FLOWS_SHOWN)
+        )
+    } else {
+        format!(
+            "  … and {} more (full list: impact --json)",
+            listed - FLOWS_SHOWN
+        )
+    })
+}
+
 pub fn print_impact_summary(packet: &ImpactPacket) {
     print_impact_summary_with_full(packet, false);
 }
@@ -46,6 +104,10 @@ pub fn print_impact_summary_with_full(packet: &ImpactPacket, full: bool) {
         Cell::new(format!("{:?}", packet.risk_level).to_uppercase()).fg(risk_color),
     ]);
     println!("{risk_table}");
+    let limit = if full { usize::MAX } else { REASONS_SHOWN };
+    for line in reason_lines(&packet.risk_reasons, limit) {
+        println!("{line}");
+    }
 
     // 0173 honesty: demoted count + modes before deep temporal table.
     println!(
@@ -136,18 +198,17 @@ pub fn print_impact_summary_with_full(packet: &ImpactPacket, full: bool) {
         if flows.status == AffectedFlowsStatus::Available && flows.flow_count == 0 {
             println!("  No registered HTTP flows touched by this change set");
         } else {
-            for flow in flows.flows.iter().take(8) {
+            for flow in flows.flows.iter().take(FLOWS_SHOWN) {
                 let handler = flow.handler_symbol_name.as_deref().unwrap_or("-");
                 println!(
                     "  - {} {}  [{}]  ({})",
                     flow.method, flow.path_pattern, flow.framework, handler
                 );
             }
-            if flows.flows.len() > 8 {
-                println!(
-                    "  … and {} more (full list: impact --json)",
-                    flows.flows.len() - 8
-                );
+            if let Some(line) =
+                more_flows_line(flows.flows.len(), flows.flow_total, flows.flow_capped)
+            {
+                println!("{line}");
             }
         }
     }
@@ -349,7 +410,50 @@ fn print_observability_signals(signals: &[ObservabilitySignal]) {
 
 #[cfg(test)]
 mod sentence_tests {
-    use super::demoted_temporal_sentence;
+    use super::{demoted_temporal_sentence, more_flows_line, reason_lines};
+
+    #[test]
+    fn reasons_are_listed_in_order_with_the_number_of_the_rest() {
+        let reasons: Vec<String> = (1..=5).map(|n| format!("reason {n}")).collect();
+        assert_eq!(
+            reason_lines(&reasons, 3),
+            [
+                "  Risk reasons:",
+                "    - reason 1",
+                "    - reason 2",
+                "    - reason 3",
+                "    … and 2 more (--json lists all)",
+            ]
+        );
+        // All fit: nothing is counted. Without reasons there is no heading.
+        assert_eq!(reason_lines(&reasons, 5).len(), 6);
+        assert!(reason_lines(&[], 5).is_empty());
+    }
+
+    #[test]
+    fn a_reason_stays_one_short_line() {
+        let forged = vec!["a\nOVERALL RISK\u{1b}[2J".to_string()];
+        assert_eq!(
+            reason_lines(&forged, 1)[1],
+            "    - a\\nOVERALL RISK\\u{1b}[2J"
+        );
+        let long = vec!["é".repeat(400)];
+        let line = &reason_lines(&long, 1)[1];
+        assert!(line.len() <= 206 && line.ends_with("..."), "{line}");
+    }
+
+    #[test]
+    fn the_full_list_is_named_only_where_json_has_it() {
+        assert_eq!(more_flows_line(8, 8, false), None);
+        assert_eq!(
+            more_flows_line(10, 10, false).as_deref(),
+            Some("  … and 2 more (full list: impact --json)")
+        );
+        assert_eq!(
+            more_flows_line(20, 25, true).as_deref(),
+            Some("  … and 17 more (impact --json lists only 20 of 25)")
+        );
+    }
 
     #[test]
     fn path_mode_all_uses_the_directory_sentence() {

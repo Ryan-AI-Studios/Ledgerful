@@ -222,6 +222,17 @@ pub struct DoctorSection {
     pub top_findings: Vec<DoctorTopFinding>,
 }
 
+impl DoctorSection {
+    /// A result saved while the ledger could be read is no good news now that
+    /// it cannot (0871).
+    pub(crate) fn distrust(&mut self) {
+        self.ready_for_publish = false;
+        if self.status == "ok" {
+            self.status = "stale".to_string();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DoctorTopFinding {
@@ -237,9 +248,19 @@ pub struct DoctorTopFinding {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerSection {
-    pub pending_count: usize,
+    /// `null` when the open transactions could not be read (0871).
+    pub pending_count: Option<usize>,
     #[serde(default)]
     pub active_tx: Vec<ActiveTxEntry>,
+}
+
+impl LedgerSection {
+    pub(crate) fn unreadable() -> Self {
+        Self {
+            pending_count: None,
+            active_tx: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

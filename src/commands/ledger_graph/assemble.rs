@@ -276,6 +276,32 @@ pub(super) fn assemble_ledger_graph(
         }
     }
 
+    // 5. The decision that this transaction made (0876), read from the ledger:
+    // the graph gets its node with the next index only, and can keep it after
+    // the entry is gone. It comes after the fallbacks, which it must not
+    // suppress, and is not traversed.
+    if db
+        .is_decision(full_id)
+        .map_err(|e| miette::miette!("{}", e))?
+    {
+        let entries = db
+            .get_ledger_entries_for_tx(full_id)
+            .map_err(|e| miette::miette!("{}", e))?;
+        let adr_urn = crate::platform::urn::build_urn(NodeKind::Adr, full_id);
+        if let Some(entry) = entries.first()
+            && visited.insert(adr_urn.clone())
+        {
+            exact_relations.push(GraphRelation {
+                entity_id: adr_urn,
+                label: format!("ADR: {}", entry.summary),
+                category: "adr".to_string(),
+                relation: "inv_governs".to_string(),
+                exactness: "exact".to_string(),
+                attribution_source: "ledger".to_string(),
+            });
+        }
+    }
+
     // BFS Neighborhood Traversal (Derived Relationships)
     let max_depth = 2;
     let max_nodes = 150;

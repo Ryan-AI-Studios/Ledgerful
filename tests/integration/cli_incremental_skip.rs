@@ -202,3 +202,128 @@ fn other_files_are_taken_in_while_the_steps_are_skipped__slow() {
         );
     }
 }
+
+/// Where the calls of `run` go.
+fn run_calls(root: &Path) -> Vec<String> {
+    query(
+        root,
+        "SELECT COALESCE(g.file_path, e.resolution_status) FROM structural_edges e \
+         JOIN project_symbols s ON s.id = e.caller_symbol_id \
+         LEFT JOIN project_files g ON g.id = e.callee_file_id \
+         WHERE s.symbol_name = 'run' ORDER BY 1",
+    )
+}
+
+fn assert_calls(root: &Path, expected: &str) {
+    let found = run_calls(root);
+    assert_eq!(found, [format!("[Text({expected:?})]")]);
+}
+
+fn project_of(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    setup_git_repo(root);
+    write(root, ".git/info/exclude", "home/\n");
+    for (path, content) in files {
+        write(root, path, content);
+    }
+    git_add_and_commit(root, "initial");
+    ledgerful(root, &["init"]);
+    ledgerful(root, &["index", "--analyze-graph"]);
+    tmp
+}
+
+/// 0872: a change of only a `Cargo.toml` reaches the call graph.
+#[test]
+#[allow(non_snake_case)]
+fn a_changed_cargo_toml_builds_the_call_graph_again__slow() {
+    const KIT: &str = "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n[lib]\nname = \"kit\"\n";
+    let tmp = project_of(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             [dependencies]\nshared = { path = \"../shared\" }\n",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "use kit::load;\n\npub fn run() {\n    load();\n}\n",
+        ),
+        ("crates/shared/Cargo.toml", KIT),
+        ("crates/shared/src/lib.rs", "pub fn load() {}\n"),
+        (
+            "crates/other/Cargo.toml",
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+        ),
+        ("crates/other/src/lib.rs", "pub fn load() {}\n"),
+    ]);
+    let root = tmp.path();
+    assert_calls(root, "crates/shared/src/lib.rs");
+    assert_skipped(&incremental(root));
+
+    write(
+        root,
+        "crates/shared/Cargo.toml",
+        &KIT.replace("0.1.0", "0.2.0"),
+    );
+    assert_skipped(&incremental(root));
+
+    write(
+        root,
+        "crates/shared/Cargo.toml",
+        &KIT.replace("\"kit\"", "\"renamed\""),
+    );
+    assert_ran(&incremental(root));
+    assert_calls(root, "AMBIGUOUS");
+    assert_skipped(&incremental(root));
+
+    write(root, "crates/shared/Cargo.toml", KIT);
+    assert_ran(&incremental(root));
+    assert_calls(root, "crates/shared/src/lib.rs");
+
+    fs::remove_file(root.join("crates/shared/Cargo.toml")).unwrap();
+    assert_ran(&incremental(root));
+    assert_skipped(&incremental(root));
+}
+
+/// 0872: so does the name of a `package.json`, and a new `tsconfig.json`.
+#[test]
+#[allow(non_snake_case)]
+fn a_changed_script_manifest_builds_the_call_graph_again__slow() {
+    let tmp = project_of(&[
+        (
+            "app/main.ts",
+            "import { load } from 'mylib';\n\nexport function run() {\n  load();\n}\n",
+        ),
+        ("lib/impl.ts", "export function load() {}\n"),
+        ("lib/package.json", r#"{"name":"mylib"}"#),
+    ]);
+    let root = tmp.path();
+    assert_calls(root, "lib/impl.ts");
+    write(
+        root,
+        "lib/package.json",
+        r#"{"name":"mylib","version":"2.0.0"}"#,
+    );
+    assert_skipped(&incremental(root));
+    write(root, "lib/package.json", r#"{"name":"elsewhere"}"#);
+    assert_ran(&incremental(root));
+    assert_calls(root, "UNRESOLVED");
+    assert_skipped(&incremental(root));
+
+    let tmp = project_of(&[
+        (
+            "web/pages/main.ts",
+            "import { load } from '@/ui/row';\n\nexport function run() {\n  load();\n}\n",
+        ),
+        ("web/src/ui/row.ts", "export function load() {}\n"),
+        ("admin/src/ui/row.ts", "export function load() {}\n"),
+    ]);
+    let root = tmp.path();
+    assert_calls(root, "AMBIGUOUS");
+    write(root, "web/tsconfig.json", "{}\n");
+    assert_ran(&incremental(root));
+    assert_calls(root, "web/src/ui/row.ts");
+    write(root, "web/tsconfig.json", "{ \"compilerOptions\": {} }\n");
+    assert_skipped(&incremental(root));
+}

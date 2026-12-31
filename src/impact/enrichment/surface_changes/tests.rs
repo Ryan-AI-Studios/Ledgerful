@@ -240,7 +240,7 @@ fn a_changed_path_or_method_names_the_old_and_the_new_route() {
         run.reasons(),
         [
             "Public API removal: POST /add",
-            "Public API route change: GET /add",
+            "Public API route added: GET /add",
         ]
     );
     assert_eq!(
@@ -257,7 +257,7 @@ fn a_changed_path_or_method_names_the_old_and_the_new_route() {
         run.reasons(),
         [
             "Public API removal: POST /add",
-            "Public API route change: POST /users/add",
+            "Public API route added: POST /users/add",
         ]
     );
 }
@@ -333,8 +333,21 @@ fn a_script_that_is_shortened_or_restored_has_no_route_changes() {
         run.reasons(),
         [
             "Public API removal: GET /users",
-            "Public API route change: GET /people",
+            "Public API route added: GET /people",
         ]
+    );
+}
+
+/// 0876: a route that was not there before reads as added, and stays low.
+#[test]
+fn an_added_route_is_named_as_added() {
+    let line = "app.get('/users', getUsers);";
+    let both = format!("{line}\napp.get('/x', getUsers);");
+    let run = edit("server.js", line, &both);
+    assert_eq!(run.reasons(), ["Public API route added: GET /x"]);
+    assert_eq!(
+        run.impact.level(),
+        Some(crate::impact::packet::RiskLevel::Low)
     );
 }
 
@@ -390,8 +403,8 @@ fn every_route_of_a_new_file_is_new() {
     assert_eq!(
         run.reasons(),
         [
-            "Public API route change: GET /users",
-            "Public API route change: POST /add",
+            "Public API route added: GET /users",
+            "Public API route added: POST /add",
         ]
     );
 }

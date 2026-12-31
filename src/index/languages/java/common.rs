@@ -61,7 +61,7 @@ pub fn has_literal_private(node: Node) -> bool {
     has_literal_modifier(node, "private")
 }
 
-fn has_literal_modifier(node: Node, kind: &str) -> bool {
+pub fn has_literal_modifier(node: Node, kind: &str) -> bool {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.kind() != "modifiers" {

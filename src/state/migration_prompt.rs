@@ -83,6 +83,25 @@ pub(crate) fn emptied_database_notice(db_path: &Path) -> Option<String> {
     })
 }
 
+/// The notice for a database that is gone from a state folder that has been
+/// used (0871). `None` in a new project and in a clone that only shares its
+/// configuration. Ask before anything opens the file.
+pub(crate) fn removed_database_notice(db_path: &Path) -> Option<String> {
+    let folder = db_path.parent()?;
+    // Only a run that had a database leaves these. Look for them first: a first
+    // run that is under way makes the database before them.
+    let used = ["ledger.cozo", "ledger.db-wal", "ledger.db-shm"]
+        .iter()
+        .any(|name| folder.join(name).symlink_metadata().is_ok());
+    (used && matches!(db_path.try_exists(), Ok(false))).then(|| {
+        format!(
+            "[WARN] Ledgerful's database file was gone: \"{}\". A new database was made there. \
+             Earlier records are not in it.",
+            db_path.display()
+        )
+    })
+}
+
 /// Testable core of the migration gate. `interactive` and `input` are
 /// injected so unit tests can drive deterministic answers without a real TTY
 /// (same split as `crate::util::term::prompt_yes_no_with`). `notice_sink`

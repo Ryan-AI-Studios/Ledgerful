@@ -395,3 +395,206 @@ fn read_first_madr(dir: &std::path::Path) -> String {
     let path = files.first().expect("expected a MADR file");
     fs::read_to_string(path).unwrap()
 }
+
+fn adr_cli_db(root: &camino::Utf8Path) -> std::path::PathBuf {
+    root.join(".ledgerful/state/ledger.db").into_std_path_buf()
+}
+
+fn commit_chore_entry(root: &camino::Utf8Path) -> String {
+    fs::write(root.join("chore.md").as_std_path(), "chore").unwrap();
+    let mut storage = StorageManager::init(&adr_cli_db(root)).unwrap();
+    let mut manager = TransactionManager::new(
+        &mut storage,
+        root.as_std_path().to_path_buf(),
+        Config::default(),
+    );
+    let tx_id = manager
+        .start_change(TransactionRequest {
+            category: Category::Chore,
+            entity: "chore.md".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    manager
+        .commit_change(
+            tx_id.clone(),
+            CommitRequest {
+                summary: "Tidy up".to_string(),
+                reason: "Housekeeping".to_string(),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    tx_id
+}
+
+fn adr_metadata_rows(root: &camino::Utf8Path) -> i64 {
+    rusqlite::Connection::open(adr_cli_db(root))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM adr_metadata", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+#[serial(cwd, env)]
+fn ledger_adr_commands__entry_that_is_no_decision__refused_and_unchanged() {
+    let _ni = non_interactive();
+    let (_dir, root, _cwd, _home, _profile) = setup_adr_cli_repo();
+    let decision = commit_architecture_entry(&root);
+    let chore = commit_chore_entry(&root);
+
+    let refused = [
+        AdrSubcommands::UpdateStatus {
+            adr_id: chore.clone(),
+            status: AdrStatus::Rejected,
+        },
+        AdrSubcommands::Review {
+            adr_id: chore.clone(),
+            message: None,
+        },
+        AdrSubcommands::Link {
+            adr_id: decision.clone(),
+            supersedes: chore.clone(),
+        },
+        AdrSubcommands::Link {
+            adr_id: chore,
+            supersedes: decision.clone(),
+        },
+        // A row number of the older list.
+        AdrSubcommands::UpdateStatus {
+            adr_id: "1".to_string(),
+            status: AdrStatus::Rejected,
+        },
+    ];
+    for command in refused {
+        let error = execute_ledger_adr(command).expect_err("not a decision");
+        let error = error.to_string();
+        assert!(error.contains("ledger adr list"), "{error}");
+    }
+    assert_eq!(adr_metadata_rows(&root), 0);
+
+    // Control: the ID as the list shows it.
+    execute_ledger_adr(AdrSubcommands::UpdateStatus {
+        adr_id: decision[..8].to_string(),
+        status: AdrStatus::Accepted,
+    })
+    .expect("a decision");
+    assert_eq!(adr_metadata_rows(&root), 1);
+}
+
+/// The list shows decisions of linked projects and synced devices too, so the
+/// commands take them, by the ID that it shows.
+#[test]
+#[serial(cwd, env)]
+fn ledger_adr_commands__linked_and_synced_decisions__accepted_as_listed() {
+    let _ni = non_interactive();
+    let (_dir, root, _cwd, _home, _profile) = setup_adr_cli_repo();
+    let own = commit_architecture_entry(&root);
+    let db = adr_cli_db(&root);
+    let at = "2099-01-01T00:00:00Z";
+    let linked = "00000000-0000-4000-8000-0000000000a1";
+    let synced = "bbbbbbbb-0000-4000-8000-0000000000b2";
+    let linked_chore = "cccccccc-0000-4000-8000-0000000000c3";
+    crate::common::insert_sibling_entry(&db, linked, "ARCHITECTURE", at);
+    crate::common::insert_synced_entry(&db, synced, "ARCHITECTURE", at);
+    crate::common::insert_sibling_entry(&db, linked_chore, "IMPLEMENTATION", at);
+
+    for (done, id) in [linked, synced].into_iter().enumerate() {
+        execute_ledger_adr(AdrSubcommands::UpdateStatus {
+            adr_id: id[..8].to_string(),
+            status: AdrStatus::Accepted,
+        })
+        .expect("a listed decision");
+        execute_ledger_adr(AdrSubcommands::Review {
+            adr_id: id[..8].to_string(),
+            message: None,
+        })
+        .expect("a listed decision");
+        assert_eq!(adr_metadata_rows(&root), done as i64 + 1);
+    }
+    // Controls: an entry of the linked project that is no decision, alone and
+    // as the second ID of a link.
+    let refused = [
+        AdrSubcommands::Review {
+            adr_id: linked_chore[..8].to_string(),
+            message: None,
+        },
+        AdrSubcommands::Link {
+            adr_id: own,
+            supersedes: linked_chore.to_string(),
+        },
+    ];
+    for command in refused {
+        let error = execute_ledger_adr(command).expect_err("not a decision");
+        assert!(error.to_string().contains("ledger adr list"), "{error}");
+    }
+    assert_eq!(adr_metadata_rows(&root), 2);
+}
+
+#[test]
+#[serial(cwd, env)]
+fn graph_build__decision_without_metadata__is_proposed_and_has_its_transaction_node() {
+    let _ni = non_interactive();
+    let (_dir, root, _cwd, _home, _profile) = setup_adr_cli_repo();
+    let decision = commit_architecture_entry(&root);
+    // One of another device of this project counts as its own.
+    let synced = "bbbbbbbb-0000-4000-8000-0000000000b2";
+    crate::common::insert_synced_entry(
+        &adr_cli_db(&root),
+        synced,
+        "ARCHITECTURE",
+        "2099-01-01T00:00:00Z",
+    );
+    // Controls: no decision, and a decision of a linked project.
+    commit_chore_entry(&root);
+    crate::common::insert_sibling_entry(
+        &adr_cli_db(&root),
+        "00000000-0000-4000-8000-0000000000a1",
+        "ARCHITECTURE",
+        "2099-01-01T00:00:00Z",
+    );
+
+    let storage = StorageManager::init(&adr_cli_db(&root)).unwrap();
+    let cozo = storage.cozo().expect("graph store");
+    let adr = format!("urn:ledgerful:adr:{decision}");
+    let tx_node = format!("urn:ledgerful:ledger_transaction:{decision}");
+    let old_target = format!("urn:ledgerful:transaction:{decision}");
+    // A store that was made again lacks the node of the commit, and an older
+    // build left an edge to an id that no node has.
+    cozo.run_script(&format!("?[id] <- [['{tx_node}']] :rm node {{id}}"))
+        .unwrap();
+    cozo.run_script(&format!(
+        "?[source, target, relation, confidence, provenance_id] <- \
+         [['{adr}', '{old_target}', 'governs', 1.0, 'full']] :put edge"
+    ))
+    .unwrap();
+
+    ledgerful::index::graph_loader::build_native_graph(&storage, cozo, "full", &Config::default())
+        .unwrap();
+
+    let column = |script: &str| -> Vec<cozo::DataValue> {
+        let rows = cozo.run_script(script).unwrap().rows;
+        rows.into_iter().map(|mut row| row.remove(0)).collect()
+    };
+    let text = |value: &str| cozo::DataValue::Str(value.into());
+    let mut expected = vec![text(&adr), text(&format!("urn:ledgerful:adr:{synced}"))];
+    expected.sort();
+    let mut found = column("?[id] := *node{id, category: 'adr'}");
+    found.sort();
+    assert_eq!(found, expected);
+    let metadata = column(&format!(
+        "?[metadata] := *node{{id, metadata}}, id = '{adr}'"
+    ));
+    assert!(format!("{metadata:?}").contains("proposed"), "{metadata:?}");
+    assert_eq!(
+        column(&format!(
+            "?[target] := *edge{{source, target}}, source = '{adr}'"
+        )),
+        vec![text(&tx_node)]
+    );
+    assert_eq!(
+        column(&format!("?[id] := *node{{id}}, id = '{tx_node}'")),
+        vec![text(&tx_node)]
+    );
+}

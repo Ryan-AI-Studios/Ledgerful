@@ -750,6 +750,7 @@ pub fn execute_scan_with_save(
             crate::commands::impact::execute_impact_human(
                 &impact_packet,
                 summary,
+                full,
                 base_ref.is_some(),
                 report_write_outcome,
             )?;
