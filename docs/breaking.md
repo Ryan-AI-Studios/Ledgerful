@@ -76,6 +76,8 @@ Links can change or go:
 - A method that an embedded type from outside can give too is not linked.
 - Where the type is not known, the name still decides, but a method of an interface is not counted beside a method of another type.
 
+Each name of a constant line such as `const A, B = 1, 2` has a symbol; before, only the first had one.
+
 A changed function can name other callers, so `riskLevel` of `scan --impact` and `change-context` can differ, and `dead-code` can list more or less. The next `ledgerful index` reads the Go files of an older index again. The new `RESOLVE_RULES` marks the call graph `incomplete` until it is built again with `ledgerful index --analyze-graph`. Details in `docs/Call-Resolution.md`.
 
 ### Java calls follow the written type (0870)

@@ -548,6 +548,15 @@ func (r *Reader) unused() {}
     }
 
     #[test]
+    fn each_name_of_a_constant_line_has_a_row() {
+        let content = "package demo\n\nconst A, B = 1, 2\n\nconst (\n\tC, d, E Kind = One, 2, 3\n\tF, G, H\n)\n";
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        let names: Vec<_> = symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C", "E", "F", "G", "H", "d"]);
+        assert!(symbols.iter().all(|s| s.kind == SymbolKind::Constant));
+    }
+
+    #[test]
     fn populates_line_spans() {
         let symbols = extract_symbols(FIXTURE).unwrap().unwrap();
         let public_fn = symbols
