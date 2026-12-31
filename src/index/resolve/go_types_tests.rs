@@ -806,6 +806,82 @@ func own(r *Repo)   { r.Close() }
     );
 }
 
+/// One file for each system, with other imports beside those of the types.
+#[test]
+fn twins_behind_build_tags_are_compared_by_their_packages() {
+    let twin = |tag: &str, import: &str, alias: &str, differs: &str| {
+        format!(
+            "//go:build {tag}\npackage main\n\nimport (\n\t\"os\"\n\t\"{import}\"\n\t{alias} \"ex.com/m/store\"\n\tx \"ex.com/m/{differs}\"\n)\n\n\
+             type Held struct {{\n\tF *os.File\n\tR *{alias}.Repo\n}}\n\n\
+             func Open() (*os.File, error) {{ return nil, nil }}\n\
+             func Many() []*os.File {{ return nil }}\n\
+             func Own() *{alias}.Repo {{ return nil }}\n\
+             type Kept = {alias}.Repo\n\
+             func Differ() x.T {{ return x.T{{}} }}\n\
+             var Log = Own()\n\
+             var Made = {alias}.New()\n"
+        )
+    };
+    let unix = twin("unix", "syscall", "store", "one");
+    let other = twin("!unix", "strings", "st", "two");
+    let project: &[File] = &[
+        MODULE,
+        ("app/a_unix.go", unix.as_str()),
+        ("app/a_other.go", other.as_str()),
+        (
+            "store/s.go",
+            "package store\ntype Repo struct{}\nfunc (*Repo) Fetch() {}\nfunc New() *Repo { return nil }\n",
+        ),
+        (
+            "one/t.go",
+            "package one\ntype T struct{}\nfunc (T) Step() {}\n",
+        ),
+        (
+            "two/t.go",
+            "package two\ntype T struct{}\nfunc (T) Step() {}\n",
+        ),
+        (
+            "app/use.go",
+            r#"package main
+
+type Cache struct{}
+
+func (*Cache) Close() error { return nil }
+func (*Cache) Fetch()       {}
+
+func outside(h Held) {
+	f, _ := Open()
+	f.Close()
+	Many()[0].Close()
+	h.F.Close()
+	open := Open
+	g, _ := open()
+	g.Close()
+}
+
+func own(h Held) {
+	Own().Fetch()
+	h.R.Fetch()
+	Log.Fetch()
+	Made.Fetch()
+	var k Kept
+	k.Fetch()
+}
+
+func differs() {
+	Differ().Step()
+	d := Differ
+	d().Step()
+}
+"#,
+        ),
+    ];
+    let found = |caller: &str| targets(project, "app/use.go", caller);
+    assert_eq!(found("outside"), ["UNRESOLVED Close"; 4]);
+    assert_eq!(found("own"), ["store/s.go:Repo.Fetch"; 5]);
+    assert_eq!(found("differs"), ["AMBIGUOUS Step"; 2]);
+}
+
 #[test]
 fn constants_have_their_types() {
     let project: &[File] = &[

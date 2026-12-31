@@ -55,6 +55,64 @@ impl GoType {
     }
 }
 
+/// A fact that can name packages by the imports of its file.
+pub(crate) trait GoFact: Clone + PartialEq {
+    /// Calls `each` with every name `x` of an import and what `x` can be.
+    fn packages(&mut self, each: &mut dyn FnMut(&mut String, &mut Vec<String>));
+}
+
+impl GoFact for GoType {
+    fn packages(&mut self, each: &mut dyn FnMut(&mut String, &mut Vec<String>)) {
+        match self {
+            Self::Qualified { x, paths, .. } => each(x, paths),
+            Self::Slice(of) | Self::Chan(of) => of.packages(each),
+            Self::Map(key, of) => {
+                key.packages(each);
+                of.packages(each);
+            }
+            Self::Func(results) => results.packages(each),
+            Self::Name { .. } | Self::Unknown => {}
+        }
+    }
+}
+
+impl GoFact for Vec<GoType> {
+    fn packages(&mut self, each: &mut dyn FnMut(&mut String, &mut Vec<String>)) {
+        for written in self {
+            written.packages(each);
+        }
+    }
+}
+
+impl GoFact for GoExpr {
+    fn packages(&mut self, each: &mut dyn FnMut(&mut String, &mut Vec<String>)) {
+        match &mut self.start {
+            GoStart::Type(written) => written.packages(each),
+            GoStart::Qualified { x, paths, .. } | GoStart::QualifiedCall { x, paths, .. } => {
+                each(x, paths);
+            }
+            GoStart::Package(_) | GoStart::Call { .. } => {}
+        }
+    }
+}
+
+impl GoFact for GoDecl {
+    fn packages(&mut self, each: &mut dyn FnMut(&mut String, &mut Vec<String>)) {
+        match self {
+            Self::Struct { fields, embedded } => {
+                for (_, written) in fields {
+                    written.packages(each);
+                }
+                embedded.packages(each);
+            }
+            Self::Interface { embedded } => embedded.packages(each),
+            Self::Named(written) | Self::Alias(written) => written.packages(each),
+            Self::Func { results, .. } => results.packages(each),
+            Self::Var(value) => value.packages(each),
+        }
+    }
+}
+
 /// The expression that a method is called on, as far as the file alone can
 /// tell: where it starts and what is done with that.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

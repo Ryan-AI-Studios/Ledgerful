@@ -1277,7 +1277,8 @@ an interface is not counted when a method of another type has the name. This is 
 - a struct or interface that an alias writes without a name (`type A = struct{..}`), and
   aliases that name each other;
 - a type that a function declares, and a struct or interface written without a name;
-- a type whose two declarations differ, such as behind build tags;
+- a type, function or variable whose two declarations differ, such as behind build tags
+  (other imports in the two files make no difference);
 - a chain of more than 32 steps.
 
 A change in the file of a type alone takes effect with `ledgerful index`, incremental or
