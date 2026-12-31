@@ -51,8 +51,13 @@ pub fn build_session(
     };
     let cc = build_change_context(&opts, layout, storage, config)?;
 
-    let doctor = session_doctor(&cc.doctor);
-    let (pending, unaudited_drift, mut extra_warnings) = read_ledger_rows(storage);
+    let mut doctor = session_doctor(&cc.doctor);
+    let (rows, unaudited_drift, mut extra_warnings) = read_ledger_rows(storage);
+    let pending_count = rows.as_ref().map(Vec::len);
+    if pending_count.is_none() {
+        doctor.ready_for_publish = false;
+    }
+    let pending = rows.unwrap_or_default();
     extra_warnings.extend(git_warnings);
 
     let collisions: Vec<SessionCollision> = find_start_collisions(&pending, "", &dirty_paths_all)
@@ -128,7 +133,7 @@ pub fn build_session(
         },
         ledger: SessionLedger {
             work_root,
-            pending_count: pending_entries.len(),
+            pending_count,
             pending: pending_entries,
             unaudited_drift,
             collisions,
@@ -201,25 +206,29 @@ fn collect_git(project_root: &Path, config: &Config) -> (String, String, Vec<Str
     (branch, head, dirty, warnings)
 }
 
-fn read_ledger_rows(storage: &StorageManager) -> (Vec<Transaction>, usize, Vec<String>) {
+/// The open transactions and the number of drifted files, each `None` when it
+/// could not be read.
+fn read_ledger_rows(
+    storage: &StorageManager,
+) -> (Option<Vec<Transaction>>, Option<usize>, Vec<String>) {
     let mut warnings = Vec::new();
     let db = LedgerDb::new(storage.get_connection());
     let pending = match db.get_all_pending() {
-        Ok(rows) => rows,
+        Ok(rows) => Some(rows),
         Err(e) => {
             warnings.push(format!(
-                "ledger pending read failed; pendingCount may be incomplete: {e}"
+                "ledger pending read failed; pendingCount is unknown: {e}"
             ));
-            Vec::new()
+            None
         }
     };
     let unaudited_drift = match db.get_all_unaudited() {
-        Ok(rows) => rows.len(),
+        Ok(rows) => Some(rows.len()),
         Err(e) => {
             warnings.push(format!(
-                "ledger unaudited read failed; unauditedDrift may be incomplete: {e}"
+                "ledger unaudited read failed; unauditedDrift is unknown: {e}"
             ));
-            0
+            None
         }
     };
     (pending, unaudited_drift, warnings)

@@ -57,16 +57,19 @@ pub(crate) fn format_human(envelope: &SessionEnvelope) -> String {
     } else {
         envelope.change_context.risk_level.as_str()
     };
+    let drift = match envelope.ledger.unaudited_drift {
+        Some(count) => count.to_string(),
+        None => "unknown".to_string(),
+    };
+    let ledger = match envelope.ledger.pending_count {
+        Some(count) => format!("{count} pending, {drift} drift"),
+        None => "the open transactions could not be read".to_string(),
+    };
     [
         "Ledgerful session".to_string(),
         format!("  git: {branch} {head} dirty {}", envelope.git.dirty_count),
         format!("  dirty: {dirty_display}"),
-        format!(
-            "  ledger: {} pending, {} drift  workRoot={}",
-            envelope.ledger.pending_count,
-            envelope.ledger.unaudited_drift,
-            envelope.ledger.work_root
-        ),
+        format!("  ledger: {ledger}  workRoot={}", envelope.ledger.work_root),
         format!("  collisions: {}", envelope.ledger.collisions.len()),
         format!(
             "  doctor: ready={} block={} warn={} info={}",

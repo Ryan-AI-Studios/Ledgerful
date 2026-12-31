@@ -140,6 +140,7 @@ impl StorageManager {
         // upgrade (0851).
         let emptied = crate::state::migration_prompt::emptied_database_notice(db_path);
         let db_existed_before_open = db_path.exists() && emptied.is_none();
+        let removed = crate::state::migration_prompt::removed_database_notice(db_path);
         let mut conn = Connection::open(db_path).into_diagnostic()?;
 
         conn.execute_batch(
@@ -170,7 +171,7 @@ impl StorageManager {
                 }
             })?;
 
-        if let Some(notice) = emptied {
+        if let Some(notice) = emptied.or(removed) {
             eprintln!("{notice}");
         }
 

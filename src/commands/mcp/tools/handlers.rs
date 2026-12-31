@@ -100,9 +100,13 @@ pub(super) fn handle_change_context(params: Value) -> Value {
     let storage = match open_storage_for_change_context(&layout) {
         Ok(s) => s,
         Err((e, class)) => {
-            return error_response(format!(
-                "Failed to open storage ({class:?}): {}",
-                storage_unavailable_reason(&e, class)
+            return error_response(with_damage_advice(
+                format!(
+                    "Failed to open storage ({class:?}): {}",
+                    storage_unavailable_reason(&e, class)
+                ),
+                &e,
+                &layout,
             ));
         }
     };
@@ -111,7 +115,11 @@ pub(super) fn handle_change_context(params: Value) -> Value {
         Ok(p) => p,
         Err(e) => {
             let _ = storage.shutdown();
-            return error_response(format!("change_context failed: {e}"));
+            return error_response(with_damage_advice(
+                format!("change_context failed: {e}"),
+                &e,
+                &layout,
+            ));
         }
     };
     let _ = storage.shutdown();
@@ -126,18 +134,48 @@ pub(super) fn handle_ledger_status(_params: Value) -> Value {
     let mut storage =
         match crate::state::storage::StorageManager::open_read_only_sqlite_only(&layout) {
             Ok(s) => s,
-            Err(e) => return error_response(format!("Failed to open storage: {}", e)),
+            Err(e) => {
+                return error_response(with_damage_advice(
+                    format!("Failed to open storage: {e}"),
+                    &e,
+                    &layout,
+                ));
+            }
         };
     let config = match crate::commands::helpers::load_ledger_config(&layout) {
         Ok(c) => c,
         Err(e) => return error_response(format!("Failed to load ledger config: {}", e)),
     };
 
-    let tx_mgr = crate::ledger::TransactionManager::new(&mut storage, layout.root.into(), config);
-    json_response(&ledger_status_object(
-        tx_mgr.get_all_pending(),
-        tx_mgr.get_all_unaudited(),
-    ))
+    let state = layout.state_subdir();
+    let mut status = {
+        let tx_mgr =
+            crate::ledger::TransactionManager::new(&mut storage, layout.root.into(), config);
+        ledger_status_object(tx_mgr.get_all_pending(), tx_mgr.get_all_unaudited())
+    };
+    if status.get("degraded").is_some()
+        && let Some((_, advice)) = crate::state::damaged_database::unreadable_ledger_table(
+            storage.get_connection(),
+            state.as_std_path(),
+        )
+    {
+        status["help"] = Value::String(advice);
+    }
+    json_response(&status)
+}
+
+/// The handlers pass text, so the advice for a damaged database is added to it
+/// (0871).
+fn with_damage_advice(
+    message: String,
+    error: &miette::Report,
+    layout: &crate::state::layout::Layout,
+) -> String {
+    let state = layout.state_subdir();
+    match crate::state::damaged_database::damaged_database_help_in(error, state.as_std_path()) {
+        Some(help) => format!("{message}\nhelp: {help}"),
+        None => message,
+    }
 }
 
 /// Inner MCP `ledger_status` object (serialized into `content[0].text`).
@@ -146,27 +184,28 @@ pub(super) fn ledger_status_object<E: std::fmt::Display>(
     pending: Result<Vec<crate::ledger::types::Transaction>, E>,
     unaudited: Result<Vec<crate::ledger::types::Transaction>, E>,
 ) -> Value {
+    // A count that could not be read is `null` (0871).
     let mut warnings = Vec::new();
     let pending = match pending {
-        Ok(v) => v,
+        Ok(v) => Some(v),
         Err(e) => {
             warnings.push(format!("failed to load pending transactions: {e}"));
-            Vec::new()
+            None
         }
     };
     let unaudited = match unaudited {
-        Ok(v) => v,
+        Ok(v) => Some(v),
         Err(e) => {
             warnings.push(format!("failed to load unaudited drift: {e}"));
-            Vec::new()
+            None
         }
     };
     warnings.sort();
 
     let mut status = serde_json::json!({
-        "pending": pending.len(),
-        "unaudited_drift": unaudited.len(),
-        "active_tx": pending.iter().map(|t| {
+        "pending": pending.as_ref().map(Vec::len),
+        "unaudited_drift": unaudited.as_ref().map(Vec::len),
+        "active_tx": pending.iter().flatten().map(|t| {
             serde_json::json!({
                 "tx_id": t.tx_id,
                 "entity": t.entity,
@@ -174,7 +213,9 @@ pub(super) fn ledger_status_object<E: std::fmt::Display>(
                 "started_at": t.started_at
             })
         }).collect::<Vec<_>>(),
-        "unaudited_file_count": unaudited.iter().map(|u| u.drift_count as usize).sum::<usize>()
+        "unaudited_file_count": unaudited
+            .as_ref()
+            .map(|rows| rows.iter().map(|u| u.drift_count as usize).sum::<usize>())
     });
 
     if !warnings.is_empty() {

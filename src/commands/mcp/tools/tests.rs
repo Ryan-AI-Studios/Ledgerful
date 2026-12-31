@@ -807,6 +807,8 @@ fn ledger_status_pending_load_failure_degrades() {
         inner.get("pending").is_some(),
         "pending key must stay present when degraded: {inner}"
     );
+    assert!(inner["pending"].is_null(), "unknown is not 0: {inner}");
+    assert_eq!(inner["unaudited_drift"], 0, "this one was read: {inner}");
     let warnings = inner["warnings"]
         .as_array()
         .unwrap_or_else(|| panic!("warnings missing: {inner}"));

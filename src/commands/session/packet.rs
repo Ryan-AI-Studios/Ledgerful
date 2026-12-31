@@ -59,9 +59,11 @@ pub struct SessionGit {
 #[serde(rename_all = "camelCase")]
 pub struct SessionLedger {
     pub work_root: String,
-    pub pending_count: usize,
+    /// `null` when the open transactions could not be read (0871).
+    pub pending_count: Option<usize>,
     pub pending: Vec<SessionPendingTx>,
-    pub unaudited_drift: usize,
+    /// `null` when it could not be read.
+    pub unaudited_drift: Option<usize>,
     pub collisions: Vec<SessionCollision>,
 }
 
@@ -242,9 +244,9 @@ impl Default for SessionEnvelope {
             },
             ledger: SessionLedger {
                 work_root: String::new(),
-                pending_count: 0,
+                pending_count: Some(0),
                 pending: Vec::new(),
-                unaudited_drift: 0,
+                unaudited_drift: Some(0),
                 collisions: Vec::new(),
             },
             doctor: SessionDoctor {

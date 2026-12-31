@@ -18,6 +18,17 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Unknown open transactions are `null` (0871)
+
+`ledger.pendingCount` of `change-context --json` and `session --json` is `null` when the open transactions could not be read, also when the database does not open. Before, it was `0`, which reads as none open. A reader that expects a number must handle `null` and treat it as unknown. The same holds for `ledger.unauditedDrift` of `session --json` and for `pending`, `unaudited_drift` and `unaudited_file_count` of the MCP tool `ledger_status`.
+
+With it:
+
+- `change-context` on a clean tree is `not_ready` then, not `empty`.
+- `doctor.readyForPublish` is `false` then, and a saved `doctor.status` of `ok` is `stale`.
+- `doctor` blocks with `ledger-unreadable` when a ledger table is missing or cannot be read.
+- A `ledger.db` that was removed from a used project is made again as before, now with one notice on standard error.
+
 ### Java calls follow the written type (0870)
 
 `cart.total()`, `Money.of()`, `new Order()` and inherited methods are now calls of the method of that type, also in another file. Before, a call into another file was followed only where it named the class in full.

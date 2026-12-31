@@ -110,10 +110,10 @@ fn print_human(packet: &ChangeContextPacket) {
         "  doctor:           {health} (block={} warn={} info={})",
         packet.doctor.block, packet.doctor.warn, packet.doctor.info
     );
-    println!(
-        "  ledger:           pendingCount={}",
-        packet.ledger.pending_count
-    );
+    match packet.ledger.pending_count {
+        Some(count) => println!("  ledger:           pendingCount={count}"),
+        None => println!("  ledger:           the open transactions could not be read"),
+    }
     for line in freshness_block_lines(packet) {
         println!("{line}");
     }

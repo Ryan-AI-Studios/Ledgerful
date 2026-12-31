@@ -188,6 +188,19 @@ pub fn execute_doctor(opts: DoctorRunOpts) -> Result<()> {
     if let Some(f) = split_brain_ledger_finding(&layout) {
         findings.push(f);
     }
+    if let Some((table, advice)) = crate::state::damaged_database::unreadable_ledger_table(
+        storage.get_connection(),
+        layout.state_subdir().as_std_path(),
+    ) {
+        findings.push(
+            DoctorFinding::block(
+                "ledger-unreadable",
+                DoctorCategory::Lifecycle,
+                format!("The ledger table {table} is missing or cannot be read"),
+            )
+            .with_remediation(advice),
+        );
+    }
 
     let config = match crate::config::load::load_config(&layout) {
         Ok(c) => c,
