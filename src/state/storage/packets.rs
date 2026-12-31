@@ -323,6 +323,8 @@ mod tests {
                 expandable: true,
                 confidence_class: ConfidenceClass::Unknown,
                 callee_id: None,
+                from_line: None,
+                to_edited: false,
             }],
             ..Default::default()
         };

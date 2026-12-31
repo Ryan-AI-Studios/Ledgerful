@@ -458,6 +458,8 @@ pub(super) struct RawEdge {
     pub(super) resolution_status: String,
     pub(super) evidence: String,
     pub(super) confidence: Option<f64>,
+    /// First line of the caller, when the index has it.
+    pub(super) caller_line: Option<u32>,
 }
 
 fn query_callers_of(
@@ -485,7 +487,8 @@ fn query_callers_of(
     let sql = format!(
         "SELECT se.caller_symbol_id, {caller}, pf_caller.file_path,
                 se.callee_symbol_id, {callee}, pf_callee.file_path,
-                se.resolution_status, IFNULL(se.evidence, ''), se.confidence
+                se.resolution_status, IFNULL(se.evidence, ''), se.confidence,
+                ps_caller.line_start
          FROM structural_edges se
          JOIN project_symbols ps_caller ON se.caller_symbol_id = ps_caller.id
          JOIN project_files pf_caller ON se.caller_file_id = pf_caller.id
@@ -512,6 +515,7 @@ fn query_callers_of(
                 resolution_status: row.get(6)?,
                 evidence: row.get(7)?,
                 confidence: Some(conf),
+                caller_line: row.get(9)?,
             })
         })
         .into_diagnostic()?;
@@ -647,6 +651,8 @@ fn raw_to_blast_edge(raw: &RawEdge, hop: u32) -> BlastEdge {
         expandable,
         confidence_class: class,
         callee_id: Some(raw.callee_id),
+        from_line: raw.caller_line,
+        to_edited: false,
     }
 }
 
@@ -787,7 +793,8 @@ pub(crate) fn compute_blast_with_removed(
             ));
             break;
         }
-        let edge = raw_to_blast_edge(raw, 1);
+        let mut edge = raw_to_blast_edge(raw, 1);
+        edge.to_edited = compared && edited_ids.contains(&raw.callee_id);
         if edge.expandable {
             expandable_ids.insert(raw.caller_id);
             if edited_ids.contains(&raw.callee_id) {
@@ -2082,6 +2089,8 @@ mod tests {
                     confidence_class:
                         crate::impact::enrichment::edge_confidence::ConfidenceClass::Resolved,
                     callee_id: Some(1),
+                    from_line: None,
+                    to_edited: false,
                 },
                 BlastEdge {
                     hop: 2,
@@ -2097,6 +2106,8 @@ mod tests {
                     confidence_class:
                         crate::impact::enrichment::edge_confidence::ConfidenceClass::ScipBound,
                     callee_id: None,
+                    from_line: None,
+                    to_edited: false,
                 },
             ],
             ..Default::default()

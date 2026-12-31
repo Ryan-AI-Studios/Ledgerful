@@ -1383,6 +1383,8 @@ mod tests {
             ),
             confidence_class: class,
             callee_id: None,
+            from_line: None,
+            to_edited: false,
         }
     }
 
@@ -2224,6 +2226,8 @@ mod tests {
                     expandable: false,
                     confidence_class: Default::default(),
                     callee_id: None,
+                    from_line: None,
+                    to_edited: false,
                 }],
                 ..Default::default()
             }),

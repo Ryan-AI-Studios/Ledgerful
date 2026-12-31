@@ -89,6 +89,8 @@ struct Call {
     status: String,
     evidence: String,
     confidence: f64,
+    /// First line of the caller, when the index has it.
+    line: Option<u32>,
 }
 
 fn select_calls() -> String {
@@ -96,7 +98,7 @@ fn select_calls() -> String {
     format!(
         "SELECT se.caller_symbol_id, {caller}, ps.qualified_name,
         se.caller_file_id, pf.file_path, IFNULL(se.unresolved_callee, ''), se.call_kind,
-        se.resolution_status, IFNULL(se.evidence, ''), se.confidence
+        se.resolution_status, IFNULL(se.evidence, ''), se.confidence, ps.line_start
     FROM structural_edges se
     JOIN project_symbols ps ON se.caller_symbol_id = ps.id
     JOIN project_files pf ON se.caller_file_id = pf.id"
@@ -115,6 +117,7 @@ fn to_call(row: &Row<'_>) -> rusqlite::Result<Call> {
         status: row.get(7)?,
         evidence: row.get(8)?,
         confidence: row.get(9)?,
+        line: row.get(10)?,
     })
 }
 
@@ -318,6 +321,7 @@ pub(crate) fn find(
                 },
                 evidence: format!("{REMOVED_EVIDENCE}{}", call.evidence),
                 confidence: Some(call.confidence),
+                caller_line: call.line,
             });
         }
     }
@@ -1323,6 +1327,7 @@ mod tests {
             status: "UNRESOLVED".to_string(),
             evidence: String::new(),
             confidence: 1.0,
+            line: None,
         }
     }
 

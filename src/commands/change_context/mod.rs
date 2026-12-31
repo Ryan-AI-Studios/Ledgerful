@@ -17,7 +17,7 @@ pub use packet::{
     ActiveTxEntry, AffectedFlowsSummary, AgentSummary, BlastSummary, CHANGE_CONTEXT_SCHEMA_VERSION,
     ChangeContextDetail, ChangeContextOpts, ChangeContextPacket, ChangedClassCounts,
     DEFAULT_MAX_FILES, DoctorSection, DoctorTopFinding, GREENFIELD_SUGGESTED_TESTS_ACTION,
-    LedgerSection, ReadSetEntry, TestCoverageSummary,
+    LedgerSection, ReadSetEntry, ReadSetWhy, TestCoverageSummary,
 };
 pub(crate) use storage::{open_storage_for_change_context, storage_unavailable_reason};
 

@@ -41,6 +41,8 @@ Optional step 0: `ledgerful configure --json` is the config-HITL catalog (does n
 | 4 | `ledgerful search …` (prefer `--auto-index` when stale) | Discovery, not full impact. |
 | 5 | `ledgerful verify --scope fast` | Local gate (≠ full CI). `verify --dry-run` without `--scope` previews this fast plan; executed `verify` stays full. |
 
+In `readSet`, `why` says which symbol a `blast` or `gone_import` file uses, and where. A `link` other than `RESOLVED` or `SCIP_BOUND` is not sure, so check it in the file. `line` is the first line of `usedBy`, not of the call.
+
 Escalate `scan --impact --json` only on B2: `readSetCapped`, high risk + multi-module, unclear public API, user/DoD requires full impact, change-context `not_ready` (not merely `empty`). Overall budget-stop is `not_ready` / annotated partial — escalate only on B2, not on `empty`.
 
 ## Edit loop (provenance)

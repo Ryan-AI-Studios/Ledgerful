@@ -153,6 +153,8 @@ fn test_schema_stability_golden() {
                 confidence_class:
                     crate::impact::enrichment::edge_confidence::ConfidenceClass::ScipBound,
                 callee_id: None,
+                from_line: None,
+                to_edited: false,
             }],
             must_touch_files: vec!["x.rs".to_string()],
             must_touch_symbols: vec!["x".to_string()],
@@ -3062,6 +3064,8 @@ fn test_public_facade_imports_work() {
         expandable: true,
         confidence_class: crate::impact::enrichment::edge_confidence::ConfidenceClass::ScipBound,
         callee_id: None,
+        from_line: None,
+        to_edited: false,
     };
     let _ = CentralityRisk {
         symbol_name: "main".to_string(),

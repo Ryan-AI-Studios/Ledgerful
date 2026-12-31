@@ -2,7 +2,7 @@ use crate::impact::enrichment::edge_confidence::{
     ConfidenceClass, EdgeConfidenceSummary, confidence_class,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One evidence-tagged call-graph edge in the structural blast radius.
 ///
@@ -35,9 +35,25 @@ pub struct BlastEdge {
     /// for one run only.
     #[serde(skip)]
     pub callee_id: Option<i64>,
+    /// First line of `from_symbol`, when the index has it. Lives for one run
+    /// only.
+    #[serde(skip)]
+    pub from_line: Option<u32>,
+    /// A direct call of an edited, removed or uncompared symbol, when the change
+    /// was compared with the previous version. Lives for one run only.
+    #[serde(skip)]
+    pub to_edited: bool,
 }
 
 impl BlastEdge {
+    /// Whether the call is bound to one symbol.
+    fn is_sure(&self) -> bool {
+        matches!(
+            self.confidence_class,
+            ConfidenceClass::ScipBound | ConfidenceClass::Resolved
+        )
+    }
+
     /// Recompute `confidence_class` from `resolution_status` + `evidence`.
     pub fn hydrate_confidence_class(&mut self) {
         self.confidence_class = confidence_class(&self.resolution_status, &self.evidence);
@@ -66,6 +82,27 @@ impl Ord for BlastEdge {
             .then_with(|| self.resolution_status.cmp(&other.resolution_status))
             .then_with(|| self.evidence.cmp(&other.evidence))
     }
+}
+
+/// The strongest link by which a file uses a symbol of the blast radius.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileLink<'a> {
+    pub edge: &'a BlastEdge,
+    /// Further links of the same file.
+    pub more: usize,
+}
+
+/// Smaller is stronger: a direct call of a changed symbol, a sure link, a lower
+/// hop. The names make the choice the same in every run.
+fn link_strength(edge: &BlastEdge) -> impl Ord + '_ {
+    (
+        !edge.to_edited,
+        !edge.is_sure(),
+        edge.hop,
+        std::cmp::Reverse(edge.confidence_class.collapse_priority()),
+        (&edge.to_file, &edge.to_symbol),
+        (&edge.from_symbol, edge.from_line),
+    )
 }
 
 /// Bounded structural blast radius (call-graph punchlist).
@@ -97,8 +134,36 @@ pub struct BlastRadius {
 }
 
 impl BlastRadius {
+    /// The strongest link of each file that calls a symbol of `edges`.
+    pub(crate) fn file_links(&self) -> BTreeMap<String, FileLink<'_>> {
+        let mut by_file: BTreeMap<String, Vec<&BlastEdge>> = BTreeMap::new();
+        for edge in &self.edges {
+            by_file
+                .entry(edge.from_file.replace('\\', "/"))
+                .or_default()
+                .push(edge);
+        }
+        by_file
+            .into_iter()
+            .filter_map(|(file, edges)| {
+                let edge = edges.iter().copied().min_by_key(|&e| link_strength(e))?;
+                // A cycle can list one call at two hops.
+                let links: BTreeSet<_> = edges
+                    .iter()
+                    .map(|e| (&e.from_symbol, e.from_line, &e.to_file, &e.to_symbol))
+                    .collect();
+                let more = links.len().saturating_sub(1);
+                Some((file, FileLink { edge, more }))
+            })
+            .collect()
+    }
+
     /// `must_touch_files` in the order to read them: `priority_files` first,
-    /// each group by path.
+    /// then sure links before others, then the lower hop, then the path.
+    ///
+    /// A file without an edge, such as one that uses a symbol outside any
+    /// function, counts as a sure direct user when it is one of
+    /// `priority_files`, and goes last otherwise.
     pub(crate) fn read_order(&self) -> Vec<String> {
         let mut files: Vec<String> = self
             .must_touch_files
@@ -107,7 +172,17 @@ impl BlastRadius {
             .collect();
         files.sort_unstable();
         files.dedup();
-        files.sort_by_key(|path| !self.priority_files.contains(path));
+        let links = self.file_links();
+        // Stable: the path order stays within a group.
+        files.sort_by_key(|path| {
+            let priority = self.priority_files.contains(path);
+            let (sure, hop) = match links.get(path) {
+                Some(link) => (link.edge.is_sure(), link.edge.hop),
+                None if priority => (true, 1),
+                None => (false, u32::MAX),
+            };
+            (!priority, !sure, hop)
+        });
         files
     }
 
@@ -145,6 +220,78 @@ pub fn blast_radius_skip(value: &Option<BlastRadius>) -> bool {
 mod tests {
     use super::*;
     use crate::impact::enrichment::edge_confidence::ConfidenceClass;
+
+    fn call(file: &str, hop: u32, edited: bool, class: ConfidenceClass) -> BlastEdge {
+        BlastEdge {
+            hop,
+            direction: "caller".into(),
+            from_symbol: "user".into(),
+            from_file: file.into(),
+            to_symbol: "used".into(),
+            to_file: "src/seed.rs".into(),
+            resolution_status: String::new(),
+            evidence: String::new(),
+            confidence: None,
+            expandable: false,
+            confidence_class: class,
+            callee_id: None,
+            from_line: None,
+            to_edited: edited,
+        }
+    }
+
+    #[test]
+    fn read_order_puts_sure_users_of_a_changed_symbol_first() {
+        use ConfidenceClass::{Ambiguous, Resolved};
+        let edges = vec![
+            call("src/a_far.rs", 2, false, Resolved),
+            call("src/b_unsure.rs", 1, false, Ambiguous),
+            call("src/c_sure.rs", 1, false, Resolved),
+            call("src/d_changed_unsure.rs", 1, true, Ambiguous),
+            call("src/e_changed.rs", 1, true, Resolved),
+        ];
+        let mut files: Vec<String> = edges.iter().map(|e| e.from_file.clone()).collect();
+        files.push("src/0_no_edge.rs".into());
+        let radius = BlastRadius {
+            edges,
+            must_touch_files: files,
+            priority_files: ["src/d_changed_unsure.rs", "src/e_changed.rs"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            radius.read_order(),
+            [
+                "src/e_changed.rs",
+                "src/d_changed_unsure.rs",
+                "src/c_sure.rs",
+                "src/a_far.rs",
+                "src/b_unsure.rs",
+                "src/0_no_edge.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn file_links_takes_the_strongest_link_and_counts_the_others() {
+        use ConfidenceClass::{Ambiguous, Resolved};
+        let mut other = call("src/a.rs", 1, false, Resolved);
+        other.to_symbol = "another".into();
+        let mut unsure = call("src/a.rs", 1, false, Ambiguous);
+        unsure.to_symbol = "alpha".into();
+        // The same call, listed again at a later hop by a cycle.
+        let again = call("src/a.rs", 2, false, Resolved);
+        let radius = BlastRadius {
+            edges: vec![unsure, again, call("src/a.rs", 1, false, Resolved), other],
+            ..Default::default()
+        };
+        let links = radius.file_links();
+        let link = links["src/a.rs"];
+        assert_eq!(link.edge.to_symbol, "another");
+        assert_eq!(link.edge.hop, 1);
+        assert_eq!(link.more, 2);
+    }
 
     /// Pre-0117 blast edges omit confidenceClass; must still deserialize and hydrate.
     #[test]
