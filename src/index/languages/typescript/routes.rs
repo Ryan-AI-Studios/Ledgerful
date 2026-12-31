@@ -3,7 +3,7 @@
 //! wrong, so whatever cannot be told gives no row or no prefix.
 
 use crate::index::call_facts::{pattern_names, unwrapped};
-use crate::index::routes::ExtractedRoute;
+use crate::index::routes::{ExtractedRoute, FileRoutes, LinkedMount};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
 use std::collections::{HashMap, HashSet};
@@ -18,12 +18,19 @@ const METHODS: &[&str] = &[
 /// A longer chain of routers, calls or members is not followed.
 const MAX_CHAIN: usize = 32;
 const ANONYMOUS: &str = "anonymous";
+/// Objects of these names are the app when the file does not say what they are.
+const APP_NAMES: &[&str] = &["app", "server", "fastify"];
 
 pub fn extract_routes(
     path: &Path,
     content: &str,
-    _symbols: &[Symbol],
+    symbols: &[Symbol],
 ) -> Result<Vec<ExtractedRoute>> {
+    Ok(extract_file_routes(path, content, symbols)?.routes)
+}
+
+/// The routes of a file and what it mounts from other files.
+pub fn extract_file_routes(path: &Path, content: &str, _symbols: &[Symbol]) -> Result<FileRoutes> {
     let mut parser = Parser::new();
     let language = super::select_ts_language(Some(path));
     parser.set_language(&language).into_diagnostic()?;
@@ -34,7 +41,7 @@ pub fn extract_routes(
     // so the whole file is read before the first row.
     let mut reader = Reader::new(content);
     reader.walk(tree.root_node());
-    Ok(reader.rows())
+    Ok(reader.read())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +73,31 @@ enum Value {
     Data,
     /// Surely no app or router.
     Other,
+    /// From a file of the project, an entry of `Reader::imports`. In every
+    /// other way it is `Unexplained`.
+    Imported(usize),
 }
+
+/// What is imported from a file of the project.
+#[derive(Debug, Clone, Copy)]
+struct Import<'c> {
+    module: &'c str,
+    /// `None` for the module as a whole.
+    name: Option<&'c str>,
+}
+
+/// A `use` or `register` of something imported.
+struct Link {
+    parent: Parent,
+    register: bool,
+    import: usize,
+    /// `None` when it cannot be told.
+    prefix: Option<String>,
+}
+
+/// The outermost router above an object, when another file can import it, and
+/// the prefix from there down. `None`: cannot be told.
+type Top<'c> = Option<(Option<&'c str>, String)>;
 
 /// What a written type says.
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +129,11 @@ struct Object<'c> {
     /// Set when the file says what made it, or its type.
     made: Option<Framework>,
     mounts: Vec<Mount>,
+    /// Made by `Router`.
+    router: bool,
+    parameter: bool,
+    /// Only its written type says what it is.
+    only_typed: bool,
 }
 
 /// The handler of a route: its name, and its text for the evidence.
@@ -204,7 +240,7 @@ fn member(holder: Value, property: &str) -> Value {
 }
 
 /// `front` and the prefix of one mount.
-fn join_prefix(front: &str, prefix: &str) -> String {
+pub(crate) fn join_prefix(front: &str, prefix: &str) -> String {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() || prefix.starts_with('/') {
         format!("{front}{prefix}")
@@ -232,6 +268,10 @@ struct Reader<'t, 'c> {
     imports_express: bool,
     imports_fastify: bool,
     pending: Vec<Pending<'c>>,
+    imports: Vec<Import<'c>>,
+    links: Vec<Link>,
+    /// Each export of the file: the name and what leaves under it.
+    exports: Vec<(&'c str, Value)>,
 }
 
 impl<'t, 'c> Reader<'t, 'c> {
@@ -249,6 +289,9 @@ impl<'t, 'c> Reader<'t, 'c> {
             imports_express: false,
             imports_fastify: false,
             pending: Vec::new(),
+            imports: Vec::new(),
+            links: Vec::new(),
+            exports: Vec::new(),
         }
     }
 
@@ -299,6 +342,9 @@ impl<'t, 'c> Reader<'t, 'c> {
             name,
             made,
             mounts: Vec::new(),
+            router: false,
+            parameter: false,
+            only_typed: false,
         });
         self.objects.len() - 1
     }
@@ -309,6 +355,12 @@ impl<'t, 'c> Reader<'t, 'c> {
         }
         let object = self.new_object(name, made);
         self.made.insert(node.id(), object);
+        object
+    }
+
+    fn router_of(&mut self, node: Node<'_>) -> usize {
+        let object = self.object_of(node, "", Some(Framework::Express));
+        self.objects[object].router = true;
         object
     }
 
@@ -323,7 +375,23 @@ impl<'t, 'c> Reader<'t, 'c> {
 
     // Values.
 
-    fn module(&mut self, module: &str) -> Value {
+    fn imported(&mut self, module: &'c str, name: Option<&'c str>) -> Value {
+        self.imports.push(Import { module, name });
+        Value::Imported(self.imports.len() - 1)
+    }
+
+    /// [`member`], also of what is imported.
+    fn member_of(&mut self, holder: Value, property: &'c str) -> Value {
+        let Value::Imported(import) = holder else {
+            return member(holder, property);
+        };
+        match self.imports[import] {
+            Import { module, name: None } => self.imported(module, Some(property)),
+            _ => Value::Unexplained,
+        }
+    }
+
+    fn module(&mut self, module: &'c str) -> Value {
         match module {
             "express" => {
                 self.imports_express = true;
@@ -333,7 +401,7 @@ impl<'t, 'c> Reader<'t, 'c> {
                 self.imports_fastify = true;
                 Value::Fastify
             }
-            _ if is_local(module) => Value::Unexplained,
+            _ if is_local(module) => self.imported(module, None),
             _ => Value::Package,
         }
     }
@@ -358,7 +426,7 @@ impl<'t, 'c> Reader<'t, 'c> {
                     return Value::Unexplained;
                 };
                 let holder = self.eval(object, depth + 1);
-                member(holder, self.text(property))
+                self.member_of(holder, self.text(property))
             }
             "call_expression" => self.call_value(node, depth),
             "new_expression" => {
@@ -369,9 +437,7 @@ impl<'t, 'c> Reader<'t, 'c> {
                 let global = constructor.kind() == "identifier"
                     && self.lookup(self.text(constructor)).is_none();
                 match self.eval(constructor, depth + 1) {
-                    Value::ExpressRouter => {
-                        Value::Object(self.object_of(node, "", Some(Framework::Express)))
-                    }
+                    Value::ExpressRouter => Value::Object(self.router_of(node)),
                     Value::Package => Value::Other,
                     _ if global => Value::Other,
                     _ => Value::Unexplained,
@@ -405,9 +471,8 @@ impl<'t, 'c> Reader<'t, 'c> {
             return self.eval(object, depth + 1);
         }
         match self.eval(function, depth + 1) {
-            Value::Express | Value::ExpressRouter => {
-                Value::Object(self.object_of(call, "", Some(Framework::Express)))
-            }
+            Value::Express => Value::Object(self.object_of(call, "", Some(Framework::Express))),
+            Value::ExpressRouter => Value::Object(self.router_of(call)),
             Value::Fastify => Value::Object(self.object_of(call, "", Some(Framework::Fastify))),
             Value::Package => Value::Other,
             _ => Value::Unexplained,
@@ -478,9 +543,13 @@ impl<'t, 'c> Reader<'t, 'c> {
             let value = self.module(module);
             let provider = module.starts_with("@fastify/type-provider")
                 || module.starts_with("fastify-type-provider");
+            let default = match value {
+                Value::Imported(_) => self.imported(module, Some("default")),
+                _ => value,
+            };
             for imported in parts(clause) {
                 match imported.kind() {
-                    "identifier" => self.declare(self.text(imported), value),
+                    "identifier" => self.declare(self.text(imported), default),
                     "namespace_import" => {
                         if let Some(name) = parts(imported).first().copied() {
                             self.declare(self.text(name), value);
@@ -494,11 +563,11 @@ impl<'t, 'c> Reader<'t, 'c> {
                             let local = specifier.child_by_field_name("alias").unwrap_or(name);
                             let name = self.text(name);
                             let value = match name {
-                                "default" => value,
+                                "default" => default,
                                 _ if provider && name.starts_with("FastifyPlugin") => {
                                     Value::FastifyPlugin
                                 }
-                                _ => member(value, name),
+                                _ => self.member_of(value, name),
                             };
                             self.declare(self.text(local), value);
                         }
@@ -526,7 +595,9 @@ impl<'t, 'c> Reader<'t, 'c> {
                 let found = match (typed, found) {
                     (_, Value::Object(object)) => Value::Object(object),
                     (Typed::Object(framework), _) => {
-                        Value::Object(self.object_of(declarator, name, Some(framework)))
+                        let object = self.object_of(declarator, name, Some(framework));
+                        self.objects[object].only_typed = true;
+                        Value::Object(object)
                     }
                     (Typed::Other, _) => Value::Other,
                     (Typed::Plugin, Value::Function(function)) => {
@@ -544,7 +615,7 @@ impl<'t, 'c> Reader<'t, 'c> {
                     match part.kind() {
                         "shorthand_property_identifier_pattern" => {
                             let name = self.text(part);
-                            bound.push((name, member(module, name)));
+                            bound.push((name, self.member_of(module, name)));
                         }
                         "pair_pattern" => {
                             let key = part.child_by_field_name("key");
@@ -552,7 +623,8 @@ impl<'t, 'c> Reader<'t, 'c> {
                             if let (Some(key), Some(target)) = (key, target)
                                 && target.kind() == "identifier"
                             {
-                                bound.push((self.text(target), member(module, self.text(key))));
+                                let value = self.member_of(module, self.text(key));
+                                bound.push((self.text(target), value));
                             } else {
                                 let names = pattern_names(part, self.content);
                                 bound.extend(names.into_iter().map(|n| (n, Value::Unexplained)));
@@ -652,6 +724,7 @@ impl<'t, 'c> Reader<'t, 'c> {
             return None;
         }
         let object = self.new_object(self.text(pattern), None);
+        self.objects[object].parameter = true;
         self.first_parameters.insert(function.id(), object);
         Some(object)
     }
@@ -679,6 +752,7 @@ impl<'t, 'c> Reader<'t, 'c> {
                 Some(object) => object,
                 None => self.object_of(parameter, name, None),
             };
+            self.objects[object].parameter = true;
             if let Typed::Object(framework) = typed {
                 self.objects[object].made = Some(framework);
             } else if index == 0 && self.plugins.contains(&function.id()) {
@@ -751,18 +825,190 @@ impl<'t, 'c> Reader<'t, 'c> {
                     self.assign(name, value);
                 }
             }
+            "export_statement" => {
+                if node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "program")
+                {
+                    self.exported(node);
+                }
+            }
             "assignment_expression" => {
+                self.export_assignment(node);
                 let left = node.child_by_field_name("left");
                 let right = node.child_by_field_name("right");
                 if let (Some(left), Some(right)) = (left, right)
                     && left.kind() == "identifier"
                 {
-                    let value = self.eval(right, 0);
+                    // A name that is bound again is not followed to a file.
+                    let value = match self.eval(right, 0) {
+                        Value::Imported(_) => Value::Unexplained,
+                        value => value,
+                    };
                     self.assign(self.text(left), value);
                 }
             }
             "call_expression" => self.call(node),
             _ => {}
+        }
+    }
+
+    // Exports.
+
+    fn exported_value(&mut self, node: Node<'t>) -> Value {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier" => {
+                self.lookup(self.text(node)).unwrap_or(Value::Unexplained)
+            }
+            _ => self.eval(node, 0),
+        }
+    }
+
+    fn export(&mut self, name: &'c str, node: Node<'t>) {
+        let value = self.exported_value(node);
+        self.exports.push((name, value));
+    }
+
+    /// The names of an `export` statement. A re-export is not followed.
+    fn exported(&mut self, statement: Node<'t>) {
+        if statement.child_by_field_name("source").is_some() {
+            return;
+        }
+        let mut cursor = statement.walk();
+        let default = statement
+            .children(&mut cursor)
+            .any(|child| matches!(child.kind(), "default" | "="));
+        if let Some(declaration) = statement.child_by_field_name("declaration") {
+            match declaration.kind() {
+                "function_declaration" | "generator_function_declaration" => {
+                    let name = declaration
+                        .child_by_field_name("name")
+                        .map(|name| self.text(name));
+                    if let Some(name) = if default { Some("default") } else { name } {
+                        let value = self.function(declaration);
+                        self.exports.push((name, value));
+                    }
+                }
+                "lexical_declaration" | "variable_declaration" => {
+                    for declarator in parts(declaration) {
+                        if let Some(name) = declarator
+                            .child_by_field_name("name")
+                            .filter(|name| name.kind() == "identifier")
+                        {
+                            self.export(self.text(name), name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(value) = statement.child_by_field_name("value") {
+            self.export("default", value);
+        } else if default {
+            // `export = x`.
+            if let Some(&value) = parts(statement).first() {
+                self.export("default", value);
+            }
+        } else {
+            for clause in parts(statement) {
+                if clause.kind() != "export_clause" {
+                    continue;
+                }
+                for specifier in parts(clause) {
+                    let Some(name) = specifier.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let alias = specifier.child_by_field_name("alias").unwrap_or(name);
+                    self.export(self.text(alias), name);
+                }
+            }
+        }
+    }
+
+    /// `module.exports = x`, `module.exports.a = x` and `exports.a = x` as a
+    /// statement of the file.
+    fn export_assignment(&mut self, node: Node<'t>) {
+        let mut above = node.parent();
+        while let Some(outer) = above.filter(|outer| outer.kind() == "assignment_expression") {
+            above = outer.parent();
+        }
+        let top = above
+            .filter(|statement| statement.kind() == "expression_statement")
+            .and_then(|statement| statement.parent())
+            .is_some_and(|parent| parent.kind() == "program");
+        if !top {
+            return;
+        }
+        let Some(left) = node
+            .child_by_field_name("left")
+            .filter(|left| left.kind() == "member_expression")
+        else {
+            return;
+        };
+        let (Some(object), Some(property), Some(mut right)) = (
+            left.child_by_field_name("object"),
+            left.child_by_field_name("property"),
+            node.child_by_field_name("right"),
+        ) else {
+            return;
+        };
+        while right.kind() == "assignment_expression" {
+            let Some(inner) = right.child_by_field_name("right") else {
+                return;
+            };
+            right = inner;
+        }
+        let (object, property) = (self.text(object), self.text(property));
+        if (object, property) == ("module", "exports") {
+            if right.kind() != "object" {
+                self.export("default", right);
+            } else if let Some(members) = self.members(right) {
+                for (name, value) in members {
+                    self.export(name, value);
+                }
+            }
+        } else if matches!(object, "exports" | "module.exports") {
+            self.export(property, right);
+        }
+    }
+
+    // Mounts of other files.
+
+    /// What `node` imports from a file of the project, when it is used as a
+    /// router or a plugin.
+    fn imported_item(&mut self, node: Node<'t>) -> Option<usize> {
+        let node = unwrapped(node);
+        let named = match node.kind() {
+            "identifier" | "member_expression" => true,
+            "call_expression" => node
+                .child_by_field_name("function")
+                .is_some_and(|function| self.text(function) == "require"),
+            _ => false,
+        };
+        if !named {
+            return None;
+        }
+        match self.eval(node, 0) {
+            Value::Imported(import) => Some(import),
+            _ => None,
+        }
+    }
+
+    /// Also `import("./x")`, which `register` takes.
+    fn imported_plugin(&mut self, node: Node<'t>) -> Option<usize> {
+        let import = node.kind() == "call_expression"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|function| function.kind() == "import");
+        if !import {
+            return self.imported_item(node);
+        }
+        let module = call_arguments(node)
+            .first()
+            .and_then(|argument| self.literal(*argument))
+            .filter(|module| is_local(module))?;
+        match self.imported(module, None) {
+            Value::Imported(import) => Some(import),
+            _ => None,
         }
     }
 
@@ -774,7 +1020,9 @@ impl<'t, 'c> Reader<'t, 'c> {
                 let name = self.text(node);
                 match self.lookup(name) {
                     Some(Value::Object(object)) => Some((object, name)),
-                    Some(Value::Unexplained) | None => Some((self.free_object(name), name)),
+                    Some(Value::Unexplained | Value::Imported(_)) | None => {
+                        Some((self.free_object(name), name))
+                    }
                     _ => None,
                 }
             }
@@ -817,6 +1065,7 @@ impl<'t, 'c> Reader<'t, 'c> {
     fn used(&mut self, object: Node<'t>, call: Node<'t>) {
         let arguments = call_arguments(call);
         let mut routers = Vec::new();
+        let mut imported = Vec::new();
         for &argument in &arguments {
             let items = match argument.kind() {
                 "array" => parts(argument),
@@ -828,13 +1077,15 @@ impl<'t, 'c> Reader<'t, 'c> {
                     && self.objects[router].made == Some(Framework::Express)
                 {
                     routers.push((item.id(), router));
+                } else if let Some(import) = self.imported_item(item) {
+                    imported.push((item.id(), import));
                 }
             }
         }
         let Some(&first) = arguments.first() else {
             return;
         };
-        if routers.is_empty() {
+        if routers.is_empty() && imported.is_empty() {
             return;
         }
         // Without a path: the router alone, or routers and functions written in
@@ -854,6 +1105,28 @@ impl<'t, 'c> Reader<'t, 'c> {
                 .map_or(Parent::Unknown, |(parent, _)| Parent::Object(parent)),
             _ => Parent::Nameless,
         };
+        // `this.router` can be a router that is mounted elsewhere.
+        let above = match parent {
+            Parent::Nameless if !self.names_an_app(object) => Parent::Unknown,
+            parent => parent,
+        };
+        for &(node, import) in &imported {
+            let prefix = if arguments.len() == 1
+                || node == first.id()
+                || routers.iter().any(|(node, _)| *node == first.id())
+                || function_value(first).is_some()
+            {
+                Some(String::new())
+            } else {
+                self.literal(first).map(str::to_string)
+            };
+            self.links.push(Link {
+                parent: above,
+                register: false,
+                import,
+                prefix,
+            });
+        }
         for (_, router) in routers {
             self.objects[router].mounts.push(Mount {
                 parent,
@@ -863,11 +1136,36 @@ impl<'t, 'c> Reader<'t, 'c> {
         }
     }
 
+    /// Whether the last name of `node` is that of an app.
+    fn names_an_app(&self, node: Node<'_>) -> bool {
+        let written = self.text(node);
+        let last = written.rsplit('.').next().unwrap_or(written);
+        APP_NAMES.contains(&last)
+    }
+
     fn registered(&mut self, object: Node<'t>, call: Node<'t>) {
         let arguments = call_arguments(call);
         let Some(&plugin) = arguments.first() else {
             return;
         };
+        if let Some(import) = self.imported_plugin(plugin) {
+            let parent = match self.target(object, 0) {
+                Some((parent, _)) => Parent::Object(parent),
+                None => Parent::Nameless,
+            };
+            let prefix = match (parent, arguments.get(1)) {
+                (Parent::Object(_), None) => Some(String::new()),
+                (Parent::Object(_), Some(&options)) => self.register_prefix(options),
+                _ => None,
+            };
+            self.links.push(Link {
+                parent,
+                register: true,
+                import,
+                prefix,
+            });
+            return;
+        }
         let function = match function_value(plugin) {
             Some(written) => Some(written),
             None => match self.eval(plugin, 0) {
@@ -1239,12 +1537,148 @@ impl<'t, 'c> Reader<'t, 'c> {
         Some(mounted.unwrap_or_default())
     }
 
-    fn rows(mut self) -> Vec<ExtractedRoute> {
+    /// The name under which `value` leaves the file, when there is one such
+    /// export only.
+    fn export_name(&self, value: Value) -> Option<&'c str> {
+        let mut names = self.exports.iter().filter(|(_, other)| *other == value);
+        let (name, _) = names.next()?;
+        let twice = names.next().is_some()
+            || self
+                .exports
+                .iter()
+                .filter(|(other, _)| other == name)
+                .count()
+                > 1;
+        (!twice).then_some(*name)
+    }
+
+    /// The top of an object that this file mounts nowhere.
+    fn unmounted(&self, object: usize) -> Top<'c> {
+        let this = &self.objects[object];
+        let mut name = self.export_name(Value::Object(object));
+        // A Fastify plugin leaves the file as the function that gets it.
+        if name.is_none() && this.made != Some(Framework::Express) {
+            name = self
+                .first_parameters
+                .iter()
+                .filter(|(_, first)| **first == object)
+                .find_map(|(function, _)| self.export_name(Value::Function(*function)));
+        }
+        if name.is_some() {
+            return Some((name, String::new()));
+        }
+        let app = !this.router
+            && (this.parameter
+                || (this.made.is_some() && !this.only_typed)
+                || APP_NAMES.contains(&this.name));
+        app.then(|| (None, String::new()))
+    }
+
+    /// Follows the mounts of this file upwards, by the rules of `prefix`.
+    fn top(
+        &self,
+        object: usize,
+        frameworks: &mut HashMap<usize, Option<Framework>>,
+        known: &mut HashMap<usize, Top<'c>>,
+        depth: usize,
+    ) -> Top<'c> {
+        if let Some(top) = known.get(&object) {
+            return top.clone();
+        }
+        if depth > MAX_CHAIN {
+            return None;
+        }
+        // Stands while the parents are read, so a circle ends.
+        known.insert(object, None);
+        let top = self.read_top(object, frameworks, known, depth);
+        known.insert(object, top.clone());
+        top
+    }
+
+    fn read_top(
+        &self,
+        object: usize,
+        frameworks: &mut HashMap<usize, Option<Framework>>,
+        known: &mut HashMap<usize, Top<'c>>,
+        depth: usize,
+    ) -> Top<'c> {
+        let fastify = self.framework(object, frameworks, 0) == Some(Framework::Fastify);
+        let mut mounted: Top<'c> = None;
+        for mount in &self.objects[object].mounts {
+            if mount.register != fastify {
+                continue;
+            }
+            let (router, front) = match mount.parent {
+                Parent::Object(parent) => {
+                    if mount.register
+                        && self.framework(parent, frameworks, 0) != Some(Framework::Fastify)
+                    {
+                        continue;
+                    }
+                    self.top(parent, frameworks, known, depth + 1)?
+                }
+                Parent::Nameless => (None, String::new()),
+                Parent::Unknown => return None,
+            };
+            let here = (router, join_prefix(&front, mount.prefix.as_deref()?));
+            if mounted.as_ref().is_some_and(|other| *other != here) {
+                return None;
+            }
+            mounted = Some(here);
+        }
+        mounted.or_else(|| self.unmounted(object))
+    }
+
+    /// The mounts of what is imported.
+    fn linked_mounts(
+        &self,
+        frameworks: &mut HashMap<usize, Option<Framework>>,
+        tops: &mut HashMap<usize, Top<'c>>,
+    ) -> Vec<LinkedMount> {
+        let mut mounts = Vec::new();
+        for link in &self.links {
+            let top = match link.parent {
+                Parent::Object(parent) => {
+                    // Express has no `register`, and Fastify's `use` is for
+                    // middleware.
+                    let other = if link.register {
+                        self.objects[parent].made == Some(Framework::Express)
+                    } else {
+                        self.framework(parent, frameworks, 0) == Some(Framework::Fastify)
+                    };
+                    if other {
+                        continue;
+                    }
+                    self.top(parent, frameworks, tops, 0)
+                }
+                Parent::Nameless => Some((None, String::new())),
+                Parent::Unknown => None,
+            };
+            let (parent, prefix) = match (top, &link.prefix) {
+                (Some((router, front)), Some(prefix)) => {
+                    (router, Some(join_prefix(&front, prefix)))
+                }
+                _ => (None, None),
+            };
+            let import = self.imports[link.import];
+            mounts.push(LinkedMount {
+                parent: parent.map(str::to_string),
+                module: import.module.to_string(),
+                name: import.name.unwrap_or("default").to_string(),
+                prefix,
+                replaces: false,
+            });
+        }
+        mounts
+    }
+
+    fn read(mut self) -> FileRoutes {
         let mut pending = std::mem::take(&mut self.pending);
         // A chain is visited from its last call.
         pending.sort_by_key(|route| route.at);
         let mut frameworks = HashMap::new();
         let mut prefixes = HashMap::new();
+        let mut tops = HashMap::new();
         let mut routes = Vec::new();
         for route in pending {
             let Some(framework) = self.framework(route.object, &mut frameworks, 0) else {
@@ -1258,9 +1692,12 @@ impl<'t, 'c> Reader<'t, 'c> {
                 (Framework::Fastify, Some(None)) => continue,
                 _ => route.handler,
             };
-            let mount_prefix = self
-                .prefix(route.object, &mut frameworks, &mut prefixes, 0)
-                .filter(|prefix| !prefix.is_empty());
+            let in_file = self.prefix(route.object, &mut frameworks, &mut prefixes, 0);
+            let router = in_file.as_ref().and_then(|in_file| {
+                let (router, prefix) = self.top(route.object, &mut frameworks, &mut tops, 0)?;
+                router.filter(|_| prefix == *in_file).map(str::to_string)
+            });
+            let mount_prefix = in_file.filter(|prefix| !prefix.is_empty());
             let label = match framework {
                 Framework::Express => "express",
                 Framework::Fastify => "fastify",
@@ -1300,11 +1737,13 @@ impl<'t, 'c> Reader<'t, 'c> {
                         consumers: None,
                         router_calls: Vec::new(),
                         arguments: route.arguments.clone(),
+                        router: router.clone(),
                     });
                 }
             }
         }
-        routes
+        let mounts = self.linked_mounts(&mut frameworks, &mut tops);
+        FileRoutes { routes, mounts }
     }
 }
 
@@ -1635,5 +2074,135 @@ mod tests {
                 "GET /n|/next h fastify",
             ]
         );
+    }
+
+    /// `parent|module|name|prefix` of each mount.
+    fn mounts(content: &str) -> Vec<String> {
+        let mut found: Vec<String> = extract_file_routes(Path::new("a.ts"), content, &[])
+            .unwrap()
+            .mounts
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}|{}|{}|{}",
+                    m.parent.as_deref().unwrap_or("-"),
+                    m.module,
+                    m.name,
+                    m.prefix.as_deref().unwrap_or("?")
+                )
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// The `router` of each route.
+    fn routers(content: &str) -> Vec<Option<String>> {
+        extract_routes(Path::new("a.ts"), content, &[])
+            .unwrap()
+            .into_iter()
+            .map(|route| route.router)
+            .collect()
+    }
+
+    #[test]
+    fn mounts_of_imported_routers() {
+        let head = "const express = require('express');\nconst app = express();\n";
+        for (written, expected) in [
+            (
+                "const o = require('./o'); app.use('/o', o);",
+                "-|./o|default|/o",
+            ),
+            ("import o from './o'; app.use('/o', o);", "-|./o|default|/o"),
+            (
+                "import * as o from './o'; app.use('/o', o.router);",
+                "-|./o|router|/o",
+            ),
+            (
+                "import { orders as r } from './o'; app.use(r);",
+                "-|./o|orders|",
+            ),
+            ("app.use('/o', require('./o'));", "-|./o|default|/o"),
+            (
+                "const { orders } = require('./o'); app.use('/o', auth, orders);",
+                "-|./o|orders|/o",
+            ),
+            ("import o from './o'; app.use(base, o);", "-|./o|default|?"),
+            (
+                "import o from './o'; const api = express.Router(); api.use('/o', o); \
+                 app.use('/api', api);",
+                "-|./o|default|/api/o",
+            ),
+            (
+                "import o from './o'; export const api = express.Router(); api.use('/o', o);",
+                "api|./o|default|/o",
+            ),
+            (
+                "import o from './o'; const api = express.Router(); api.use('/o', o);",
+                "-|./o|default|?",
+            ),
+            (
+                "import o from './o'; const api = makeRouter(); api.use('/o', o);",
+                "-|./o|default|?",
+            ),
+        ] {
+            assert_eq!(mounts(&format!("{head}{written}")), [expected], "{written}");
+        }
+        for written in [
+            "const o = require('cors'); app.use(o);",
+            "import o from './o'; function f(o) { app.use('/o', o); }",
+            "let o = require('./o'); o = other; app.use('/o', o);",
+        ] {
+            assert_eq!(mounts(&format!("{head}{written}")), [""; 0], "{written}");
+        }
+        let fastify = "const app = require('fastify')();\n";
+        for (written, expected) in [
+            (
+                "app.register(require('./o'), { prefix: '/o' });",
+                "-|./o|default|/o",
+            ),
+            (
+                "app.register(import('./o'), { prefix: '/o' });",
+                "-|./o|default|/o",
+            ),
+            ("app.register(require('./o'), options);", "-|./o|default|?"),
+        ] {
+            assert_eq!(
+                mounts(&format!("{fastify}{written}")),
+                [expected],
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_name_under_which_a_router_leaves_its_file() {
+        let head = "const router = require('express').Router();\nrouter.get('/a', h);\n";
+        for (written, name) in [
+            ("module.exports = router;", Some("default")),
+            ("exports = module.exports = router;", Some("default")),
+            ("export default router;", Some("default")),
+            ("export { router as orders };", Some("orders")),
+            ("module.exports = { orders: router };", Some("orders")),
+            ("exports.orders = router;", Some("orders")),
+            ("module.exports.orders = router;", Some("orders")),
+            ("", None),
+            ("module.exports = router; exports.again = router;", None),
+            ("module.exports = router; module.exports = other;", None),
+            ("app.use('/x', router); module.exports = router;", None),
+        ] {
+            let expected = [name.map(str::to_string)];
+            assert_eq!(routers(&format!("{head}{written}")), expected, "{written}");
+        }
+        let exported = "export const orders = express.Router(); orders.get('/a', h);";
+        let exported = format!("import express from 'express';\n{exported}");
+        assert_eq!(routers(&exported), [Some("orders".to_string())]);
+        for written in [
+            "module.exports = async function (fastify) { fastify.get('/a', h); };",
+            "export default async function plugin(fastify) { fastify.get('/a', h); }",
+            "async function plugin(fastify) { fastify.get('/a', h); } module.exports = plugin;",
+        ] {
+            assert_eq!(routers(written), [Some("default".to_string())], "{written}");
+        }
     }
 }

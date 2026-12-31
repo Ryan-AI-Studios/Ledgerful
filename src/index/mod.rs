@@ -45,6 +45,7 @@ pub(crate) mod reorder;
 /// Shared call-graph callee resolution (full + incremental paths).
 pub mod resolve;
 pub(crate) mod route_identity;
+mod route_prefixes;
 pub mod routes;
 pub mod rows;
 pub mod runtime_usage;

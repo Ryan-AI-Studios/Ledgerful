@@ -2,10 +2,10 @@
 //! missing for a form that `docs/Features.md` does not list, but it is never
 //! wrong, so whatever cannot be told gives no row or no prefix.
 
-use crate::index::routes::ExtractedRoute;
+use crate::index::routes::{ExtractedRoute, FileRoutes, LinkedMount};
 use crate::index::symbols::Symbol;
 use miette::{IntoDiagnostic, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::{Node, Parser};
 
 /// Names that count although the file does not say what they are.
@@ -25,7 +25,12 @@ const FASTAPI_CALLS: &[&str] = &[
 /// A longer chain of routers gets no prefix.
 const MAX_ROUTER_CHAIN: usize = 32;
 
-pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<ExtractedRoute>> {
+pub fn extract_routes(content: &str, symbols: &[Symbol]) -> Result<Vec<ExtractedRoute>> {
+    Ok(extract_file_routes(content, symbols)?.routes)
+}
+
+/// The routes of a file and what it mounts from other files.
+pub fn extract_file_routes(content: &str, _symbols: &[Symbol]) -> Result<FileRoutes> {
     let mut parser = Parser::new();
     let language = tree_sitter_python::LANGUAGE;
     parser.set_language(&language.into()).into_diagnostic()?;
@@ -49,11 +54,13 @@ pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<Extracte
     facts.note_loose_registrations();
 
     let mut prefixes = HashMap::new();
+    let mut tops = HashMap::new();
     let mut routes = Vec::new();
     for definition in decorated {
-        facts.rows(definition, content, &mut prefixes, &mut routes);
+        facts.rows(definition, content, &mut prefixes, &mut tops, &mut routes);
     }
-    Ok(routes)
+    let mounts = facts.mounts(&mut tops);
+    Ok(FileRoutes { routes, mounts })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +113,33 @@ struct Making {
     from: usize,
     /// The end of the function for a parameter, else `usize::MAX`.
     until: usize,
+    /// Outside every function and class, so another file can import it.
+    module_level: bool,
 }
+
+/// What a name that is imported stands for.
+enum Import<'c> {
+    /// `from module import name`.
+    Name { module: &'c str, name: &'c str },
+    /// `import module`.
+    Module(&'c str),
+}
+
+/// A `register_blueprint` or `include_router` of what another file can hold.
+struct Link<'c> {
+    parent: Option<&'c str>,
+    child: &'c str,
+    /// `router` of `orders.router`.
+    attribute: Option<&'c str>,
+    blueprint: bool,
+    prefix: Given,
+    /// Registered by a loop over a list.
+    looped: bool,
+}
+
+/// The outermost router above an object, when another file can import it, and
+/// the prefix from there down, the object's own included. `None`: cannot be told.
+type Top<'c> = Option<(Option<&'c str>, String)>;
 
 /// A `register_blueprint` or `include_router` of a name.
 struct Registration<'c> {
@@ -213,6 +246,44 @@ fn literal<'c>(node: Node, content: &'c str) -> Option<&'c str> {
     (raw || !value.contains('\\')).then_some(value)
 }
 
+/// A name, or `name.attribute` of two names.
+fn named<'c>(node: Node, content: &'c str) -> Option<(&'c str, Option<&'c str>)> {
+    match node.kind() {
+        "identifier" => Some((text(node, content), None)),
+        "attribute" => {
+            let object = node
+                .child_by_field_name("object")
+                .filter(|object| object.kind() == "identifier")?;
+            let attribute = node.child_by_field_name("attribute")?;
+            Some((text(object, content), Some(text(attribute, content))))
+        }
+        _ => None,
+    }
+}
+
+/// The items of the list that a loop around `call` goes over, when `child` is
+/// the loop variable.
+fn loop_elements<'t>(call: Node<'t>, child: Node<'t>, content: &str) -> Option<Vec<Node<'t>>> {
+    if child.kind() != "identifier" {
+        return None;
+    }
+    let mut above = call.parent();
+    while let Some(node) = above {
+        if node.kind() == "for_statement"
+            && let Some(left) = node.child_by_field_name("left")
+            && text(left, content) == text(child, content)
+        {
+            let right = node
+                .child_by_field_name("right")
+                .filter(|right| matches!(right.kind(), "list" | "tuple"))?;
+            let mut cursor = right.walk();
+            return Some(right.named_children(&mut cursor).collect());
+        }
+        above = node.parent();
+    }
+    None
+}
+
 /// The methods of a `route` or `api_route` call, `None` when they cannot be told.
 fn listed_methods(arguments: &Arguments, content: &str) -> Option<Vec<String>> {
     let Some(value) = arguments.keyword("methods") else {
@@ -244,12 +315,57 @@ struct Facts<'c> {
     /// (or router) of the file.
     loose_blueprint: bool,
     loose_router: bool,
+    /// How often each name is bound anywhere in the file.
+    bound: HashMap<&'c str, usize>,
+    /// The names that an assignment or a loop binds to something else than an
+    /// app or a router.
+    assigned: HashSet<&'c str>,
+    imports: HashMap<&'c str, Import<'c>>,
+    links: Vec<Link<'c>>,
 }
 
 impl<'c> Facts<'c> {
+    fn bind(&mut self, name: &'c str) {
+        *self.bound.entry(name).or_default() += 1;
+    }
+
+    /// The names that the statement `node` imports.
+    fn imported(&mut self, node: Node, content: &'c str) {
+        let from = node
+            .child_by_field_name("module_name")
+            .map(|module| text(module, content));
+        let mut cursor = node.walk();
+        for child in node.children_by_field_name("name", &mut cursor) {
+            let (name, alias) = if child.kind() == "aliased_import" {
+                match child.child_by_field_name("name") {
+                    Some(name) => (name, child.child_by_field_name("alias")),
+                    None => continue,
+                }
+            } else {
+                (child, None)
+            };
+            let name = text(name, content);
+            let alias = alias.map(|alias| text(alias, content));
+            let (local, import) = match from {
+                Some(module) => (alias.unwrap_or(name), Import::Name { module, name }),
+                // `import a.b` binds `a`.
+                None => match alias {
+                    Some(alias) => (alias, Import::Module(name)),
+                    None => {
+                        let first = name.split('.').next().unwrap_or(name);
+                        (first, Import::Module(first))
+                    }
+                },
+            };
+            self.bind(local);
+            self.imports.insert(local, import);
+        }
+    }
+
     fn note(&mut self, node: Node, content: &'c str) {
         match node.kind() {
             "import_statement" => {
+                self.imported(node, content);
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
                     let module = child.child_by_field_name("name").unwrap_or(child);
@@ -257,6 +373,7 @@ impl<'c> Facts<'c> {
                 }
             }
             "import_from_statement" => {
+                self.imported(node, content);
                 if let Some(module) = node.child_by_field_name("module_name") {
                     self.import(text(module, content));
                 }
@@ -267,7 +384,32 @@ impl<'c> Facts<'c> {
                     self.rebind(left, content);
                 }
             }
-            "function_definition" => self.parameters(node, content),
+            "function_definition" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.bind(text(name, content));
+                }
+                self.parameters(node, content);
+            }
+            "class_definition" | "named_expression" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.bind(text(name, content));
+                }
+            }
+            "augmented_assignment" => {
+                if let Some(left) = node
+                    .child_by_field_name("left")
+                    .filter(|left| left.kind() == "identifier")
+                {
+                    self.bind(text(left, content));
+                }
+            }
+            "as_pattern" => {
+                if let Some(target) = node.child_by_field_name("alias")
+                    && let Some(name) = target.named_child(0).filter(|n| n.kind() == "identifier")
+                {
+                    self.bind(text(name, content));
+                }
+            }
             "call" => self.registration(node, content),
             _ => {}
         }
@@ -291,7 +433,12 @@ impl<'c> Facts<'c> {
         let mut cursor = left.walk();
         while let Some(target) = targets.pop() {
             match target.kind() {
-                "identifier" => self.object(text(target, content)).rebound = true,
+                "identifier" => {
+                    let name = text(target, content);
+                    self.bind(name);
+                    self.assigned.insert(name);
+                    self.object(name).rebound = true;
+                }
                 "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
                     targets.extend(target.named_children(&mut cursor));
                 }
@@ -338,11 +485,20 @@ impl<'c> Facts<'c> {
             }),
             None => Given::Absent,
         };
-        self.object(text(left, content)).makings.push(Making {
+        let mut above = node.parent();
+        let mut module_level = true;
+        while let Some(outer) = above {
+            module_level &= !matches!(outer.kind(), "function_definition" | "class_definition");
+            above = outer.parent();
+        }
+        let name = text(left, content);
+        self.bind(name);
+        self.object(name).makings.push(Making {
             kind,
             prefix,
             from: node.start_byte(),
             until: usize::MAX,
+            module_level,
         });
     }
 
@@ -358,11 +514,13 @@ impl<'c> Facts<'c> {
                     parameter.child_by_field_name("name")
                 }
                 "typed_parameter" => parameter.named_child(0),
+                "list_splat_pattern" | "dictionary_splat_pattern" => parameter.named_child(0),
                 _ => None,
             };
             let Some(name) = name.filter(|name| name.kind() == "identifier") else {
                 continue;
             };
+            self.bind(text(name, content));
             let kind = parameter
                 .child_by_field_name("type")
                 .and_then(|annotation| Kind::of(text(annotation, content)));
@@ -374,6 +532,7 @@ impl<'c> Facts<'c> {
                     prefix: Given::Unknown,
                     from: function.start_byte(),
                     until: function.end_byte(),
+                    module_level: false,
                 });
             }
         }
@@ -400,13 +559,29 @@ impl<'c> Facts<'c> {
         let Some(arguments) = Arguments::of(call, content) else {
             return;
         };
-        let Some(child) = arguments
-            .first
-            .or_else(|| arguments.keyword(child_keyword))
-            .filter(|child| child.kind() == "identifier")
-        else {
+        let Some(child) = arguments.first.or_else(|| arguments.keyword(child_keyword)) else {
             return;
         };
+        let parent = (object.kind() == "identifier").then(|| text(object, content));
+        let given = arguments.prefix(prefix_keyword, content);
+        let looped = loop_elements(call, child, content);
+        let children = looped.clone().unwrap_or_else(|| vec![child]);
+        for element in children {
+            let Some((name, attribute)) = named(element, content) else {
+                continue;
+            };
+            self.links.push(Link {
+                parent,
+                child: name,
+                attribute,
+                blueprint,
+                prefix: given.clone(),
+                looped: looped.is_some(),
+            });
+        }
+        if child.kind() != "identifier" {
+            return;
+        }
         let registration = Registration {
             parent: (object.kind() == "identifier").then(|| text(object, content)),
             blueprint,
@@ -551,12 +726,151 @@ impl<'c> Facts<'c> {
         Some(mounted.unwrap_or_else(|| own.to_string()))
     }
 
+    /// Follows the registrations of `name` in this file upwards. `wanted` is the
+    /// kind of router that the chain is made of.
+    fn top(
+        &self,
+        name: &'c str,
+        wanted: Kind,
+        known: &mut HashMap<&'c str, Top<'c>>,
+        depth: usize,
+    ) -> Top<'c> {
+        if let Some(top) = known.get(name) {
+            return top.clone();
+        }
+        if depth > MAX_ROUTER_CHAIN {
+            return None;
+        }
+        // Stands while the parents are read, so a circle ends.
+        known.insert(name, None);
+        let top = self.read_top(name, wanted, known, depth);
+        known.insert(name, top.clone());
+        top
+    }
+
+    fn read_top(
+        &self,
+        name: &'c str,
+        wanted: Kind,
+        known: &mut HashMap<&'c str, Top<'c>>,
+        depth: usize,
+    ) -> Top<'c> {
+        let app = Some((None, String::new()));
+        let object = self.objects.get(name);
+        let Some((object, first)) = object.and_then(|o| o.makings.first().map(|first| (o, first)))
+        else {
+            // Not made here: an app or a parameter, unless another file made it.
+            let elsewhere = self.imports.contains_key(name) || self.assigned.contains(name);
+            return app.filter(|_| name == "app" || !elsewhere);
+        };
+        let is_app = |m: &Making| matches!(m.kind, Kind::Flask | Kind::FastApi);
+        if object.makings.iter().all(is_app) {
+            return app;
+        }
+        let differs = |m: &Making| m.kind != wanted || m.prefix != first.prefix;
+        if object.rebound || object.makings.iter().any(differs) {
+            return None;
+        }
+        let own = match &first.prefix {
+            Given::Absent => "",
+            Given::Literal(prefix) => prefix,
+            Given::Unknown => return None,
+        };
+        let blueprint = wanted == Kind::Blueprint;
+        if (blueprint && self.loose_blueprint) || (!blueprint && self.loose_router) {
+            return None;
+        }
+        let mut mounted: Top<'c> = None;
+        for registration in object
+            .registered
+            .iter()
+            .filter(|registration| registration.blueprint == blueprint)
+        {
+            let here = if blueprint {
+                let nested = registration
+                    .parent
+                    .and_then(|parent| self.objects.get(parent))
+                    .is_some_and(|parent| parent.makings.iter().any(|m| m.kind == wanted));
+                if nested {
+                    return None;
+                }
+                match &registration.prefix {
+                    Given::Absent => (None, own.to_string()),
+                    Given::Literal(prefix) => (None, prefix.clone()),
+                    Given::Unknown => return None,
+                }
+            } else {
+                let (router, front) = self.top(registration.parent?, wanted, known, depth + 1)?;
+                match &registration.prefix {
+                    Given::Absent => (router, format!("{front}{own}")),
+                    Given::Literal(prefix) => (router, format!("{front}{prefix}{own}")),
+                    Given::Unknown => return None,
+                }
+            };
+            if mounted.as_ref().is_some_and(|other| *other != here) {
+                return None;
+            }
+            mounted = Some(here);
+        }
+        if mounted.is_some() {
+            return mounted;
+        }
+        // Only a variable of the module that is bound once can be imported.
+        let exported =
+            object.makings.iter().all(|m| m.module_level) && self.bound.get(name) == Some(&1);
+        Some((exported.then_some(name), own.to_string()))
+    }
+
+    /// The mounts of routers that are imported.
+    fn mounts(&self, known: &mut HashMap<&'c str, Top<'c>>) -> Vec<LinkedMount> {
+        let mut mounts = Vec::new();
+        for link in &self.links {
+            // A name that is bound twice can stand for something else.
+            if self.bound.get(link.child) != Some(&1) {
+                continue;
+            }
+            let (module, name) = match (self.imports.get(link.child), link.attribute) {
+                (Some(Import::Name { module, name }), None) => (*module, name.to_string()),
+                (Some(Import::Name { module, name }), Some(attribute)) => {
+                    (*module, format!("{name}.{attribute}"))
+                }
+                (Some(Import::Module(module)), Some(attribute)) => (*module, attribute.to_string()),
+                _ => continue,
+            };
+            let wanted = if link.blueprint {
+                Kind::Blueprint
+            } else {
+                Kind::Router
+            };
+            let top = link
+                .parent
+                .filter(|_| !link.looped)
+                .and_then(|parent| self.top(parent, wanted, known, 0));
+            let (parent, prefix, replaces) = match (top, &link.prefix) {
+                (Some((router, front)), Given::Absent) => (router, Some(front), false),
+                (Some((router, front)), Given::Literal(prefix)) => {
+                    (router, Some(format!("{front}{prefix}")), link.blueprint)
+                }
+                _ => (None, None, false),
+            };
+            mounts.push(LinkedMount {
+                parent: parent.map(str::to_string),
+                module: module.to_string(),
+                name,
+                prefix,
+                replaces,
+            });
+        }
+        mounts
+    }
+
     /// The routes that the decorators of one definition register.
     fn rows(
         &self,
         definition: Node,
         content: &'c str,
         known: &mut HashMap<&'c str, Option<String>>,
+        tops: &mut HashMap<&'c str, Top<'c>>,
         routes: &mut Vec<ExtractedRoute>,
     ) {
         let Some(function) = definition
@@ -636,9 +950,12 @@ impl<'c> Facts<'c> {
             let Some(methods) = methods else {
                 continue;
             };
-            let mount_prefix = self
-                .prefix(object, kind, known, 0)
-                .filter(|prefix| !prefix.is_empty());
+            let in_file = self.prefix(object, kind, known, 0);
+            let router = in_file.as_ref().and_then(|in_file| {
+                let (router, prefix) = self.top(object, kind, tops, 0)?;
+                router.filter(|_| prefix == *in_file).map(str::to_string)
+            });
+            let mount_prefix = in_file.filter(|prefix| !prefix.is_empty());
             let is_dynamic =
                 path.contains(open) || mount_prefix.as_ref().is_some_and(|p| p.contains(open));
             for http_method in methods {
@@ -658,6 +975,7 @@ impl<'c> Facts<'c> {
                     consumers: None,
                     arguments: registered.clone(),
                     router_calls: Vec::new(),
+                    router: router.clone(),
                 });
             }
         }
@@ -1045,5 +1363,110 @@ def make(router: APIRouter):
     def a(): pass
 "#;
         assert_eq!(rows(shadowed), ["GET /a a fastapi"]);
+    }
+
+    /// `parent|module|name|prefix|replaces` of each mount.
+    fn mounts(content: &str) -> Vec<String> {
+        let mut found: Vec<String> = extract_file_routes(content, &[])
+            .unwrap()
+            .mounts
+            .iter()
+            .map(|m| {
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    m.parent.as_deref().unwrap_or("-"),
+                    m.module,
+                    m.name,
+                    m.prefix.as_deref().unwrap_or("?"),
+                    m.replaces
+                )
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// The `router` of each route.
+    fn routers(content: &str) -> Vec<Option<String>> {
+        extract_routes(content, &[])
+            .unwrap()
+            .into_iter()
+            .map(|route| route.router)
+            .collect()
+    }
+
+    #[test]
+    fn mounts_of_imported_routers() {
+        let head = "from fastapi import FastAPI, APIRouter\napp = FastAPI()\n";
+        for (written, expected) in [
+            (
+                "from routes.orders import router as r\napp.include_router(r, prefix='/o')",
+                "-|routes.orders|router|/o|false",
+            ),
+            (
+                "from routes import orders\napp.include_router(orders.router)",
+                "-|routes|orders.router||false",
+            ),
+            (
+                "import routes.orders as o\napp.include_router(o.router, prefix='/o')",
+                "-|routes.orders|router|/o|false",
+            ),
+            (
+                "from .orders import router\napi = APIRouter(prefix='/v1')\n\
+                 api.include_router(router, prefix='/o')",
+                "api|.orders|router|/v1/o|false",
+            ),
+            (
+                "from .orders import router\napi = APIRouter(prefix='/v1')\n\
+                 app.include_router(api, prefix='/api')\napi.include_router(router)",
+                "-|.orders|router|/api/v1|false",
+            ),
+            (
+                "from .orders import router\napp.include_router(router, prefix=P)",
+                "-|.orders|router|?|false",
+            ),
+            (
+                "from .a import x\nfor r in [x.router]:\n    app.include_router(r)",
+                "-|.a|x.router|?|false",
+            ),
+        ] {
+            assert_eq!(mounts(&format!("{head}{written}")), [expected], "{written}");
+        }
+        for written in [
+            "app.include_router(router)",
+            "from a import router\nrouter = APIRouter()\napp.include_router(router)",
+            "from a import r\ndef f(r):\n    app.include_router(r)",
+            "from a import r\nfrom b import r\napp.include_router(r)",
+            "from a import r\nfor x in routers:\n    app.include_router(x)",
+        ] {
+            assert_eq!(mounts(&format!("{head}{written}")), [""; 0], "{written}");
+        }
+        let flask = "from flask import Flask\napp = Flask(__name__)\nfrom shop import bp\n";
+        assert_eq!(
+            mounts(&format!(
+                "{flask}app.register_blueprint(bp, url_prefix='/s')"
+            )),
+            ["-|shop|bp|/s|true"]
+        );
+        assert_eq!(
+            mounts(&format!("{flask}app.register_blueprint(bp)")),
+            ["-|shop|bp||false"]
+        );
+    }
+
+    #[test]
+    fn the_name_under_which_a_router_leaves_its_file() {
+        let head = "from fastapi import FastAPI, APIRouter\nrouter = APIRouter()\n\
+                    @router.get('/a')\ndef a():\n    pass\n";
+        assert_eq!(routers(head), [Some("router".to_string())]);
+        for written in [
+            "app = FastAPI()\napp.include_router(router)",
+            "router = APIRouter()",
+            "def f(router):\n    pass",
+        ] {
+            assert_eq!(routers(&format!("{head}{written}")), [None], "{written}");
+        }
+        let outer = format!("{head}api = APIRouter()\napi.include_router(router)");
+        assert_eq!(routers(&outer), [Some("api".to_string())]);
     }
 }
