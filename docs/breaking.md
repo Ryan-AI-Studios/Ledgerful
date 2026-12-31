@@ -21,12 +21,12 @@ This document tracks dependency and project-level compatibility concerns for the
 ### Routes of a range, failure output and text fixes (0888)
 
 - `scan --pr` and `review` read the symbols and callers of the range. With an index, `affectedFlows` (in `review`: `contracts`) can list routes where it listed none. With an index, the status is `incomplete` when the call graph or the symbols of a changed file cannot be read, also when a changed code file on disk is not as the head of the range holds it. The risk level of `scan --pr` is unchanged, and so is `schemaVersion`.
-- `stdout_summary` and `stderr_summary` of a verify result hold the whole stream up to 4,000 characters. A longer one keeps its first lines, its end and, when the end does not hold it, the first line that reports a failure with what follows; `... N lines left out ...` marks each cut. In a cut output, a line longer than 600 characters is cut too.
+- `stdout_summary` and `stderr_summary` of a verify result hold the whole stream up to 4,000 characters. A longer one keeps its first lines, its end and, when the end does not hold it, the first line that reports a failure with what follows; `... N lines left out ...` marks each cut. In a cut output, a line longer than 600 characters keeps its start and its end.
 - `failureDetail` (text and `verify --json`) holds `stderr:` and `stdout:` sections when both streams have text, and can have many lines. Before, it was stderr alone when stderr had text.
 - `verify --signatures --chain` and `--against-export --signatures` print the `Signature verification summary` line. `--against-export` adds a line `Compared with export ...`.
 - `hotspots explain` lists one coupling for each other file, also in `--json` (`couplings`, `couplingsAudit`).
 - The hotspots line of `session` reads `N files changed in the last 30 days (newest 50 commits at most, tests excluded, top 5)`; the number of commits is lower when `hotspots.max_commits` is.
-- `ledger search`, `ledger status` and `audit` print `+`, `~`, `*`, `!` or no icon in the UTF-8 table style, where they printed characters of a "Nerd Font". Set `LEDGERFUL_NERD_FONT=1` for those characters. The ASCII style is unchanged.
+- `ledger search`, `ledger status` and `audit` print `+`, `~`, `-`, `*`, `!` or no icon in the UTF-8 table style, where they printed characters of a "Nerd Font". Set `LEDGERFUL_NERD_FONT=1` for those characters. The ASCII style is unchanged.
 - `architecture check` as text names the first ten violations below `Violations N`.
 
 ### Gin and `net/http` routes are read from the syntax (0883)

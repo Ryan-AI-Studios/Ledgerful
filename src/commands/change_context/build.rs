@@ -733,14 +733,15 @@ pub(crate) fn build_read_set(
             if seen.insert(path.clone()) {
                 let link = links.get(&path);
                 let called = link.is_some_and(|l| l.edge.hop == 1 && l.edge.is_sure());
-                let why = match blast.outside_uses.get(&path) {
+                let outside = blast.outside_uses.get(&path);
+                let why = match outside {
                     Some(used) if !called => Some(ReadSetWhy {
                         symbol: Some(used.symbol.clone()),
                         line: used.line,
                         // Only sure uses are stored.
                         link: Some(ConfidenceClass::Resolved),
                         hop: Some(1),
-                        more: used.more,
+                        more: used.more + link.map_or(0, |link| link.more + 1),
                         ..Default::default()
                     }),
                     _ => link.map(|link| ReadSetWhy {
@@ -750,7 +751,7 @@ pub(crate) fn build_read_set(
                         link: Some(link.edge.confidence_class),
                         hop: Some(link.edge.hop),
                         written: None,
-                        more: link.more,
+                        more: link.more + outside.map_or(0, |used| used.more + 1),
                     }),
                 };
                 dependents.push(entry(path, "blast", 2, why));

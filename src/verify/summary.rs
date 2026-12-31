@@ -10,6 +10,8 @@ const TAIL_CHARS: usize = 2400;
 /// A reason that stands before the kept end, as `go test ./...` writes it.
 const REASON_CHARS: usize = 1000;
 const LINE_CHARS: usize = 600;
+/// Of a longer line, this much of its end is kept and the rest of the start.
+const LINE_END_CHARS: usize = 200;
 
 /// `output` cut to a bounded size; each cut says how many lines it left out.
 pub(crate) fn summarize(output: &str) -> String {
@@ -32,18 +34,26 @@ pub(crate) fn summarize(output: &str) -> String {
         used += sizes[tail];
     }
 
-    let mut kept: Vec<(usize, usize)> = vec![(0, head)];
-    if !lines[tail..].iter().any(|line| tells_why(line))
-        && let Some(found) = lines[head..tail].iter().position(|line| tells_why(line))
-    {
-        let start = head + found;
+    let report_end = |start: usize| {
         let mut end = start;
         let mut used = 0;
         while end < tail && used + sizes[end] <= REASON_CHARS {
             used += sizes[end];
             end += 1;
         }
-        kept.push((start, end));
+        end
+    };
+    let mut kept: Vec<(usize, usize)> = vec![(0, head)];
+    if !lines[tail..].iter().any(|line| tells_why(line)) {
+        // A report that begins in the first lines goes on behind them.
+        if let Some(start) = lines[..head].iter().rposition(|line| tells_why(line)) {
+            head = head.max(report_end(start));
+            kept[0].1 = head;
+        }
+        if let Some(found) = lines[head..tail].iter().position(|line| tells_why(line)) {
+            let start = head + found;
+            kept.push((start, report_end(start)));
+        }
     }
     kept.push((tail, lines.len()));
 
@@ -60,10 +70,13 @@ pub(crate) fn summarize(output: &str) -> String {
 }
 
 fn clip(line: &str) -> String {
-    match line.char_indices().nth(LINE_CHARS) {
-        Some((cut, _)) => format!("{}...", &line[..cut]),
-        None => line.to_string(),
+    let count = line.chars().count();
+    if count <= LINE_CHARS {
+        return line.to_string();
     }
+    let start: String = line.chars().take(LINE_CHARS - LINE_END_CHARS).collect();
+    let end: String = line.chars().skip(count - LINE_END_CHARS).collect();
+    format!("{start} ... {end}")
 }
 
 /// A line that begins the report of a failure in a runner Ledgerful plans.
@@ -75,6 +88,21 @@ fn tells_why(line: &str) -> bool {
         || (line.starts_with("● ") && !line.starts_with("● Console"))
         || line.contains("panicked at")
         || line.contains("AssertionError")
+        || is_go_compile_error(line)
+}
+
+/// `./price.go:10:2: undefined: rate`, as `go test` and `go vet` write it.
+fn is_go_compile_error(line: &str) -> bool {
+    let Some((place, _)) = line.split_once(": ") else {
+        return false;
+    };
+    let mut parts = place.rsplitn(3, ':');
+    let is_number = |part: Option<&str>| {
+        part.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    is_number(parts.next())
+        && is_number(parts.next())
+        && parts.next().is_some_and(|file| file.ends_with(".go"))
 }
 
 #[cfg(test)]
@@ -140,6 +168,29 @@ mod tests {
             passing("ok  \texample.com/pkg", 200)
         );
         assert_keeps(&go, &["a_test.go:8: got 499, want 0"]);
+
+        let build = format!(
+            "{}# example.com/shop\n./price.go:10:2: undefined: rate\n{}",
+            passing("ok  \texample.com/pkg", 100),
+            passing("ok  \texample.com/pkg", 200)
+        );
+        assert_keeps(&build, &["./price.go:10:2: undefined: rate"]);
+    }
+
+    #[test]
+    fn a_report_that_begins_at_the_end_of_the_first_lines_goes_on() {
+        // Whatever the length of the lines before it, the reason is kept.
+        for before in 0..20 {
+            let go = format!(
+                "{}--- FAIL: TestShips (0.00s)\n    a_test.go:8: got 499, want 0\nFAIL\n{}",
+                passing("=== RUN", before),
+                passing("ok  \texample.com/pkg", 200)
+            );
+            assert_keeps(
+                &go,
+                &["--- FAIL: TestShips", "a_test.go:8: got 499, want 0"],
+            );
+        }
     }
 
     #[test]
@@ -149,6 +200,14 @@ mod tests {
         let long = format!("{}\nlast line\n", "x".repeat(20_000));
         let kept = summarize(&long);
         assert!(kept.ends_with("last line"), "{kept}");
+        assert!(kept.chars().count() < 700, "{}", kept.len());
+
+        let one = format!("start {} the end", "x".repeat(20_000));
+        let kept = summarize(&one);
+        assert!(
+            kept.starts_with("start x") && kept.ends_with("x the end"),
+            "{kept}"
+        );
         assert!(kept.chars().count() < 700, "{}", kept.len());
     }
 }

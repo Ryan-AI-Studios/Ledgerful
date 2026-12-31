@@ -301,7 +301,19 @@ fn read_set_says_why_for_each_dependent() {
             "src/uses.rs".into(),
             "tests/block.rs".into(),
         ],
-        outside_uses: [("tests/block.rs".to_string(), block)].into(),
+        outside_uses: [
+            ("tests/block.rs".to_string(), block),
+            // It calls the symbol as well: one link is named, all are counted.
+            (
+                "src/user.rs".to_string(),
+                OutsideUse {
+                    symbol: "edited".into(),
+                    line: Some(20),
+                    more: 0,
+                },
+            ),
+        ]
+        .into(),
         ..Default::default()
     });
     impact.change_basis.gone_imports = vec![GoneImport {
@@ -350,7 +362,7 @@ fn read_set_says_why_for_each_dependent() {
                     "line": 9,
                     "link": "RESOLVED",
                     "hop": 1,
-                    "more": 1,
+                    "more": 2,
                 })
             ),
             (
