@@ -1274,7 +1274,8 @@ an interface is not counted when a method of another type has the name. This is 
 - `type A = B`, which has no symbol row;
 - a name of a `var (..)` block, which has no symbol row;
 - a type that a function declares, and a struct or interface written without a name;
-- a type whose two declarations differ, such as behind build tags;
+- a type, function or variable whose two declarations differ, such as behind build tags
+  (other imports in the two files make no difference);
 - a chain of more than 32 steps.
 
 A change in the file of a type alone takes effect with `ledgerful index`, incremental or

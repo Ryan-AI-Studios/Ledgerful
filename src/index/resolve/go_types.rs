@@ -7,7 +7,9 @@
 use super::go::{GoProject, folder_of, one_of};
 use super::{Family, ImportIndex, ResolveCandidate, ResolveInput, ResolveResult};
 use super::{ambiguous, unresolved};
-use crate::index::languages::go::facts::{GoDecl, GoExpr, GoStart, GoStep, GoType, META_GO};
+use crate::index::languages::go::facts::{
+    GoDecl, GoExpr, GoFact, GoStart, GoStep, GoType, META_GO,
+};
 use std::collections::{BTreeMap, HashSet};
 
 /// Raise when Go files of an older index must be read again.
@@ -181,7 +183,7 @@ impl<'a> Lookup<'_, 'a> {
             .into_iter()
             .filter_map(|(row, path)| Some((index.go_facts.get(&row.symbol_id)?, path)));
         let first = found.next()?;
-        found.all(|other| other.0 == first.0).then_some(first)
+        found.all(|other| self.same(first, other)).then_some(first)
     }
 
     fn of_folder(&self, folder: &str, name: &str, from: &str) -> Option<Value> {
@@ -190,6 +192,38 @@ impl<'a> Lookup<'_, 'a> {
             folder: folder.to_string(),
             name: name.to_string(),
         })
+    }
+
+    /// Whether two declarations of one name, each with its file, say the same.
+    /// Behind build tags they stand in files with other imports.
+    fn same<T: GoFact>(&self, one: (&T, &str), other: (&T, &str)) -> bool {
+        one.0 == other.0 || self.by_package(one) == self.by_package(other)
+    }
+
+    /// The fact with the packages that it names in place of all the imports that
+    /// could be them.
+    fn by_package<T: GoFact>(&self, (fact, from): (&T, &str)) -> T {
+        let mut fact = fact.clone();
+        fact.packages(&mut |x, paths| match self.imported(from, x, paths) {
+            Some(Some(folder)) => {
+                // The alias of a package of the project does not matter.
+                x.clear();
+                *paths = vec![folder];
+            }
+            Some(None) => {
+                paths.retain(|word| {
+                    word.starts_with('=') || self.go().package(from, word).0 == x.as_str()
+                });
+                for word in paths {
+                    if let Some(path) = word.strip_prefix('=') {
+                        *word = path.to_string();
+                    }
+                }
+            }
+            None if self.outside(from, x, paths) => paths.clear(),
+            None => {}
+        });
+        fact
     }
 
     /// The folder of the project of the package `x` of the file `from`, or
@@ -443,7 +477,7 @@ impl<'a> Lookup<'_, 'a> {
         let Some(Some(first)) = found.next() else {
             return Value::Unknown;
         };
-        if !found.all(|other| other.is_some_and(|other| other.0 == first.0)) {
+        if !found.all(|other| other.is_some_and(|other| self.same(first, other))) {
             return Value::Unknown;
         }
         self.type_of(first.0, first.1)
@@ -451,18 +485,22 @@ impl<'a> Lookup<'_, 'a> {
 
     /// The function value that rows of functions are.
     fn function_value(&self, rows: &[&ResolveCandidate]) -> Value {
-        let Some((row, path)) = rows
-            .first()
-            .and_then(|row| Some((row, self.index.path_of(row.file_id)?)))
-        else {
+        let mut found = rows.iter().map(|row| {
+            match (
+                self.index.go_facts.get(&row.symbol_id),
+                self.index.path_of(row.file_id),
+            ) {
+                (Some(GoDecl::Func { results, .. }), Some(path)) => Some((results, path)),
+                _ => None,
+            }
+        });
+        let Some(Some(first)) = found.next() else {
             return Value::Unknown;
         };
-        match self.index.go_facts.get(&row.symbol_id) {
-            Some(GoDecl::Func { results, .. }) => {
-                Value::Written(GoType::Func(results.clone()), path.to_string())
-            }
-            _ => Value::Unknown,
+        if !found.all(|other| other.is_some_and(|other| self.same(first, other))) {
+            return Value::Unknown;
         }
+        Value::Written(GoType::Func(first.0.clone()), first.1.to_string())
     }
 
     /// A name of the package: a variable, a constant, a function or a type.
@@ -479,7 +517,7 @@ impl<'a> Lookup<'_, 'a> {
             let Some(Some(first)) = found.next() else {
                 return Value::Unknown;
             };
-            if !found.all(|other| other.is_some_and(|other| other.0 == first.0)) {
+            if !found.all(|other| other.is_some_and(|other| self.same(first, other))) {
                 return Value::Unknown;
             }
             return self.value(first.0, first.1, depth + 1);
