@@ -2076,6 +2076,7 @@ fn test_finalize_sorts_affected_flows() {
                 AffectedFlowEntry {
                     method: "POST".to_string(),
                     path_pattern: "/b".to_string(),
+                    mount_prefix: None,
                     handler_symbol_name: Some("b".to_string()),
                     handler_file: None,
                     framework: "Axum".to_string(),
@@ -2087,6 +2088,7 @@ fn test_finalize_sorts_affected_flows() {
                 AffectedFlowEntry {
                     method: "GET".to_string(),
                     path_pattern: "/a".to_string(),
+                    mount_prefix: None,
                     handler_symbol_name: Some("a".to_string()),
                     handler_file: None,
                     framework: "Axum".to_string(),
@@ -2123,6 +2125,7 @@ fn test_affected_flows_present_exact_keys_when_some() {
                 flows: vec![AffectedFlowEntry {
                     method: "GET".to_string(),
                     path_pattern: "/x".to_string(),
+                    mount_prefix: None,
                     handler_symbol_name: Some("x".to_string()),
                     handler_file: Some("src/x.rs".to_string()),
                     framework: "Axum".to_string(),

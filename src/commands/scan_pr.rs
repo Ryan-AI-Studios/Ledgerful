@@ -744,6 +744,7 @@ mod tests {
             flows: vec![AffectedFlowEntry {
                 method: "GET".into(),
                 path_pattern: "/health".into(),
+                mount_prefix: None,
                 handler_symbol_name: Some("health_handler".into()),
                 handler_file: Some("src/handlers/health.rs".into()),
                 framework: "Axum".into(),

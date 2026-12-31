@@ -105,6 +105,9 @@ impl MatchKind {
 pub struct AffectedFlowEntry {
     pub method: String,
     pub path_pattern: String,
+    /// What the route is mounted under, when that is known (0889).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler_symbol_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +182,7 @@ fn flow_order(a: &AffectedFlowEntry, b: &AffectedFlowEntry) -> std::cmp::Orderin
         .cmp(&b.match_kind.priority())
         .then_with(|| a.method.cmp(&b.method))
         .then_with(|| a.path_pattern.cmp(&b.path_pattern))
+        .then_with(|| a.mount_prefix.cmp(&b.mount_prefix))
         .then_with(|| a.framework.cmp(&b.framework))
         .then_with(|| {
             a.handler_symbol_name
@@ -327,6 +331,7 @@ fn load_routes(conn: &Connection) -> Result<Vec<RouteRow>, rusqlite::Error> {
         a.method
             .cmp(&b.method)
             .then_with(|| a.path_pattern.cmp(&b.path_pattern))
+            .then_with(|| a.mount_prefix.cmp(&b.mount_prefix))
             .then_with(|| a.framework.cmp(&b.framework))
             .then_with(|| {
                 a.handler_symbol_name
@@ -692,6 +697,10 @@ fn entry_from_route(route: &RouteRow, cand: MatchCandidate) -> AffectedFlowEntry
     AffectedFlowEntry {
         method: route.method.clone(),
         path_pattern: route.path_pattern.clone(),
+        mount_prefix: route
+            .mount_prefix
+            .clone()
+            .filter(|prefix| !prefix.is_empty()),
         handler_symbol_name: route.handler_symbol_name.clone(),
         handler_file,
         framework: route.framework.clone(),
