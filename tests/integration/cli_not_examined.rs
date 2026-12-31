@@ -149,7 +149,7 @@ fn ledger_db(root: &Path) -> rusqlite::Connection {
 fn ledger_status_advises_on_a_missing_table__slow() {
     let (_tmp, root) = project(&[("a.txt", "a\n")]);
     ledger_db(&root)
-        .execute_batch("DROP TABLE transactions")
+        .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE transactions")
         .expect("drop table");
 
     let forms: [&[&str]; 6] = [

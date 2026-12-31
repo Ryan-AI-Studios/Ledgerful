@@ -1735,7 +1735,7 @@ fn cli_verify_live_pin_unmarked_repo_lone_gitignore_passes_zero_step() {
 }
 
 #[test]
-fn cli_verify_live_pin_python_marker_with_package_json_lone_setup_cfg_passes_zero_step() {
+fn cli_verify_live_pin_python_marker_with_package_json_lone_setup_cfg_is_refused() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
     setup_git_repo(root);
@@ -1757,7 +1757,13 @@ fn cli_verify_live_pin_python_marker_with_package_json_lone_setup_cfg_passes_zer
     )
     .unwrap();
 
-    assert_live_zero_step_pass(root, "mixed_python_marker_and_package_json");
+    // 0874: no planner owns a project of two languages, and a configuration
+    // file is no document.
+    assert_live_refusal(
+        root,
+        "mixed_python_marker_and_package_json",
+        "this project is none of these",
+    );
 }
 
 #[test]

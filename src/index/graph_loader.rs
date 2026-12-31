@@ -281,8 +281,8 @@ const REMOVE_SYMBOL_NODES: &str = r#"
 :rm node {id}
 "#;
 
-/// Edges of any owner whose symbol or test is gone, and the edges of older
-/// builds to a transaction id that no node has.
+/// Edges of any owner whose symbol or test is gone, and every edge to
+/// `urn:ledgerful:transaction:`, which older builds wrote and no node has.
 const REMOVE_EDGES_WITHOUT_SYMBOL: &str = r#"
 ?[source, target, relation] := *edge{source, target, relation}, starts_with(source, "urn:ledgerful:symbol:"), not *node{id: source}
 ?[source, target, relation] := *edge{source, target, relation}, starts_with(target, "urn:ledgerful:symbol:"), not *node{id: target}
