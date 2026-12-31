@@ -43,6 +43,37 @@ pub struct ExtractedRoute {
     /// route, as written. Not stored.
     #[serde(skip)]
     pub router_calls: Vec<String>,
+    /// The name under which the outermost router of the route leaves its file:
+    /// `default` or an exported name of a script, a module variable of Python.
+    /// `None` when it does not, or when the prefix inside the file cannot be
+    /// told. Then `mount_prefix` is the prefix of the file.
+    #[serde(skip)]
+    pub router: Option<String>,
+}
+
+/// A mount of a router of another file, as the file that mounts it says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedMount {
+    /// The export name of the outermost router above the mount in this file.
+    /// `None` for an app or a parameter that the file does not explain.
+    pub parent: Option<String>,
+    /// The module as written; for Python the module of `from a import b`.
+    pub module: String,
+    /// The imported name; `default` for a whole or default script import. For
+    /// Python `orders.router` when `orders` is imported with `from`.
+    pub name: String,
+    /// The whole prefix inside this file from `parent` down to the mounted
+    /// router. `None` when it cannot be told.
+    pub prefix: Option<String>,
+    /// Flask: `url_prefix` replaces the prefix of the blueprint.
+    pub replaces: bool,
+}
+
+/// The routes and the mounts of other files that one file gives.
+#[derive(Debug, Clone, Default)]
+pub struct FileRoutes {
+    pub routes: Vec<ExtractedRoute>,
+    pub mounts: Vec<LinkedMount>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,7 +173,11 @@ impl<'a> RouteExtractor<'a> {
                 conn,
                 DerivedTable::ApiRoutes,
                 generation.as_deref(),
-                |_| Ok(()),
+                |tx| {
+                    tx.execute("DELETE FROM route_mounts", [])
+                        .into_diagnostic()?;
+                    Ok(())
+                },
             )?;
             info!("No project symbols indexed; skipping route extraction.");
             return Ok(RouteStats {
@@ -170,6 +205,7 @@ impl<'a> RouteExtractor<'a> {
         let mut incomplete = false;
         let mut frameworks: HashSet<String> = HashSet::new();
         let mut all_routes: Vec<RouteRow> = Vec::new();
+        let mut all_mounts: Vec<(i64, Vec<LinkedMount>)> = Vec::new();
 
         // Skip non-source language files
         file_rows.retain(|(_, _, language, _)| derived_rows::has_extractors(language.as_deref()));
@@ -185,17 +221,20 @@ impl<'a> RouteExtractor<'a> {
                     repo_path,
                     |path, content| {
                         let file_symbols = file_symbols_slice(&symbols_by_file, *file_id);
-                        languages::extract_routes(path, content, file_symbols)
+                        languages::extract_file_routes(path, content, file_symbols)
                     },
                 )
             },
             |(file_id, file_path, _, _), outcome| {
                 match outcome {
-                    FileOutcome::Extracted(extracted_routes) => {
+                    FileOutcome::Extracted(found) => {
                         files_processed += 1;
-                        for route in &extracted_routes {
+                        for route in &found.routes {
                             frameworks.insert(route.framework.clone());
                             all_routes.push(route_row(conn, *file_id, route)?);
+                        }
+                        if !found.mounts.is_empty() {
+                            all_mounts.push((*file_id, found.mounts));
                         }
                     }
                     FileOutcome::Changed => {
@@ -247,7 +286,12 @@ impl<'a> RouteExtractor<'a> {
                     for chunk in all_routes.chunks(ROUTE_BATCH_SIZE) {
                         Self::insert_route_batch(tx, chunk)?;
                     }
-                    Ok(())
+                    tx.execute("DELETE FROM route_mounts", [])
+                        .into_diagnostic()?;
+                    for (file_id, mounts) in &all_mounts {
+                        Self::insert_mounts(tx, *file_id, mounts)?;
+                    }
+                    crate::index::route_prefixes::compose(tx)
                 },
             )?
         };
@@ -301,8 +345,10 @@ impl<'a> RouteExtractor<'a> {
                 "INSERT INTO api_routes \
                  (method, path_pattern, handler_symbol_id, handler_symbol_name, handler_file_id, \
                   framework, route_source, mount_prefix, is_dynamic, route_confidence, evidence, \
-                  auth_requirements, schema_refs, owning_service, consumers, last_indexed_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                  auth_requirements, schema_refs, owning_service, consumers, last_indexed_at, \
+                  own_prefix, router) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+                         ?8, ?17)",
                 rusqlite::params![
                     route.method,
                     route.path_pattern,
@@ -320,11 +366,37 @@ impl<'a> RouteExtractor<'a> {
                     route.owning_service,
                     consumers,
                     now,
+                    route.router,
                 ],
             )
             .into_diagnostic()?;
         }
 
+        Ok(())
+    }
+
+    /// Insert the mounts of one file on an open transaction (no commit).
+    pub(crate) fn insert_mounts(
+        tx: &Connection,
+        file_id: i64,
+        mounts: &[LinkedMount],
+    ) -> Result<()> {
+        for mount in mounts {
+            tx.prepare_cached(
+                "INSERT INTO route_mounts (file_id, parent, module, name, prefix, replaces) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .into_diagnostic()?
+            .execute(rusqlite::params![
+                file_id,
+                mount.parent,
+                mount.module,
+                mount.name,
+                mount.prefix,
+                mount.replaces as i32,
+            ])
+            .into_diagnostic()?;
+        }
         Ok(())
     }
 
@@ -337,6 +409,8 @@ impl<'a> RouteExtractor<'a> {
         let conn = self.storage.get_connection();
         for &fid in file_ids {
             conn.execute("DELETE FROM api_routes WHERE handler_file_id = ?1", [fid])
+                .into_diagnostic()?;
+            conn.execute("DELETE FROM route_mounts WHERE file_id = ?1", [fid])
                 .into_diagnostic()?;
         }
         Ok(())
@@ -360,6 +434,7 @@ pub(crate) struct RouteRow {
     schema_refs: Option<Vec<String>>,
     owning_service: Option<String>,
     consumers: Option<Vec<String>>,
+    router: Option<String>,
 }
 
 /// The symbol that the handler `name` of a route means: one in the file that
@@ -413,6 +488,7 @@ pub(crate) fn route_row(
         schema_refs: route.schema_refs.clone(),
         owning_service: route.owning_service.clone(),
         consumers: route.consumers.clone(),
+        router: route.router.clone(),
     })
 }
 
@@ -516,6 +592,7 @@ mod tests {
             consumers: None,
             arguments: Vec::new(),
             router_calls: Vec::new(),
+            router: None,
         };
         let r2 = r1.clone();
         assert_eq!(r1, r2);

@@ -101,6 +101,11 @@ fn seed_dependents(indexer: &ProjectIndexer, path: &str) {
         [sym, file],
     )
     .expect("test mapping");
+    conn.execute(
+        "INSERT INTO route_mounts (file_id, module, name) VALUES (?1, './x', 'default')",
+        [file],
+    )
+    .expect("route mount");
     row_helpers::replace_file_bindings(
         conn,
         file,
@@ -121,6 +126,7 @@ fn dependent_rows(indexer: &ProjectIndexer, path: &str) -> i64 {
     let id = file_id(indexer, path);
     let count = |sql: &str| -> i64 { conn.query_row(sql, [id], |r| r.get(0)).expect("count") };
     count("SELECT COUNT(*) FROM api_routes WHERE handler_file_id = ?1")
+        + count("SELECT COUNT(*) FROM route_mounts WHERE file_id = ?1")
         + count("SELECT COUNT(*) FROM test_mapping WHERE test_file_id = ?1 OR tested_file_id = ?1")
         + count("SELECT COUNT(*) FROM file_bindings WHERE file_id = ?1")
 }
@@ -176,6 +182,10 @@ fn rows_of_file(indexer: &ProjectIndexer, file: i64) -> Vec<String> {
         (
             "api_routes",
             "SELECT * FROM api_routes WHERE handler_file_id = ?1",
+        ),
+        (
+            "route_mounts",
+            "SELECT * FROM route_mounts WHERE file_id = ?1",
         ),
         (
             "test_mapping",
@@ -721,7 +731,7 @@ fn assert_incremental_preserves_rows(indexer: &mut ProjectIndexer, raw_paths: &[
     let before = dump_tables(indexer);
     for raw in raw_paths {
         assert_eq!(status_of(indexer, raw), "OK");
-        assert_eq!(dependent_rows(indexer, raw), 3);
+        assert_eq!(dependent_rows(indexer, raw), 4);
     }
     let stats = incremental_index(indexer).expect("incremental");
     assert_eq!(stats.files_indexed, 0, "incremental run must not reparse");
@@ -744,7 +754,7 @@ fn set_distinct_hash(indexer: &ProjectIndexer, raw: &str) {
 fn legacy_backslash_only_absent_tombstones_raw_row() {
     let (repo, _db, mut indexer) = fixture(&[CANONICAL_B]);
     let id = rename_stored_path(&indexer, CANONICAL_B, LEGACY_B);
-    assert_eq!(dependent_rows(&indexer, LEGACY_B), 3);
+    assert_eq!(dependent_rows(&indexer, LEGACY_B), 4);
     std::fs::remove_file(repo.path().join(CANONICAL_B)).expect("delete b");
 
     incremental_index(&mut indexer).expect("incremental");
@@ -768,8 +778,8 @@ fn legacy_aliases_absent_tombstone_both_raw_rows() {
     let (repo, _db, mut indexer) = fixture(&[CANONICAL_B]);
     let canonical_id = file_id(&indexer, CANONICAL_B);
     let legacy_id = seed_alias(&indexer, CANONICAL_B, LEGACY_B);
-    assert_eq!(dependent_rows(&indexer, CANONICAL_B), 3);
-    assert_eq!(dependent_rows(&indexer, LEGACY_B), 3);
+    assert_eq!(dependent_rows(&indexer, CANONICAL_B), 4);
+    assert_eq!(dependent_rows(&indexer, LEGACY_B), 4);
     std::fs::remove_file(repo.path().join(CANONICAL_B)).expect("delete b");
 
     incremental_index(&mut indexer).expect("incremental");

@@ -32,6 +32,7 @@ pub mod m57_analysis_baselines;
 pub mod m58_change_evidence;
 pub mod m59_observability_recount;
 pub mod m60_file_uses;
+pub mod m61_route_mounts;
 
 use rusqlite_migration::Migrations;
 
@@ -171,6 +172,9 @@ pub fn get_migrations() -> Migrations<'static> {
     // m60 adds `file_uses` (Track 0798): the functions a file uses outside any
     // function.
     all_m.extend(m60_file_uses::m60_file_uses());
+    // m61 adds `route_mounts` and two columns of `api_routes` (Track 0889): the
+    // mounts of routers of other files.
+    all_m.extend(m61_route_mounts::m61_route_mounts());
 
     Migrations::new(all_m)
 }
@@ -223,6 +227,7 @@ pub fn get_migrations_count() -> usize {
     count += m58_change_evidence::m58_change_evidence().len();
     count += m59_observability_recount::m59_observability_recount().len();
     count += m60_file_uses::m60_file_uses().len();
+    count += m61_route_mounts::m61_route_mounts().len();
 
     count
 }
@@ -300,6 +305,7 @@ mod tests {
                 "change_evidence_attempts",
                 "change_evidence_samples",
                 "file_uses",
+                "route_mounts",
             ];
 
             // `sync_state` and `tx_tombstones` are registered

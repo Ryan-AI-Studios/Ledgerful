@@ -17,12 +17,13 @@ pub(crate) const MIXED_TABLES: [&str; 1] = ["project_files"];
 pub(crate) const REBUILT_TABLES: [&str; 3] = ["project_symbols", "file_bindings", "index_metadata"];
 
 /// Cleared by the repair; refilled by a later `ledgerful index` pass.
-pub(crate) const CLEARED_TABLES: [&str; 13] = [
+pub(crate) const CLEARED_TABLES: [&str; 14] = [
     "project_docs",
     "project_topology",
     "structural_edges",
     "file_uses",
     "api_routes",
+    "route_mounts",
     "data_models",
     "symbol_centrality",
     "observability_patterns",
@@ -499,8 +500,8 @@ mod tests {
         assert_eq!(unique.len(), all.len(), "a table is listed twice");
         assert_eq!(
             all.len(),
-            60,
-            "59 named tables (spec §2a) and file_uses (0798)"
+            61,
+            "59 named tables (spec §2a), file_uses (0798) and route_mounts (0889)"
         );
     }
 
@@ -623,7 +624,7 @@ mod tests {
         assert_eq!(from_full_index, expected);
         assert_eq!(
             crate::index::orchestrator::lifecycle::CLEARED_BY_FULL_INDEX.len(),
-            16
+            17
         );
     }
 

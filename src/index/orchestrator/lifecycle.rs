@@ -492,6 +492,7 @@ fn remove_deleted_files(
             .into_diagnostic()?;
         }
         derived_rows::restore(&tx, &before, Built::NOTHING_TO_BUILD, std::iter::empty())?;
+        crate::index::route_prefixes::compose(&tx)?;
     }
     tx.commit().into_diagnostic()?;
     Ok(confirmed.len())
@@ -710,11 +711,12 @@ fn collect_in_order(
 
 /// Tables `full_index` clears, children first (0613: the repair publish uses
 /// the same order and `durable_tables` asserts the classification matches).
-pub(crate) const CLEARED_BY_FULL_INDEX: [&str; 16] = [
+pub(crate) const CLEARED_BY_FULL_INDEX: [&str; 17] = [
     "symbol_centrality",
     "structural_edges",
     "file_uses",
     "api_routes",
+    "route_mounts",
     "data_models",
     "observability_patterns",
     "test_mapping",
@@ -1081,6 +1083,7 @@ pub(crate) fn upsert_batch_with_rows(
     };
     let names = symbols.iter().flatten().map(|ps| ps.symbol_name.as_str());
     derived_rows::restore(&tx, &before, built, names)?;
+    crate::index::route_prefixes::compose(&tx)?;
     tx.commit().into_diagnostic()
 }
 
@@ -1272,9 +1275,10 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// not be (0845), and with the names that a script writes on a function or a
 /// class as `X.name = Y` (0846), and with what a written type can take from them (0847),
 /// with Flask and FastAPI routes that are read from the syntax tree (0882), and
-/// with the routes that the syntax of Express and Fastify gives (0884).
+/// with the routes that the syntax of Express and Fastify gives (0884), and with
+/// the mounts of routers of other files (0889).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "17";
+const SCRIPT_FACTS: &str = "18";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

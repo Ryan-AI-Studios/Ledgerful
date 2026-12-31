@@ -9,7 +9,7 @@
 use crate::index::data_models::{ExtractedModel, is_in_generated_dir};
 use crate::index::env_schema::{EnvReference, EnvSchemaExtractor};
 use crate::index::observability::ObservedPattern;
-use crate::index::routes::{ExtractedRoute, RouteExtractor, resolve_handler, route_row};
+use crate::index::routes::{FileRoutes, RouteExtractor, resolve_handler, route_row};
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::topology::{DirectoryRole, classify_by_path};
 use crate::index::types::ProjectSymbol;
@@ -256,7 +256,7 @@ pub(crate) struct FileRows {
     /// `None`: the extractor failed.
     patterns: Option<Vec<ObservedPattern>>,
     /// `None`: the extractor failed.
-    routes: Option<Vec<ExtractedRoute>>,
+    routes: Option<FileRoutes>,
 }
 
 impl FileRows {
@@ -264,7 +264,10 @@ impl FileRows {
         self.env.len()
             + self.models.as_ref().map_or(0, Vec::len)
             + self.patterns.as_ref().map_or(0, Vec::len)
-            + self.routes.as_ref().map_or(0, Vec::len)
+            + self
+                .routes
+                .as_ref()
+                .map_or(0, |found| found.routes.len() + found.mounts.len())
     }
 }
 
@@ -280,7 +283,7 @@ pub(crate) fn derive_file_rows(
         env: Vec::new(),
         models: Some(Vec::new()),
         patterns: Some(Vec::new()),
-        routes: Some(Vec::new()),
+        routes: Some(FileRoutes::default()),
     };
     let Some(content) = content else {
         return rows;
@@ -295,19 +298,19 @@ pub(crate) fn derive_file_rows(
     rows.models = built_rows("Data model", path, models);
     let patterns = crate::index::observability::file_patterns(file, content);
     rows.patterns = built_rows("Observability", path, patterns);
-    let routes = crate::index::languages::extract_routes(file, content, &symbols);
+    let routes = crate::index::languages::extract_file_routes(file, content, &symbols);
     rows.routes = built_rows("Route", path, routes);
     rows
 }
 
 /// `None` leaves the table marked as missing rows. A file that is nested too
 /// deeply has none, now and after any other run.
-fn built_rows<T>(what: &str, path: &str, found: Result<Vec<T>>) -> Option<Vec<T>> {
+fn built_rows<T: Default>(what: &str, path: &str, found: Result<T>) -> Option<T> {
     match found {
         Ok(rows) => Some(rows),
         Err(e) => {
             warn!("{what} extraction failed for {path}: {e}");
-            crate::index::syntax_tree::is_too_deep(&e).then(Vec::new)
+            crate::index::syntax_tree::is_too_deep(&e).then(T::default)
         }
     }
 }
@@ -420,12 +423,14 @@ pub(crate) fn write_rows(conn: &Connection, files: &[(i64, &str, &FileRows)]) ->
             None => built.patterns = false,
         }
         match &rows.routes {
-            Some(routes) if any_symbol => {
-                let routes = routes
+            Some(found) if any_symbol => {
+                let routes = found
+                    .routes
                     .iter()
                     .map(|route| route_row(conn, *file_id, route))
                     .collect::<Result<Vec<_>>>()?;
                 RouteExtractor::insert_route_batch(conn, &routes)?;
+                RouteExtractor::insert_mounts(conn, *file_id, &found.mounts)?;
             }
             Some(_) => {}
             None => built.routes = false,
@@ -539,6 +544,11 @@ pub(crate) fn restore<'a>(
                 [],
             )
             .into_diagnostic()?;
+        conn.execute(
+            "DELETE FROM route_mounts WHERE NOT EXISTS (SELECT 1 FROM project_symbols)",
+            [],
+        )
+        .into_diagnostic()?;
         if removed > 0 {
             set_missing(conn, DerivedTable::ApiRoutes)?;
             routes_back = false;

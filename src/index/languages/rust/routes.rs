@@ -646,6 +646,7 @@ fn extract_axum_route<'t>(
                 consumers: None,
                 arguments: row.arguments,
                 router_calls: router_calls.clone(),
+                router: None,
             },
         ));
     }
@@ -717,6 +718,7 @@ fn extract_decorator_route(
                 consumers: None,
                 arguments: attribute_texts(*fn_node, around, content),
                 router_calls: Vec::new(),
+                router: None,
             });
         }
     }

@@ -408,6 +408,7 @@ impl IncrementalSyncEngine {
             .flat_map(|item| &item.project_symbols)
             .map(|ps| ps.symbol_name.as_str());
         derived_rows::restore(&tx, &before, built, names)?;
+        crate::index::route_prefixes::compose(&tx)?;
         let unlinked = incoming_calls::relink(&tx, &incoming)?;
         incoming_calls::relink_uses(&tx, &incoming_uses)?;
 

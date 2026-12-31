@@ -614,10 +614,27 @@ impl ImportIndex {
         }
         let tail = alias_tail(module)?;
         let caller = self.paths.get(&file_id)?;
+        let mut found = self.alias_files(tail);
+        if roots_differ(&found) {
+            self.keep_own_root(caller, &mut found);
+        }
+        if roots_differ(&found) {
+            return None;
+        }
+        if found.iter().any(|f| !f.1) {
+            found.retain(|f| !f.1);
+        }
+        match found.as_slice() {
+            [(id, _, _)] => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The files that an alias with this tail can stand for, each with whether it
+    /// is the `index` of a folder, and the folder that the alias would stand for.
+    fn alias_files(&self, tail: &str) -> Vec<(i64, bool, &str)> {
         let last = tail.rsplit('/').next().unwrap_or(tail);
-        // Each with whether it is the `index` of a folder, and the folder that
-        // the alias would stand for.
-        let mut found: Vec<(i64, bool, &str)> = Vec::new();
+        let mut found = Vec::new();
         for id in self.script_ends.get(last).into_iter().flatten() {
             let Some(path) = self.paths.get(id).filter(|path| !is_mock(path)) else {
                 continue;
@@ -632,19 +649,19 @@ impl ImportIndex {
                 found.push((*id, true, root));
             }
         }
-        if roots_differ(&found) {
-            self.keep_own_root(caller, &mut found);
-        }
-        if roots_differ(&found) {
+        found
+    }
+
+    /// [`Self::script_module`] for an index that read no manifest (0889): an
+    /// alias counts only when one folder can stand for it, as the manifests can
+    /// choose another of several.
+    pub(crate) fn sole_script_module(&self, file_id: i64, module: &str) -> Option<i64> {
+        if !module.starts_with('.')
+            && alias_tail(module).is_some_and(|tail| roots_differ(&self.alias_files(tail)))
+        {
             return None;
         }
-        if found.iter().any(|f| !f.1) {
-            found.retain(|f| !f.1);
-        }
-        match found.as_slice() {
-            [(id, _, _)] => Some(*id),
-            _ => None,
-        }
+        self.script_module(file_id, module)
     }
 
     /// Whether one of the star imports of `file_id`, a path to a line, names a

@@ -14,7 +14,7 @@ pub use models::extract_data_models;
 pub use observability::{
     extract_error_handling, extract_logging_patterns, extract_telemetry_patterns,
 };
-pub use routes::extract_routes;
+pub use routes::{extract_file_routes, extract_routes};
 pub(crate) use self_calls::SelfClasses;
 pub use symbols::extract_symbols;
 

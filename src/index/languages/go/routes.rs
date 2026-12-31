@@ -335,6 +335,7 @@ fn row(
         owning_service: None,
         consumers: None,
         router_calls: Vec::new(),
+        router: None,
         arguments,
     }
 }

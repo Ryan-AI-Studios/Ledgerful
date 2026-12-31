@@ -304,8 +304,10 @@ impl ImpactProvider for DependencyImpactProvider {
                 None => {
                     for route in &change.api_routes {
                         let text = format!(
-                            "Public API route change: {} {}",
-                            route.method, route.path_pattern
+                            "Public API route change: {} {}{}",
+                            route.method,
+                            route.mount_prefix.as_deref().unwrap_or(""),
+                            route.path_pattern
                         );
                         reasons.push(
                             surface_of(change, text)

@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** a route now shows the prefix that another file mounts it under: Express `use`, Fastify `register`, FastAPI `include_router` and Flask `register_blueprint` with an imported router or plugin. A prefix is shown only when it is sure. A migration takes `ledger.db` to schema 66; run `ledgerful index --incremental` once. Details in `docs/breaking.md` (0889).
+
 **Breaking:** Gin and `net/http` routes are read from the syntax of the file. The handler of a Gin route is its last argument, not a middleware before it, `Handle`, `Match` and groups with their prefixes are read, and a route that cannot be told is no longer guessed. The next `ledgerful index --incremental` reads the Go files again. Details in `docs/breaking.md` (0883).
 
 **Breaking:** Express and Fastify routes are read from the syntax of each file. New rows: `app.route("/x").get(a).post(b)`, `all`, `head`, `options`, `Router()` objects under any name, Fastify `route({ method, url, handler })`, and the mount prefix of `use` and `register`. Rows are gone where the file says the object is something else, such as a `hono` app, or where the path is a name. The handler of `users.list` is `list`, not `anonymous`. Run `ledgerful index --incremental` to read the scripts again. Details in `docs/breaking.md` (0884).

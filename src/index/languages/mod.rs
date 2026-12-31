@@ -10,7 +10,7 @@ pub use self::types::Language;
 use crate::index::call_graph::CallEdge;
 use crate::index::data_models::ExtractedModel;
 use crate::index::observability::{ErrorHandlingPattern, LoggingPattern, TelemetryPattern};
-use crate::index::routes::ExtractedRoute;
+use crate::index::routes::{ExtractedRoute, FileRoutes};
 use crate::index::symbols::Symbol;
 use miette::Result;
 use std::path::Path;
@@ -316,6 +316,20 @@ pub fn extract_routes(
         Some("go") => go::extract_routes(content, symbols),
         Some(ext) if is_cpp_ext(ext) => cpp::extract_routes(content, symbols),
         _ => Ok(Vec::new()),
+    }
+}
+
+/// [`extract_routes`] with the mounts of routers of other files.
+pub fn extract_file_routes(path: &Path, content: &str, symbols: &[Symbol]) -> Result<FileRoutes> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if is_script_ext(ext) && !typescript::is_minified(path, content) => {
+            typescript::extract_file_routes(path, content, symbols)
+        }
+        Some("py") => python::extract_file_routes(content, symbols),
+        _ => Ok(FileRoutes {
+            routes: extract_routes(path, content, symbols)?,
+            mounts: Vec::new(),
+        }),
     }
 }
 
