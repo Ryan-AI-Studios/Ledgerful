@@ -163,7 +163,7 @@ def foreign():
     Loose().run()
 
 
-def value():
+def class_value():
     Kit().value()
 
 
@@ -227,6 +227,8 @@ fn python_methods_of_imported_bases__slow() {
         [
             "app.py:Own.go -> pkg/root.py:Root.run",
             "app.py:Own.up -> pkg/root.py:Root.run",
+            // By the name alone, which one class has.
+            "app.py:beside -> pkg/other.py:Other.only",
             "app.py:boxed -> pkg/root.py:Root.run",
             "app.py:first_base -> pkg/root.py:Root.run",
             "app.py:held -> pkg/bases.py:Middle.stop",

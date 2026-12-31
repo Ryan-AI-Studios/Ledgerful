@@ -230,6 +230,8 @@ fn a_call_on_a_class_links_its_method__slow() {
             "app.py:renamed -> pkg/kit.py:Kit.create",
             "app.py:static -> pkg/kit.py:Kit.make",
             "app.py:whole -> pkg/kit.py:Kit.create",
+            // From a class above the imported one (0898).
+            "not_sure.py:inherited -> pkg/own.py:Base.inherited",
             "pkg/own.py:above -> pkg/own.py:Base.inherited",
             "pkg/own.py:own -> pkg/own.py:Kit.create",
             "pkg/user.py:relative -> pkg/kit.py:Kit.create",
