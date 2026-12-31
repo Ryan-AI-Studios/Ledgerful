@@ -1,5 +1,5 @@
-//! Which declared dependencies of each changed `Cargo.toml` and `package.json`
-//! differ from the previous version (0769).
+//! Which declared dependencies of each changed `Cargo.toml`, `package.json` and
+//! `go.mod` differ from the previous version (0769, 0872).
 
 use crate::impact::enrichment::{EnrichmentContext, EnrichmentProvider, previous_version};
 use crate::impact::packet::{
@@ -12,6 +12,7 @@ use miette::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod go_mod;
 #[cfg(test)]
 mod tests;
 
@@ -60,6 +61,7 @@ fn compare(project_root: &Path, packet: &ImpactPacket) -> Vec<ManifestChange> {
 enum Format {
     Cargo,
     Npm,
+    Go,
 }
 
 impl Format {
@@ -67,6 +69,7 @@ impl Format {
         match path.file_name()?.to_str()? {
             "Cargo.toml" => Some(Self::Cargo),
             "package.json" => Some(Self::Npm),
+            "go.mod" => Some(Self::Go),
             _ => None,
         }
     }
@@ -114,6 +117,7 @@ fn compare_texts(format: Format, previous: &str, current: &str) -> Option<Vec<De
     let parse = match format {
         Format::Cargo => cargo_declarations,
         Format::Npm => npm_declarations,
+        Format::Go => go_mod::go_declarations,
     };
     Some(differences(&parse(previous)?, &parse(current)?))
 }

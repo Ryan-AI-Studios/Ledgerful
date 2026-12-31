@@ -1459,7 +1459,9 @@ can take a minute or more. A database from an earlier release counts as
 
 `index --incremental --json` has `up_to_date_steps`, an array of the steps that
 were not run again because nothing that they read or wrote changed since the
-last complete run of the same program. It is either empty or
+last complete run of the same program. That includes what the call graph takes
+from `go.mod` (0863), `Cargo.toml`, `package.json`, `tsconfig.json` and
+`jsconfig.json` (0872). It is either empty or
 `["call_graph", "routes", "data_models", "observability"]` (`call_graph` covers
 entry points). The `ep_*`, `cg_*`, `route_*`, `dm_*` and `obs_*` numbers of a
 skipped step are those of that run. The other steps always run. Text output says
@@ -2453,8 +2455,8 @@ Signature deltas and runtime usage deltas compare with the same version.
 
 ### Changed dependencies (0769)
 
-For a changed `Cargo.toml` or `package.json`, `riskReasons` compare the declared
-dependencies with the previous version of the file.
+For a changed `Cargo.toml`, `package.json` or `go.mod`, `riskReasons` compare the
+declared dependencies with the previous version of the file.
 
 - One reason for each difference: `Dependency added: {name} {requirement}`,
   `Dependency changed: {name} {old} → {new}` or `Dependency removed: {name}`.
@@ -2496,6 +2498,15 @@ dependencies with the previous version of the file.
 - **0819:** a normal or build dependency that is added, changed, removed or moved
   is medium, and low in a file with a path weight below 0.5. Development
   dependencies, settings and new or deleted manifests are low.
+- **0872, `go.mod`:** every `require` is a normal dependency, named by its module
+  path, so another major version (`/v2`) is one removed and one added. A
+  `replace` of the required version is part of the requirement
+  (`v1.0.0 => ../fork`, or `v1.0.0 => ex.com/fork v1.2.0`). A `replace` of
+  another version or of a module that is not required, and `exclude`, `retract`,
+  `tool`, `go` and `toolchain` lines give no reason. Only adding or removing
+  `// indirect` is `Dependency settings changed`. A file with a line that cannot
+  be read, such as an unknown directive, gives no dependency reason. `go.sum` and
+  `go.work` are not compared.
 - Nothing is claimed when the previous version is unknown or a side does not
   parse, for lock files, or on prospective runs.
 

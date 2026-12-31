@@ -636,3 +636,132 @@ fn prospective_runs_give_nothing() {
     let packet = packet_of(&[file], "prospective");
     assert_eq!(packet.change_basis.manifests, Some(Vec::new()));
 }
+
+fn go(previous: &str, current: &str) -> Vec<String> {
+    score(&[modified("go.mod", previous, current)]).texts()
+}
+
+/// A `go.mod` with `lines` after its head.
+fn go_mod(lines: &str) -> String {
+    format!("module ex.com/m\n\ngo 1.22\n\n{lines}\n")
+}
+
+#[test]
+fn go_requirements_of_both_forms_are_compared() {
+    let before = go_mod("require (\n\tex.com/kept v1.0.0 // why\n\tex.com/gone v1.0.0\n)");
+    let after = go_mod(
+        "require ex.com/kept v1.1.0\n// require ex.com/comment v1.0.0\n\
+         require (\n\n\t// own line\n\t\"ex.com/new\" `v0.1.0`\n)\nrequire ()",
+    );
+    assert_eq!(
+        go(&before, &after),
+        [
+            "Dependency removed: ex.com/gone",
+            "Dependency changed: ex.com/kept v1.0.0 → v1.1.0",
+            "Dependency added: ex.com/new v0.1.0",
+        ]
+    );
+    // One line or a block, in any order, with CRLF: the same.
+    let block = go_mod("require (\n\tex.com/a v1.0.0\n\tex.com/b v1.0.0\n)");
+    let lines = go_mod("require ex.com/b v1.0.0\nrequire ex.com/a v1.0.0 // text");
+    assert!(go(&block, &lines.replace('\n', "\r\n")).is_empty());
+    // Another major version is another module.
+    assert_eq!(
+        go(
+            &go_mod("require ex.com/a v1.0.0"),
+            &go_mod("require ex.com/a/v2 v2.0.0")
+        ),
+        [
+            "Dependency removed: ex.com/a",
+            "Dependency added: ex.com/a/v2 v2.0.0",
+        ]
+    );
+}
+
+#[test]
+fn go_indirect_is_a_setting() {
+    let direct = go_mod("require ex.com/a v1.0.0");
+    let indirect = go_mod("require ex.com/a v1.0.0 // indirect");
+    assert_eq!(
+        go(&direct, &indirect),
+        ["Dependency settings changed: ex.com/a"]
+    );
+    assert_eq!(go("", &indirect), ["Dependency added: ex.com/a v1.0.0"]);
+    let with_reason = go_mod("require ex.com/a v1.0.0 // indirect; for tests");
+    assert!(go(&indirect, &with_reason).is_empty());
+    // Not the marker.
+    let other = go_mod("require ex.com/a v1.0.0 // indirectly used");
+    assert!(go(&direct, &other).is_empty());
+}
+
+#[test]
+fn go_replace_changes_what_is_required() {
+    let plain = go_mod("require ex.com/a v1.0.0");
+    let with = |line: &str| go_mod(&format!("require ex.com/a v1.0.0\n{line}"));
+    let folder = with("replace ex.com/a => ../a");
+    assert_eq!(
+        go(&plain, &folder),
+        ["Dependency changed: ex.com/a v1.0.0 → v1.0.0 => ../a"]
+    );
+    assert_eq!(
+        go(&folder, &plain),
+        ["Dependency changed: ex.com/a v1.0.0 => ../a → v1.0.0"]
+    );
+    let fork = with("replace (\n\tex.com/a v1.0.0 => ex.com/fork v1.2.0\n)");
+    assert_eq!(
+        go(&plain, &fork),
+        ["Dependency changed: ex.com/a v1.0.0 → v1.0.0 => ex.com/fork v1.2.0"]
+    );
+    // Of another version, or of a module that is not required.
+    assert!(go(&plain, &with("replace ex.com/a v0.9.0 => ../a")).is_empty());
+    assert!(go(&plain, &with("replace ex.com/other => ../other")).is_empty());
+}
+
+#[test]
+fn go_lines_that_require_nothing_give_no_reason() {
+    let plain = go_mod("require ex.com/a v1.0.0");
+    let more = go_mod(
+        "require ex.com/a v1.0.0\nexclude ex.com/a v1.1.0\ntoolchain go1.22.1\n\
+         retract [v0.1.0, v0.2.0]\nretract v0.3.0\ntool ex.com/a/cmd\ngodebug x=1",
+    );
+    assert!(go(&plain, &more.replace("go 1.22", "go 1.23")).is_empty());
+}
+
+#[test]
+fn go_mod_that_cannot_be_read_gives_no_guess() {
+    let good = go_mod("require ex.com/a v1.0.0");
+    for bad in [
+        "require (\n\tex.com/b v1.0.0",
+        "require ex.com/b",
+        "require ex.com/b 1.0.0",
+        "require ex.com/b v1.0.0 extra",
+        "require ex.com/b v1.0.0 /* no */",
+        "require \"ex.com/b v1.0.0",
+        "replace ex.com/a => ex.com/b",
+        "replace ex.com/a => ../x\nreplace ex.com/a => ../y",
+        "requires ex.com/b v1.0.0",
+        ")",
+        "require https://user:secret@ex.com/b v1.0.0",
+        "require user:secret@ex.com/b v1.0.0",
+        "replace ex.com/a => https://user:secret@ex.com/b v1.0.0",
+    ] {
+        let current = go_mod(bad);
+        assert_eq!(compare_texts(Format::Go, &good, &current), None, "{bad}");
+        assert!(go(&good, &current).is_empty(), "{bad}");
+    }
+    // The control: the same file without the bad line is read.
+    assert_eq!(compare_texts(Format::Go, &good, &good), Some(Vec::new()));
+}
+
+#[test]
+fn a_new_go_mod_is_named() {
+    let added = File {
+        status: "Added",
+        previous: PreviousContent::Absent,
+        ..modified("tools/go.mod", "", "module ex.com/m/tools\n")
+    };
+    assert_eq!(
+        score(&[added]).texts(),
+        ["New package manifest: tools/go.mod"]
+    );
+}

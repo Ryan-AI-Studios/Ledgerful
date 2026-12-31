@@ -33,7 +33,7 @@ pub use imports::{FileBindings, ImportIndex, Imports};
 pub(crate) use imports::{
     PathTarget, resolve_itself, resolve_loaded, resolve_required, resolve_tag, resolve_value,
 };
-pub(crate) use imports::{join as join_path, python_bases, script_paths};
+pub(crate) use imports::{join as join_path, manifest_digest, python_bases, script_paths};
 pub(crate) use java::{JAVA_FACTS, JAVA_FACTS_KEY, resolve_java};
 pub use module_calls::{Made, ModuleRef};
 pub(crate) use module_calls::{

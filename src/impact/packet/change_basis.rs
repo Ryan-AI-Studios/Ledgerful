@@ -34,7 +34,8 @@ pub struct ChangeBasis {
     /// The routes and data models that changed, keyed by `ChangedFile::path`.
     /// A file without an entry was not compared: all of them count.
     pub surfaces: Option<BTreeMap<PathBuf, SurfaceChanges>>,
-    /// Every changed `Cargo.toml` and `package.json`. `None` until compared.
+    /// Every changed `Cargo.toml`, `package.json` and `go.mod`. `None` until
+    /// compared.
     pub manifests: Option<Vec<ManifestChange>>,
     /// Changed paths with no file on disk to read, such as a planned path or a
     /// directory. Not reading them says nothing about the code.

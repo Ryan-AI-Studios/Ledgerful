@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### `go.mod` requirements are named (0872)
+
+For a changed `go.mod`, `riskReasons` names each `require` that is added, changed or removed, and says when the file is new or deleted. Before, such a change could read `Minimal changes detected`. These reasons add the same weight as those of `Cargo.toml` and `package.json` (0769), so `riskLevel` can be higher than before for the same change. No `schemaVersion` change.
+
 ### Unknown open transactions are `null` (0871)
 
 `ledger.pendingCount` of `change-context --json` and `session --json` is `null` when the open transactions could not be read, also when the database does not open. Before, it was `0`, which reads as none open. A reader that expects a number must handle `null` and treat it as unknown. The same holds for `ledger.unauditedDrift` of `session --json` and for `pending`, `unaudited_drift` and `unaudited_file_count` of the MCP tool `ledger_status`.

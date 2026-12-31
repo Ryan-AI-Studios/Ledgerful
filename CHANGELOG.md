@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** `scan --impact` and `change-context` now name a new, removed or changed `require` of `go.mod`, such as `Dependency added: github.com/a/b v1.0.0`, also with a `replace` of it. Before, a change of `go.mod` alone read `Minimal changes detected`. It is medium like a dependency of `Cargo.toml`, so `riskLevel` can be higher. Details in `docs/breaking.md` (0872).
+
 **Breaking:** when the open transactions cannot be read, `change-context --json` and `session --json` give `ledger.pendingCount: null`, not `0`. A clean tree is then `not_ready`, not `empty`, and a saved `doctor` result is no longer reported as ready. `doctor` now blocks when a ledger table is missing or cannot be read. The MCP tools `change_context` and `ledger_status` give the advice for a damaged database, and a removed `ledger.db` is reported once when a new one is made. Details in `docs/breaking.md`.
 
 **Breaking:** a Java call now follows the type that the file writes: `cart.total()` on a parameter or field, `Money.of()`, `new Order()` and inherited methods reach the method of that type in another file, so a changed method names its callers. Before, a call into another file was followed only where it named the class in full. Where a type or a method can come from outside the project, there is no link. The next `ledgerful index` reads the Java files of an older index again. Details in `docs/breaking.md` (0870).
@@ -49,6 +51,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `index --incremental` now builds the call graph again when only a `Cargo.toml`, `package.json`, `tsconfig.json` or `jsconfig.json` changed in a way that moves a link, such as another `[lib] name`. Before, they said `Up to date, not built again` and kept the old links until `ledgerful index`. A new version number builds nothing (0872).
 - A `git commit` of a file with an open transaction was refused with "already has a PENDING transaction" when other transactions were open too, also in observe mode. The commit now records the transaction of its own file or folder, and the others stay open (0867).
 - `change-context` on a damaged `ledger.db` or graph store gives the same advice as `doctor` in `nextActions`, in place of `init` and `index --incremental`, which fail on it (0867).
 - In observe mode, when open transactions are the only reason, the would-block warning now says that it blocks nothing and what closes them, in place of the advice to change the gate mode (0867).

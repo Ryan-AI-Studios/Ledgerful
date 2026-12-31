@@ -1,10 +1,11 @@
 use super::ProjectIndexer;
 use crate::index::analysis::analyze_file;
 use crate::index::derived_rows::{self, Built, FileRows};
-use crate::index::derived_steps::GO_MODULES_KEY;
+use crate::index::derived_steps::{GO_MODULES_KEY, MANIFESTS_KEY};
 use crate::index::durable_tables;
 use crate::index::languages::Language;
 use crate::index::reorder::ReorderBuffer;
+use crate::index::resolve::manifest_digest;
 use crate::index::resolve::{
     C_FACTS, C_FACTS_KEY, Family, JAVA_FACTS, JAVA_FACTS_KEY, RUST_FACTS, RUST_FACTS_KEY,
     file_family,
@@ -1138,6 +1139,25 @@ fn go_modules_digest(
     Ok(found.then(|| hasher.finalize().to_hex().to_string()))
 }
 
+/// [`manifest_digest`] of the files that are indexed and not deleted, which are
+/// the ones that the call graph is built from.
+fn resolver_manifests_digest(
+    conn: &rusqlite::Connection,
+    repo: &std::path::Path,
+) -> Result<String> {
+    let mut read = conn
+        .prepare(
+            "SELECT file_path FROM project_files WHERE COALESCE(parse_status, '') <> 'DELETED'",
+        )
+        .into_diagnostic()?;
+    let files = read
+        .query_map([], |row| row.get::<_, String>(0))
+        .into_diagnostic()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .into_diagnostic()?;
+    manifest_digest(&files, |path| std::fs::read_to_string(repo.join(path)).ok()).into_diagnostic()
+}
+
 pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
     let repo_path = indexer.repo_path.clone();
     let conn = indexer.storage.get_connection_mut();
@@ -1170,6 +1190,13 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
             [GO_MODULES_KEY],
         ),
     }
+    .into_diagnostic()?;
+
+    let manifests = resolver_manifests_digest(&tx, repo_path.as_std_path())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO index_metadata (key, value) VALUES (?1, ?2)",
+        (MANIFESTS_KEY, manifests),
+    )
     .into_diagnostic()?;
 
     // Honest HEAD metadata for verify fast-scope staleness (0135).

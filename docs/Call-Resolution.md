@@ -1028,10 +1028,13 @@ The import does not decide, and the lookup by name below stays, when:
 A `[lib] path` outside `src/`, or in a subfolder of it, is not read as a crate
 root: imports of that library fall to the lookup by name or to step 3.
 
-A change of `Cargo.toml` alone does not change the index of sources, so
-`ledgerful index --incremental` and the post-commit hook keep the old links. It
-takes effect with the next `ledgerful index` without `--incremental`, or with the
-first build of the call graph after a source file changes.
+A change of only a manifest builds the call graph again with the next
+`ledgerful index --incremental` when it changes what is read from it (0872).
+From a `Cargo.toml` that is the package and `[lib]` names, the folder of
+`[lib] path` and the dependency names with their folders; from a `package.json`
+its name, and that it is there; from a `tsconfig.json` or `jsconfig.json` only
+that it is there. A new version number builds nothing. The post-commit hook does
+not build the call graph for a manifest alone.
 
 Bindings are stored for a whole file. A `use` inside one function therefore
 also decides a call of that name elsewhere in the file.
