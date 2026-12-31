@@ -534,7 +534,8 @@ mod tests {
 
     #[test]
     fn the_address_has_the_prefix_of_the_mount() {
-        use crate::impact::packet::ApiRoute;
+        use super::address_of;
+        use crate::impact::packet::{ApiRoute, RouteChange};
         let row = |framework: &str, whole: &str, own: &str| ApiRoute {
             method: "GET".to_string(),
             path_pattern: "/new".to_string(),
