@@ -1341,16 +1341,20 @@ mod tests {
         let other = "cd".repeat(32);
         let trusted = vec![pinned.to_ascii_uppercase()];
         assert_eq!(
-            signer_of(Some(&pinned), &trusted),
+            signer_of(Some(&pinned), Some(&trusted)),
             (Some("abababababababab".to_string()), Some(true))
         );
         assert_eq!(
-            signer_of(Some(&other), &trusted),
+            signer_of(Some(&other), Some(&trusted)),
             (Some("cdcdcdcdcdcdcdcd".to_string()), Some(false))
         );
-        assert_eq!(signer_of(None, &trusted), (None, None));
+        assert_eq!(signer_of(None, Some(&trusted)), (None, None));
+        assert_eq!(
+            signer_of(Some(&pinned), None),
+            (Some("abababababababab".to_string()), None)
+        );
         for broken in ["", "abcd", "not a key"] {
-            assert_eq!(signer_of(Some(broken), &trusted), (None, Some(false)));
+            assert_eq!(signer_of(Some(broken), Some(&trusted)), (None, Some(false)));
         }
     }
 
