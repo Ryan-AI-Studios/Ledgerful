@@ -276,28 +276,29 @@ pub(super) fn assemble_ledger_graph(
         }
     }
 
-    // 5. The decision that this transaction made (0876). Its edge points at the
-    // transaction, so the outgoing edges do not hold it. The graph can keep the
-    // node after its ledger entry is gone, so the ledger is asked too. It comes
-    // after the fallbacks, which it must not suppress, and is not traversed.
+    // 5. The decision that this transaction made (0876), read from the ledger:
+    // the graph gets its node with the next index only, and can keep it after
+    // the entry is gone. It comes after the fallbacks, which it must not
+    // suppress, and is not traversed.
     if db
         .is_decision(full_id)
         .map_err(|e| miette::miette!("{}", e))?
-        && let Ok(edges) = query_incoming_edges(cozo, &tx_urn, &layout.root)
     {
+        let entries = db
+            .get_ledger_entries_for_tx(full_id)
+            .map_err(|e| miette::miette!("{}", e))?;
         let adr_urn = crate::platform::urn::build_urn(NodeKind::Adr, full_id);
-        for (source_urn, label, category, relation) in edges {
-            if source_urn == adr_urn && relation == "governs" && visited.insert(source_urn.clone())
-            {
-                exact_relations.push(GraphRelation {
-                    entity_id: source_urn,
-                    label,
-                    category,
-                    relation: format!("inv_{relation}"),
-                    exactness: "exact".to_string(),
-                    attribution_source: "knowledge_graph".to_string(),
-                });
-            }
+        if let Some(entry) = entries.first()
+            && visited.insert(adr_urn.clone())
+        {
+            exact_relations.push(GraphRelation {
+                entity_id: adr_urn,
+                label: format!("ADR: {}", entry.summary),
+                category: "adr".to_string(),
+                relation: "inv_governs".to_string(),
+                exactness: "exact".to_string(),
+                attribution_source: "ledger".to_string(),
+            });
         }
     }
 
