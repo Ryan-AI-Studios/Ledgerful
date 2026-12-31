@@ -206,6 +206,32 @@ fn a_method_defined_after_using_a_namespace_is_the_target() {
 }
 
 #[test]
+fn a_method_written_in_its_class_defines_no_other_class() {
+    let declared = (
+        "a.hpp",
+        "namespace ns {\nclass Widget {\npublic:\n  static int run();\n};\n}\n",
+    );
+    let caller = ("use.cpp", "int f() { return ns::Widget::run(); }\n");
+    let owner = Some("ns.Widget");
+    for inline in [
+        "class Widget {\npublic:\n  static int run() { return 0; }\n};\n",
+        "namespace other {\nclass Widget {\npublic:\n  static int run() { return 0; }\n};\n}\n",
+    ] {
+        let project = [declared, ("b.hpp", inline), caller];
+        let found = call_as(&project, "use.cpp", "run", CallKind::Direct, owner);
+        assert_eq!(found, "a.hpp", "{inline}");
+    }
+    // Control: a definition outside the class is that of `ns::Widget`.
+    let source = (
+        "a.cpp",
+        "using namespace ns;\nint Widget::run() { return 1; }\n",
+    );
+    let project = [declared, source, caller];
+    let found = call_as(&project, "use.cpp", "run", CallKind::Direct, owner);
+    assert_eq!(found, "a.cpp");
+}
+
+#[test]
 fn a_definition_whose_namespace_is_not_known_fits_one_declaration() {
     let header = ("s.h", "namespace snap {\nint pack(int a);\n}\n");
     // The two branches of the `#if` open two braces, and one closes.

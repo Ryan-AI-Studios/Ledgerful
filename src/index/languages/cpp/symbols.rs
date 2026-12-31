@@ -2,7 +2,9 @@ use super::common::{
     cpp_declarator_name, enclosing_type_name, is_nested_in_function_scope, is_public_name,
     node_text,
 };
-use crate::index::resolve::{META_C_DECLARATION, META_C_INTERNAL, META_C_SCOPE, UNKNOWN_SCOPE};
+use crate::index::resolve::{
+    META_C_DECLARATION, META_C_INTERNAL, META_C_OUTSIDE, META_C_SCOPE, UNKNOWN_SCOPE,
+};
 use crate::index::symbols::{Symbol, SymbolKind};
 use miette::{IntoDiagnostic, Result};
 use std::collections::HashMap;
@@ -382,6 +384,8 @@ fn push_function_like(
     let mut metadata = std::collections::BTreeMap::new();
     if declares_only(node, decl) {
         metadata.insert(META_C_DECLARATION.to_string(), "true".to_string());
+    } else if is_qualified_declarator(decl) {
+        metadata.insert(META_C_OUTSIDE.to_string(), "true".to_string());
     }
     if has_internal_linkage(node, above, content) {
         metadata.insert(META_C_INTERNAL.to_string(), "true".to_string());

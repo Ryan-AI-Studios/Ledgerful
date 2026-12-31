@@ -1318,17 +1318,19 @@ goes to the definition.
 - **The choice.** A declaration is left out when its own definition is among the
   candidates of the name: one of the same name in the same namespaces and types. After
   `using namespace ns;`, a definition written as `Widget::value` is that of
-  `ns::Widget::value`, unless a class `Widget` outside `ns` declares it. Behind a place
-  that the parser cannot read, as uneven braces in an `#if`, the namespace of a function
-  can be lost. When the file opened a namespace before that place, the only function that
-  fits counts. A declaration without its definition, as of a library outside the
-  project, stays. Then one candidate is the target, one in the calling file
-  wins, and several are `AMBIGUOUS`. Declarations alone are matched as before.
+  `ns::Widget::value`, unless a class `Widget` outside `ns` declares it. A method
+  written in its class belongs to that class only. Behind a place that the parser cannot
+  read, as uneven braces in an `#if`, the namespace of a function can be lost. When the
+  file opened a namespace before that place, the only function written in a namespace
+  that fits counts. A declaration without its definition, as of a library outside the
+  project, stays. Then one candidate is the target, one in the calling file wins, and
+  several are `AMBIGUOUS`. Declarations alone are matched as before.
 - **A changed declaration.** `scan --impact` and `change-context` show the callers of
   its definition when there is one.
 - **Dead code.** A declaration of a definition that is called is not listed.
 
 - **What a call names.** `Status::Bad()` goes to the `Bad` of `Status` when there is one.
+  `ns::Widget::run()` goes to the `Widget` in `ns` before another `Widget`.
   `::close()` goes only to a function outside every namespace and type.
   `std::move()` is never linked. A call on another object, as `list.size()`, is matched
   by the last name, as its type is not known. With several methods of that name it is

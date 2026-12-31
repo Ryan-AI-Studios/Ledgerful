@@ -18,6 +18,9 @@ pub(crate) const META_C_INTERNAL: &str = "cInternal";
 /// The namespaces and types around the function that its qualified name leaves
 /// out, as `ns.Outer`; or [`UNKNOWN_SCOPE`].
 pub(crate) const META_C_SCOPE: &str = "cScope";
+/// The function is defined outside its class or namespace, as `Widget::value`.
+/// More can be around it than is written, after `using namespace ns;`.
+pub(crate) const META_C_OUTSIDE: &str = "cOutside";
 /// The file has places that the parser cannot read, such as the two branches of
 /// an `#if` that open one brace each, and no namespace was found.
 pub(crate) const UNKNOWN_SCOPE: &str = "?";
@@ -35,6 +38,7 @@ pub(super) struct CFacts {
     declarations: HashSet<i64>,
     internal: HashSet<i64>,
     scopes: HashMap<i64, String>,
+    outside: HashSet<i64>,
 }
 
 impl CFacts {
@@ -47,6 +51,9 @@ impl CFacts {
         }
         if let Some(scope) = metadata.get(META_C_SCOPE) {
             self.scopes.insert(symbol_id, scope.clone());
+        }
+        if metadata.contains_key(META_C_OUTSIDE) {
+            self.outside.insert(symbol_id);
         }
     }
 }
@@ -74,6 +81,8 @@ fn own_name(c: &ResolveCandidate) -> &str {
 /// What a row of a function says of its name.
 struct Written<'a> {
     declaration: bool,
+    /// See [`META_C_OUTSIDE`].
+    outside: bool,
     scope: Option<&'a str>,
     /// See [`own_name`].
     own: &'a str,
@@ -106,9 +115,10 @@ impl Written<'_> {
     }
 
     /// Whether more can be around the function than the row says: the scope is
-    /// not known, or `Widget::value` is defined after `using namespace ns;`.
+    /// not known, or `Widget::value` is defined after `using namespace ns;`. One
+    /// that is defined inside its class says all.
     fn may_lack_scope(&self) -> bool {
-        self.scope == Some(UNKNOWN_SCOPE) || (!self.declaration && self.own.contains('.'))
+        self.scope == Some(UNKNOWN_SCOPE) || self.outside
     }
 }
 
@@ -181,6 +191,7 @@ impl ResolveInput<'_> {
             .iter()
             .map(|c| Written {
                 declaration: is_declared(c),
+                outside: facts.outside.contains(&c.symbol_id),
                 scope: facts.scopes.get(&c.symbol_id).map(String::as_str),
                 own: own_name(c),
             })
@@ -257,13 +268,19 @@ fn retain_named_owner(owner: &str, named: &mut Vec<(&ResolveCandidate, String)>)
         return;
     }
     let class = owner.rsplit('.').next().unwrap_or(owner);
-    let is_of_class = |(c, name): &(&ResolveCandidate, String)| {
-        name.strip_suffix(c.symbol_name.as_str())
-            .and_then(|around| around.strip_suffix('.'))
-            .is_some_and(|around| around.rsplit('.').next() == Some(class))
-    };
-    if named.iter().any(is_of_class) {
-        named.retain(is_of_class);
+    // All that the call names before only the class: an alias of a namespace is
+    // not known.
+    for written in [owner, class] {
+        let is_of = |(c, name): &(&ResolveCandidate, String)| {
+            name.strip_suffix(c.symbol_name.as_str())
+                .and_then(|around| around.strip_suffix('.'))
+                .and_then(|around| around.strip_suffix(written))
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        };
+        if named.iter().any(is_of) {
+            named.retain(is_of);
+            return;
+        }
     }
 }
 
@@ -281,6 +298,7 @@ struct StoredFunction {
     id: i64,
     file_id: i64,
     declaration: bool,
+    outside: bool,
     /// Internal linkage, in a file that is no header.
     hidden: bool,
     scope: Option<String>,
@@ -301,7 +319,8 @@ pub(crate) fn c_definitions(conn: &Connection) -> Result<Vec<CDefinition>> {
                     IFNULL(NULLIF(s.qualified_name, ''), s.symbol_name),
                     IFNULL(s.entrypoint_kind, '') IN ('ENTRYPOINT', 'HANDLER', 'PUBLIC_API')
                       OR EXISTS (SELECT 1 FROM structural_edges e WHERE e.callee_symbol_id = s.id)
-                      OR EXISTS (SELECT 1 FROM file_uses u WHERE u.callee_symbol_id = s.id)
+                      OR EXISTS (SELECT 1 FROM file_uses u WHERE u.callee_symbol_id = s.id),
+                    instr(IFNULL(s.metadata, ''), '\"{META_C_OUTSIDE}\"') > 0
              FROM project_symbols s
              JOIN project_files f ON f.id = s.file_id
              WHERE s.symbol_kind IN ('Function', 'Method')
@@ -327,6 +346,7 @@ pub(crate) fn c_definitions(conn: &Connection) -> Result<Vec<CDefinition>> {
             scope: row.get(6).into_diagnostic()?,
             own: row.get(7).into_diagnostic()?,
             used: row.get(8).into_diagnostic()?,
+            outside: row.get(9).into_diagnostic()?,
         };
         by_name
             .entry(row.get(0).into_diagnostic()?)
@@ -339,6 +359,7 @@ pub(crate) fn c_definitions(conn: &Connection) -> Result<Vec<CDefinition>> {
             .iter()
             .map(|function| Written {
                 declaration: function.declaration,
+                outside: function.outside,
                 scope: function.scope.as_deref(),
                 own: &function.own,
             })
