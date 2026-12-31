@@ -147,7 +147,7 @@ impl AffectedFlowsReport {
         Self::with_status(AffectedFlowsStatus::Unavailable, Vec::new())
     }
 
-    fn with_status(status: AffectedFlowsStatus, extra_notes: Vec<String>) -> Self {
+    pub(crate) fn with_status(status: AffectedFlowsStatus, extra_notes: Vec<String>) -> Self {
         let mut notes = default_notes();
         notes.extend(extra_notes);
         notes.sort();
