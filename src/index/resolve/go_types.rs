@@ -19,6 +19,19 @@ const DEPTH: usize = 32;
 /// The most types on one level of embedding.
 const LEVEL: usize = 64;
 
+/// The packages from outside whose functions hand back the types that they are
+/// given.
+const HANDING_BACK: [&str; 8] = [
+    "cmp",
+    "golang.org/x/exp/maps",
+    "golang.org/x/exp/slices",
+    "iter",
+    "maps",
+    "slices",
+    "unique",
+    "weak",
+];
+
 /// Where the type of a receiver is not known, a method of an interface is not
 /// counted beside a method of another type. `false` switches that off.
 const TYPE_METHODS_FIRST: bool = true;
@@ -79,6 +92,9 @@ enum Value {
     Written(GoType, String),
     /// Surely a type from outside the project.
     Outside,
+    /// A type from outside with type arguments: what it gives can be a type of
+    /// the project.
+    OutsideGeneric,
     Unknown,
 }
 
@@ -213,12 +229,26 @@ impl<'a> Lookup<'_, 'a> {
                     None => Value::Unknown,
                 }
             }
-            GoType::Qualified { x, paths, name } => match self.imported(from, x, paths) {
-                Some(Some(folder)) => self.of_folder(&folder, name, "").unwrap_or(Value::Unknown),
-                Some(None) => Value::Outside,
-                None if self.outside(from, x, paths) => Value::Outside,
-                None => Value::Unknown,
-            },
+            GoType::Qualified {
+                x,
+                paths,
+                name,
+                generic,
+            } => {
+                let outside = if *generic {
+                    Value::OutsideGeneric
+                } else {
+                    Value::Outside
+                };
+                match self.imported(from, x, paths) {
+                    Some(Some(folder)) => {
+                        self.of_folder(&folder, name, "").unwrap_or(Value::Unknown)
+                    }
+                    Some(None) => outside,
+                    None if self.outside(from, x, paths) => outside,
+                    None => Value::Unknown,
+                }
+            }
             GoType::Unknown => Value::Unknown,
             _ => Value::Written(written.clone(), from.to_string()),
         }
@@ -228,6 +258,18 @@ impl<'a> Lookup<'_, 'a> {
     fn outside(&self, from: &str, x: &str, paths: &[String]) -> bool {
         self.go()
             .only_outside(from, x, paths.iter().map(String::as_str))
+    }
+
+    /// Whether the import `x` is surely one of [`HANDING_BACK`].
+    fn hands_back(&self, from: &str, x: &str, paths: &[String]) -> bool {
+        paths.iter().any(|word| {
+            let path = match word.strip_prefix('=') {
+                Some(path) => path,
+                None if self.go().package(from, word).0 == x => word,
+                None => return false,
+            };
+            HANDING_BACK.contains(&path)
+        })
     }
 
     /// The members `name` of the type, by Go's rule of depth.
@@ -304,7 +346,7 @@ impl<'a> Lookup<'_, 'a> {
                 }
                 // A built-in type and a slice or map bring nothing.
                 Value::Written(..) => return,
-                Value::Outside => {
+                Value::Outside | Value::OutsideGeneric => {
                     at.hidden |= matches!(under, GoType::Qualified { .. });
                     return;
                 }
@@ -343,7 +385,7 @@ impl<'a> Lookup<'_, 'a> {
                     }
                 }
                 Value::Written(..) => {}
-                Value::Outside | Value::Unknown => at.hidden_next = true,
+                Value::Outside | Value::OutsideGeneric | Value::Unknown => at.hidden_next = true,
             }
         }
     }
@@ -467,15 +509,17 @@ impl<'a> Lookup<'_, 'a> {
                     other => self.invoke(other, i),
                 }
             }
-            Value::Outside => Value::Outside,
+            // Also a function value from outside: `sync.OnceValue(..)`.
             _ => Value::Unknown,
         }
     }
 
     fn step(&self, value: Value, step: &GoStep, from: &str) -> Value {
         match (step, value) {
+            // What a function from outside hands back is not known.
+            (GoStep::Call(_), Value::Outside) => Value::Unknown,
             (_, Value::Outside) => Value::Outside,
-            (_, Value::Unknown) => Value::Unknown,
+            (_, Value::Unknown | Value::OutsideGeneric) => Value::Unknown,
             (GoStep::Field(name), Value::Of { folder, name: ty }) => {
                 match self.member(&folder, &ty, name, from) {
                     Member::Field(written, path) => self.type_of(&written, path),
@@ -550,10 +594,18 @@ impl<'a> Lookup<'_, 'a> {
                 paths,
                 name,
                 result,
+                generic,
             } => match self.imported(from, x, paths) {
                 Some(Some(folder)) => self.call(name, &folder, "", *result, depth),
+                Some(None) if *generic || self.hands_back(from, x, paths) => Value::Unknown,
                 Some(None) => Value::Outside,
-                None if self.outside(from, x, paths) => Value::Outside,
+                None if self.outside(from, x, paths) => {
+                    if *generic {
+                        Value::Unknown
+                    } else {
+                        Value::Outside
+                    }
+                }
                 None => {
                     let held = self.package_name(x, folder, from, depth);
                     self.step(held, &GoStep::Method(name.clone(), *result), from)
@@ -588,7 +640,7 @@ pub(super) fn typed_method(
     let lookup = Lookup { input, index };
     let found = match lookup.value(&expr, caller, 0) {
         Value::Unknown => return None,
-        Value::Outside | Value::Written(..) => unresolved(name),
+        Value::Outside | Value::OutsideGeneric | Value::Written(..) => unresolved(name),
         Value::Of { folder, name: ty } => match lookup.member(&folder, &ty, name, caller) {
             Member::Methods(rows) => {
                 let targets = input

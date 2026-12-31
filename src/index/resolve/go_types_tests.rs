@@ -390,6 +390,97 @@ fn an_unknown_type_is_matched_by_name_and_an_interface_gives_way() {
     );
 }
 
+const GENERIC: File = (
+    "app/gen.go",
+    r#"package main
+
+import (
+	"maps"
+	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"example.org/lib"
+)
+
+type Config struct{}
+
+func (Config) Reload() {}
+func (Config) Close()  {}
+func (Config) Load()   {}
+
+type Holder struct {
+	p   atomic.Pointer[Config]
+	all []*atomic.Pointer[Config]
+}
+
+type Wraps struct{ atomic.Pointer[Config] }
+
+var shared atomic.Pointer[Config]
+
+func opened() {
+	f, _ := os.Open("a")
+	f.Close()
+}
+
+func direct(p *atomic.Pointer[Config]) { p.Load() }
+
+func loaded(p *atomic.Pointer[Config]) { p.Load().Reload() }
+
+func held(h Holder) {
+	h.p.Load().Reload()
+	h.all[0].Load().Reload()
+}
+
+func global() { shared.Load().Reload() }
+
+func embedded(w Wraps) { w.Load().Reload() }
+
+func collected(m map[int]*Config) {
+	for _, c := range slices.Collect(maps.Values(m)) {
+		c.Reload()
+	}
+	all := slices.Collect(maps.Values(m))
+	all[0].Reload()
+}
+
+func argued() {
+	v := lib.Make[Config]()
+	v.Reload()
+	w := lib.Pair[Config, int](1)
+	w.Reload()
+}
+
+func once() {
+	get := sync.OnceValue(func() *Config { return nil })
+	get().Reload()
+}
+
+func other() {
+	v := lib.Make()
+	v.Reload()
+}
+"#,
+);
+
+#[test]
+fn a_generic_from_outside_can_hand_back_a_type_of_the_project() {
+    let found = |caller: &str| targets(&[MODULE, GENERIC], "app/gen.go", caller);
+    let reload = "app/gen.go:Config.Reload";
+    let load = "UNRESOLVED Load";
+    assert_eq!(found("opened"), ["UNRESOLVED Close"]);
+    assert_eq!(found("direct"), [load]);
+    assert_eq!(found("loaded"), [load, reload]);
+    assert_eq!(found("held"), [load, reload, load, reload]);
+    assert_eq!(found("global"), [load, reload]);
+    assert_eq!(found("embedded"), [load, reload]);
+    assert_eq!(found("collected"), [reload, reload]);
+    assert_eq!(found("argued"), [reload, reload]);
+    assert_eq!(found("once"), [reload]);
+    assert_eq!(found("other"), ["UNRESOLVED Reload"]);
+}
+
 #[test]
 fn test_types_and_dot_imports() {
     let project: &[File] = &[

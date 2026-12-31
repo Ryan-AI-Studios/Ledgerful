@@ -354,7 +354,13 @@ impl<'t> Receivers<'_, 't> {
     }
 
     /// `x.name(..)`
-    fn member_call(&self, selector: Node<'t>, result: usize, depth: usize) -> Option<GoExpr> {
+    fn member_call(
+        &self,
+        selector: Node<'t>,
+        result: usize,
+        generic: bool,
+        depth: usize,
+    ) -> Option<GoExpr> {
         let operand = selector.child_by_field_name("operand")?;
         let name = node_text(selector.child_by_field_name("field")?, self.content);
         if let Some((x, paths)) = self.package_name(operand) {
@@ -363,6 +369,7 @@ impl<'t> Receivers<'_, 't> {
                 paths,
                 name,
                 result,
+                generic,
             };
             return Some(GoExpr::of(start));
         }
@@ -381,6 +388,23 @@ impl<'t> Receivers<'_, 't> {
                 let named = written.child_by_field_name("type")?;
                 if named.kind() == "type_identifier" {
                     return self.named_call(node_text(named, self.content), result);
+                }
+                // `x.f[A, B](..)` of an import.
+                if let (Some(x), Some(name)) = (
+                    named.child_by_field_name("package"),
+                    named.child_by_field_name("name"),
+                ) {
+                    let x = node_text(x, self.content);
+                    let paths = import_words(&self.names.imports_of(&x, named.start_byte()));
+                    if !paths.is_empty() {
+                        return Some(GoExpr::of(GoStart::QualifiedCall {
+                            x,
+                            paths,
+                            name: node_text(name, self.content),
+                            result,
+                            generic: true,
+                        }));
+                    }
                 }
             }
             return self.of_type(written, written.start_byte());
@@ -401,7 +425,10 @@ impl<'t> Receivers<'_, 't> {
                     _ => self.named_call(name.clone(), result),
                 }
             }
-            "selector_expression" => self.member_call(function, result, depth),
+            "selector_expression" => {
+                let generic = node.child_by_field_name("type_arguments").is_some();
+                self.member_call(function, result, generic, depth)
+            }
             // `f[T](..)`
             "index_expression" => {
                 let named = function.child_by_field_name("operand")?;
@@ -409,7 +436,7 @@ impl<'t> Receivers<'_, 't> {
                     "identifier" if !self.names.is_local(&node_text(named, self.content), at) => {
                         self.named_call(node_text(named, self.content), result)
                     }
-                    "selector_expression" => self.member_call(named, result, depth),
+                    "selector_expression" => self.member_call(named, result, true, depth),
                     _ => None,
                 }
             }

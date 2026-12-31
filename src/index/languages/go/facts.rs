@@ -29,6 +29,9 @@ pub(crate) enum GoType {
         x: String,
         paths: Vec<String>,
         name: String,
+        /// Written with type arguments, as `atomic.Pointer[T]`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        generic: bool,
     },
     /// A slice, an array or `...T`: its element.
     Slice(Box<GoType>),
@@ -91,6 +94,9 @@ pub(crate) enum GoStart {
         paths: Vec<String>,
         name: String,
         result: usize,
+        /// Written with type arguments, as `x.name[T](..)`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        generic: bool,
     },
 }
 
@@ -186,6 +192,7 @@ impl Written<'_> {
             paths,
             name: node_text(name, self.content),
             x,
+            generic: false,
         }
     }
 
@@ -214,8 +221,8 @@ impl Written<'_> {
             ),
             "pointer_type" | "parenthesized_type" | "parenthesized_expression" => first(),
             "unary_expression" => child("operand"),
-            "generic_type" => child("type"),
-            "index_expression" => child("operand"),
+            "generic_type" => with_arguments(child("type")),
+            "index_expression" => with_arguments(child("operand")),
             "slice_type" | "array_type" | "implicit_length_array_type" => {
                 GoType::Slice(Box::new(child("element")))
             }
@@ -301,6 +308,14 @@ impl Written<'_> {
         }
         GoDecl::Interface { embedded }
     }
+}
+
+/// `written` with type arguments.
+fn with_arguments(mut written: GoType) -> GoType {
+    if let GoType::Qualified { generic, .. } = &mut written {
+        *generic = true;
+    }
+    written
 }
 
 /// The names of the type parameters of a type, a function, or the receiver of a
