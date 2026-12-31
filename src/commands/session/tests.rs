@@ -103,6 +103,7 @@ fn human_summary_is_ten_lines_and_not_json() {
     let text = format_human(&envelope);
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 10, "human summary must be 10 lines: {text}");
+    assert!(text.contains("files in the last 30 days"), "{text}");
     assert!(text.starts_with("Ledgerful session"));
     assert!(
         serde_json::from_str::<serde_json::Value>(&text).is_err(),

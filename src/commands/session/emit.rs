@@ -1,6 +1,6 @@
 //! Human / JSON emit for session briefing.
 
-use super::packet::SessionEnvelope;
+use super::packet::{SESSION_HOTSPOT_DAYS, SessionEnvelope};
 use crate::impact::budget::{
     AnalysisCompleteness, CompletenessStop, HOTSPOTS_BUDGET_WARN, is_overall_stop,
 };
@@ -87,7 +87,7 @@ pub(crate) fn format_human(envelope: &SessionEnvelope) -> String {
             envelope.change_context.read_set_capped
         ),
         format!(
-            "  hotspots: {} files (tests excluded)",
+            "  hotspots: {} files in the last {SESSION_HOTSPOT_DAYS} days (tests excluded)",
             envelope.hotspots.files.len()
         ),
         format!(

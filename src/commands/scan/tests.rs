@@ -380,7 +380,8 @@ fn pr_affected_flows_unavailable_without_db_does_not_create_state() {
             is_staged: true,
         }],
     };
-    let flows = compute_pr_scan_affected_flows(&layout, &snapshot);
+    let config = crate::config::model::Config::default();
+    let flows = compute_pr_scan_affected_flows(&layout, &config, &snapshot, "HEAD~1", "HEAD");
     assert_eq!(flows.status, AffectedFlowsStatus::Unavailable);
     assert!(
         !layout.state_dir.exists(),

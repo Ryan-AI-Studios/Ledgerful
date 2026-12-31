@@ -378,4 +378,6 @@ fn relative_dot_entity_is_accepted_and_keeps_the_signature_chain() {
         String::from_utf8_lossy(&verify.stdout),
         String::from_utf8_lossy(&verify.stderr)
     );
+    let printed = String::from_utf8_lossy(&verify.stdout);
+    assert!(printed.contains("1 valid, 0 invalid"), "{printed}");
 }

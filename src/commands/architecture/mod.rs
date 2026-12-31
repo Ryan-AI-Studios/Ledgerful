@@ -292,6 +292,18 @@ enum ReportedViolation {
     Classified(ClassifiedViolation),
 }
 
+/// Violations the text output names; the rest are counted.
+const NAMED_VIOLATIONS: usize = 10;
+
+impl ReportedViolation {
+    fn violation(&self) -> &Violation {
+        match self {
+            Self::Unclassified(violation) => violation,
+            Self::Classified(classified) => &classified.violation,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ReportedCycleGroup {
@@ -503,12 +515,24 @@ fn render_human(envelope: &ArchitectureEnvelope) -> String {
     if let Some(findings) = &envelope.findings {
         let _ = writeln!(
             text,
-            "Cross-component edges {} ({} unconstrained)\nViolations {}\nCycle groups {}",
+            "Cross-component edges {} ({} unconstrained)\nViolations {}",
             findings.mapping.cross_component_edges,
             findings.unconstrained_cross_edges,
             findings.violations.len(),
-            findings.cycle_groups.len(),
         );
+        for reported in findings.violations.iter().take(NAMED_VIOLATIONS) {
+            let violation = reported.violation();
+            let _ = writeln!(
+                text,
+                "  {}: {} -> {}",
+                violation.rule_id, violation.src_path, violation.dst_path,
+            );
+        }
+        let rest = findings.violations.len().saturating_sub(NAMED_VIOLATIONS);
+        if rest > 0 {
+            let _ = writeln!(text, "  ... and {rest} more (`--json` lists all)");
+        }
+        let _ = writeln!(text, "Cycle groups {}", findings.cycle_groups.len());
     }
     if let Some(compared) = &envelope.comparison {
         let violations = &compared.counts.violations;

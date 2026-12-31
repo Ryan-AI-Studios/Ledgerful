@@ -128,7 +128,7 @@ impl<'a> ProposalCheckout<'a> {
         .map_err(|error| limit_or(error, "STORAGE_UNAVAILABLE"))?;
         observation.allow_regular_pack_index_cache = true;
         observation
-            .observe_local_git_config_with(true)
+            .observe_local_git_config()
             .map_err(|error| limit_or(error, "UNSUPPORTED_REPO"))?;
         let guard = observation
             .confirm_scoped_guard(layout, origin, expected_head)

@@ -327,6 +327,13 @@ fn architecture_human_summary_never_prints_pass_words() {
 }
 
 #[test]
+fn architecture_human_summary_names_each_violation() {
+    let text = render_human(&envelope(edge_set(&[FORWARD]), None));
+    assert!(text.contains("Violations 1\n  "), "{text}");
+    assert!(text.contains(": src/a/x.rs -> src/b/x.rs\n"), "{text}");
+}
+
+#[test]
 fn architecture_fail_decision_matrix() {
     for (observation, no_baseline_fails) in [
         (Observation::Findings, true),

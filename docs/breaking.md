@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Routes of a range, failure output and text fixes (0888)
+
+- `scan --pr` and `review` read the symbols and callers of the range. With an index, `affectedFlows` (in `review`: `contracts`) can list routes where it listed none. The status is `incomplete` when the call graph or the symbols of a changed file cannot be read. The risk level of `scan --pr` is unchanged, and so is `schemaVersion`.
+- `stdout_summary` and `stderr_summary` of a verify result hold the whole stream up to 4,000 characters. A longer one keeps its first lines, its end and, when the end does not hold it, the first line that reports a failure with what follows; `... N lines left out ...` marks each cut. A line longer than 600 characters is cut.
+- `failureDetail` (text and `verify --json`) holds `stderr:` and `stdout:` sections when both streams have text, and can have many lines. Before, it was stderr alone when stderr had text.
+- `verify --signatures --chain` and `--against-export --signatures` print the `Signature verification summary` line. `--against-export` adds a line `Compared with export ...`.
+- `hotspots explain` lists one coupling for each other file, also in `--json` (`couplings`, `couplingsAudit`).
+- The hotspots line of `session` reads `N files in the last 30 days (tests excluded)`.
+- `architecture check` as text names the first ten violations below `Violations N`.
+
 ### A Go function written once for each system is linked (0880)
 
 - A call of a function that is written in several files of one package, such as `Open` in `open_unix.go` and `open_windows.go`, is now stored as `RESOLVED` with a row for each of them. Before, it was one `AMBIGUOUS` row without a target. So a change of either names its callers, `ask "who calls"` finds them, and dead code, hotspots and counts of links can change. `riskLevel` can be higher.

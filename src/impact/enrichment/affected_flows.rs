@@ -16,8 +16,10 @@ use crate::impact::enrichment::blast::{
 use crate::impact::enrichment::edge_confidence::{ConfidenceClass, confidence_class};
 use crate::impact::enrichment::{previous_version, removed_callers};
 use crate::impact::packet::{
-    BlastEdge, BlastRadius, ChangedFile, ImpactPacket, SymbolChange, primary_changes,
+    AnalysisStatus, BlastEdge, BlastRadius, ChangedFile, ImpactPacket, PreviousContent,
+    SymbolChange, primary_changes,
 };
+use crate::index::call_graph::{CallGraphState, call_graph_state};
 use crate::index::derived_rows::{self, DerivedTable};
 use crate::index::route_identity::{RouteKey, RouteRef, route_keys};
 use inline_handlers::InlineCalls;
@@ -964,6 +966,101 @@ pub(crate) fn attach_route_blast(
     let blast = blast.map_err(|e| miette::miette!("failed to compute the blast radius: {e}"))?;
     packet.set_blast_radius(Some(blast));
     Ok(())
+}
+
+/// The flows of a commit range for `scan --pr`: the matches and blast radius of
+/// `change-context`, from a packet of the range. Reads the store only.
+pub(crate) fn compute_range_affected_flows(
+    conn: &Connection,
+    project_root: &Path,
+    config: &Config,
+    packet: &mut ImpactPacket,
+) -> AffectedFlowsReport {
+    let unavailable = |note: String| {
+        AffectedFlowsReport::with_status(AffectedFlowsStatus::Unavailable, vec![note])
+    };
+    if let Err(e) = attach_route_blast(conn, project_root, config, packet) {
+        return unavailable(format!("callers could not be read: {e}"));
+    }
+    let opts = AffectedFlowsOpts {
+        head_hash: packet.head_hash.clone(),
+    };
+    match compute_packet_affected_flows(conn, packet, &opts) {
+        Ok(report) => mark_unread_range(conn, project_root, packet, report),
+        Err(e) => unavailable(format!("affected_flows compute failed: {e}")),
+    }
+}
+
+/// For a commit range: a report built without the symbols or the callers of the
+/// change is `incomplete`, so that no count of 0 reads as all-clear.
+pub(crate) fn mark_unread_range(
+    conn: &Connection,
+    project_root: &Path,
+    packet: &ImpactPacket,
+    mut report: AffectedFlowsReport,
+) -> AffectedFlowsReport {
+    if !matches!(
+        report.status,
+        AffectedFlowsStatus::Available | AffectedFlowsStatus::EmptyMap
+    ) {
+        return report;
+    }
+    let mut notes = Vec::new();
+    if packet.change_basis.base_commit.is_none() {
+        notes.push("The merge base of the range was not found.".to_string());
+    }
+    let mut has_code_change = false;
+    for change in primary_changes(&packet.changes) {
+        let unread = matches!(
+            change.analysis_status.symbols,
+            AnalysisStatus::ReadFailed | AnalysisStatus::ExtractionFailed
+        ) && !project_root.join(&change.path).is_dir();
+        let code = change.symbols.as_ref().is_some_and(|s| !s.is_empty());
+        // The run reads the files on disk, which can differ from the range head.
+        let not_compared = code
+            && change.status != "Added"
+            && packet
+                .change_basis
+                .files
+                .as_ref()
+                .and_then(|files| files.get(&change.path))
+                .is_some_and(|basis| basis.previous == PreviousContent::Unknown);
+        if unread || not_compared {
+            notes.push(format!(
+                "Symbols of {} could not be read as the range has them.",
+                change.path.display()
+            ));
+        }
+        has_code_change |= code || change.status == "Deleted";
+    }
+    if has_code_change && !call_graph_is_whole(conn) {
+        notes.push(
+            "Callers may be missing: the call graph is absent or incomplete. Run `ledgerful index --analyze-graph`."
+                .to_string(),
+        );
+    }
+    if !notes.is_empty() {
+        report.status = AffectedFlowsStatus::Incomplete;
+        report.notes.extend(notes);
+        report.notes.sort();
+        report.notes.dedup();
+    }
+    report
+}
+
+fn call_graph_is_whole(conn: &Connection) -> bool {
+    let has_rows = |sql: &str| {
+        conn.query_row(sql, [], |row| row.get::<_, bool>(0))
+            .unwrap_or(false)
+    };
+    match call_graph_state(conn) {
+        Ok(CallGraphState::Complete) => true,
+        Ok(CallGraphState::NeverBuilt) => {
+            has_rows("SELECT EXISTS(SELECT 1 FROM structural_edges)")
+                || has_rows("SELECT EXISTS(SELECT 1 FROM file_uses)")
+        }
+        Ok(CallGraphState::Incomplete) | Err(_) => false,
+    }
 }
 
 /// Compute affected HTTP flows for a change set.

@@ -1,4 +1,4 @@
-use super::git::{files_changed_between, files_changed_since, parse_pr_range};
+use super::git::{files_changed_between, files_changed_since, parse_pr_range, resolve_commit_oid};
 use super::validate::{
     validate_blast_depth_requires_impact, validate_mode_requires_impact, validate_scan_args,
     validate_timeout_requires_impact,
@@ -6,11 +6,12 @@ use super::validate::{
 use crate::cli::args::ScanImpactMode;
 use crate::commands::scan_pr::{HistoryEnrichment, PrScanContext, PrScanReport};
 use crate::config::load::load_config;
+use crate::config::model::Config;
 use crate::git::FileChange;
 use crate::git::RepoSnapshot;
 use crate::git::diff::get_diff_summary;
 use crate::git::metadata::{DEFAULT_MAX_COMMITS, collect_path_history};
-use crate::git::repo::{get_head_info, merge_base_with_head, open_repo};
+use crate::git::repo::{get_head_info, merge_base_of, merge_base_with_head, open_repo};
 use crate::git::status::get_repo_status;
 use crate::output::human::print_scan_summary;
 use crate::output::table::{apply_table_style, resolve_table_style};
@@ -500,7 +501,9 @@ pub fn execute_scan_with_save(
         // Soft-open test_gaps + affected_flows: existence-check only; never
         // init_with_layout (0115 / 0118).
         let test_gaps = compute_pr_scan_test_gaps(&layout, &snapshot);
-        let affected_flows = compute_pr_scan_affected_flows(&layout, &snapshot);
+        let config = crate::config::load::load_config_or_default_warn(&layout);
+        let affected_flows =
+            compute_pr_scan_affected_flows(&layout, &config, &snapshot, &base, &head);
         let report = PrScanReport::new_with_test_gaps(
             PrScanContext {
                 base_ref: base,
@@ -799,16 +802,17 @@ pub(crate) fn compute_pr_scan_test_gaps(
 ///
 /// - Missing `ledger.db` → `unavailable` without creating any state.
 /// - Open via `open_read_only_sqlite_only` only (never `init_with_layout`).
-/// - File-path seeds only (no symbol resolution / no blast on this path).
+/// - Symbols and callers as `change-context --base-ref` reads them (0888).
 pub(crate) fn compute_pr_scan_affected_flows(
     layout: &Layout,
+    config: &Config,
     snapshot: &RepoSnapshot,
+    base_ref: &str,
+    head_ref: &str,
 ) -> crate::impact::enrichment::affected_flows::AffectedFlowsReport {
-    use crate::git::ChangeType;
     use crate::impact::enrichment::affected_flows::{
-        AffectedFlowsOpts, AffectedFlowsReport, compute_pr_affected_flows_soft,
+        AffectedFlowsReport, AffectedFlowsStatus, compute_range_affected_flows,
     };
-    use crate::impact::packet::{ChangedFile, FileAnalysisStatus};
 
     let db_path = layout.state_subdir().join("ledger.db");
     if !db_path.exists() {
@@ -819,40 +823,29 @@ pub(crate) fn compute_pr_scan_affected_flows(
         Ok(s) => s,
         Err(_) => return AffectedFlowsReport::unavailable(),
     };
-    let conn = storage.get_connection();
+    let root = layout.root.as_std_path();
 
-    let changes: Vec<ChangedFile> = snapshot
-        .changes
-        .iter()
-        .map(|c| {
-            let (status, old_path) = match &c.change_type {
-                ChangeType::Added => ("Added".to_string(), None),
-                ChangeType::Modified => ("Modified".to_string(), None),
-                ChangeType::Deleted => ("Deleted".to_string(), None),
-                ChangeType::Renamed { old_path } => ("Renamed".to_string(), Some(old_path.clone())),
-            };
-            ChangedFile {
-                path: c.path.clone(),
-                status,
-                old_path,
-                is_staged: c.is_staged,
-                symbols: None,
-                imports: None,
-                runtime_usage: None,
-                analysis_status: FileAnalysisStatus::default(),
-                analysis_warnings: Vec::new(),
-                api_routes: Vec::new(),
-                data_models: Vec::new(),
-                ci_gates: Vec::new(),
-            }
-        })
-        .collect();
-
-    let opts = AffectedFlowsOpts {
-        head_hash: snapshot.head_hash.clone(),
+    let mut packet = match crate::impact::orchestrator::map_snapshot_to_packet_with_progress(
+        snapshot.clone(),
+        root,
+        true,
+    ) {
+        Ok(packet) => packet,
+        Err(e) => {
+            return AffectedFlowsReport::with_status(
+                AffectedFlowsStatus::Unavailable,
+                vec![format!("changed files could not be read: {e}")],
+            );
+        }
     };
-    // No blast on PR soft path (index-free CI default; kinds 1–3 only).
-    compute_pr_affected_flows_soft(Some(conn), &changes, None, &opts)
+    packet.analysis_mode = crate::commands::review::REVIEW_ANALYSIS_MODE.to_string();
+    let base = resolve_commit_oid(root, base_ref).ok();
+    let head = resolve_commit_oid(root, head_ref).ok();
+    if let (Some(base), Some(head), Ok(repo)) = (base, head, open_repo(root)) {
+        packet.change_basis.base_commit = merge_base_of(&repo, &base, &head);
+        packet.change_basis.head_commit = Some(head);
+    }
+    compute_range_affected_flows(storage.get_connection(), root, config, &mut packet)
 }
 
 /// Range state and Files changed lines for `scan --pr --format text`.

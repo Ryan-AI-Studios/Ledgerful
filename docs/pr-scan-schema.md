@@ -109,7 +109,7 @@ ledgerful scan --pr main...HEAD --format text
 | `historyWindowCommits` | integer (u32) | How many commits were walked for history enrichment (≤ bound, default 1000). |
 | `historyTruncated` | boolean | `true` if the walk stopped because it hit the max-commit bound. Without this, `churn` would look absolute when it is bounded. |
 | `testGaps` | object | **Always present** (0115, additive on schema **v2** — no v3 bump). Structural test-mapping gaps for changed source paths. Soft-opens `ledger.db` read-only only; never runs index or `init_with_layout`. CI without an index → `status: "unavailable"` (honest default, not a product failure). File-level only on this path (no symbol resolution). |
-| `affectedFlows` | object | **Always present** (0118, additive on schema **v2** — no v3 bump). Registered HTTP routes touched by the change set. Soft-opens `ledger.db` read-only only; never runs index or `init_with_layout`. CI without an index → `status: "unavailable"`. File-path seeds only on this path (no blast). **Route map ≠ CRG call-chain traces.** |
+| `affectedFlows` | object | **Always present** (0118, additive on schema **v2** — no v3 bump). Registered HTTP routes touched by the change set. Soft-opens `ledger.db` read-only only; never runs index or `init_with_layout`. CI without an index → `status: "unavailable"`. Symbols and callers are read as `change-context --base-ref` reads them (0888); `status` is `incomplete` when they cannot be read. The files are read from disk, so check out the head of the range. `riskLevel` does not use this field. **Route map ≠ CRG call-chain traces.** |
 
 ### `testGaps` field reference
 
@@ -133,7 +133,7 @@ Since 0833 a JavaScript or TypeScript test file that uses a file's code outside 
 
 | Field | Type | Description |
 |---|---|---|
-| `status` | string | `available` \| `empty_map` \| `missing_table` \| `no_change_seeds` \| `unavailable` \| `incomplete` (route rows can be missing; run `ledgerful index --incremental`). Never bare `"empty"`. |
+| `status` | string | `available` \| `empty_map` \| `missing_table` \| `no_change_seeds` \| `unavailable` \| `incomplete` (route rows can be missing, or the callers of a range could not be read; see `notes`). Never bare `"empty"`. |
 | `flowCount` / `flowTotal` | integer | Matched routes after / before the library cap (**20**). |
 | `flowCapped` | boolean | `true` when `flows` list was truncated. |
 | `flows` | array | Capped entries: `method`, `pathPattern`, optional `handlerSymbolName` / `handlerFile`, `framework`, `matchKind`, optional `routeConfidence` / `confidenceClass` / `evidence`. |
