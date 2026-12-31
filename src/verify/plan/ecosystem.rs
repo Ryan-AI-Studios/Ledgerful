@@ -101,6 +101,12 @@ impl FastEcosystem {
     }
 }
 
+/// 0874: true when this repository has no fast planner at all, the 0687 case.
+/// Judged with `RustCrates::Absent`, as `fast_planner_owns_repository` is.
+pub(crate) fn has_no_fast_planner(profile: &RepositoryProfile, repo_root: &Path) -> bool {
+    FastEcosystem::for_repository(profile, RustCrates::Absent, repo_root).is_none()
+}
+
 /// 0697, 0705: true when `--scope fast` has a Deno, Python, Go or Node planner for this
 /// repository, judged with `RustCrates::Absent`: a root Rust project (`profile.rust`)
 /// already selects Cargo, and the caller returns early when nested crates were

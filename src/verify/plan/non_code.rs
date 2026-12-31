@@ -66,6 +66,37 @@ pub(super) fn is_git_ignore_file(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == ".gitignore")
 }
 
+const DOC_OR_IMAGE_EXTS: &[&str] = &[
+    "md", "mdx", "txt", "rst", "adoc", "pdf", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico",
+    "bmp", "avif", "tif", "tiff",
+];
+
+/// 0874: a document, an image or a `.gitignore`: what a project without a
+/// planner may leave without a check. A `.txt` that lists dependencies or drives
+/// a build is none of these.
+pub(crate) fn is_document_or_image(path: &Path) -> bool {
+    if is_git_ignore_file(path) {
+        return true;
+    }
+    let norm = normalize_cheap_path(path);
+    let name = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .to_ascii_lowercase();
+    if name == "cmakelists.txt"
+        || (name.ends_with(".txt")
+            && (name.contains("requirements") || name.contains("constraints")))
+    {
+        return false;
+    }
+    match name.rsplit_once('.') {
+        Some((_, ext)) => DOC_OR_IMAGE_EXTS.contains(&ext),
+        // README, LICENSE, NOTICE and the like, in any folder.
+        None => super::python::is_root_project_document(&name),
+    }
+}
+
 /// Packaging templates or the bump-manifests scripts (A2 inject trigger).
 pub(crate) fn is_packaging_or_bump_script(path: &Path) -> bool {
     let norm = normalize_cheap_path(path);
@@ -345,6 +376,39 @@ mod tests {
             "packaging/homebrew/ledgerful.rb"
         )));
         assert!(!is_packaging_or_bump_script(Path::new("CHANGELOG.md")));
+    }
+
+    #[test]
+    fn documents_and_images_are_told_from_other_files() {
+        for path in [
+            "README.md",
+            "LICENSE",
+            "packages/a/NOTICE",
+            "notes/guide.md",
+            "notes.txt",
+            "a.PNG",
+            "img/favicon.ico",
+            "manual.pdf",
+            "sub/.gitignore",
+        ] {
+            assert!(is_document_or_image(Path::new(path)), "{path}");
+        }
+        for path in [
+            "app.rb",
+            "index.php",
+            "App.cs",
+            "main.swift",
+            "lib/a.ex",
+            "settings.yml",
+            "docs/conf.yml",
+            "Gemfile",
+            "requirements.txt",
+            "constraints-dev.txt",
+            "CMakeLists.txt",
+            "readme.sh",
+        ] {
+            assert!(!is_document_or_image(Path::new(path)), "{path}");
+        }
     }
 
     #[test]

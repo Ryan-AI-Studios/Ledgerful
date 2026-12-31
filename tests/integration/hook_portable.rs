@@ -118,3 +118,32 @@ fn installed_hooks_run_under_sh() {
         assert!(stdout.contains("Push blocked by verification"), "{stdout}");
     }
 }
+
+/// 0874: the steps for open work follow exit 1 only, which an older binary
+/// also ends with.
+#[cfg(unix)]
+#[test]
+fn ledger_gate_names_the_steps_for_exit_1_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let bin = tmp.path().join("bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    setup_git_repo(&repo);
+    init(&repo);
+
+    for (code, steps) in [(1, true), (3, false)] {
+        // The stand-in also shows that the hook told it who is asking.
+        stand_in(
+            &bin,
+            &format!("#!/bin/sh\n[ \"$LEDGERFUL_LEDGER_GATE\" = 1 ] || exit 9\nexit {code}\n"),
+        );
+        let output = run_hook(&repo, "pre-commit", &bin);
+        assert_eq!(output.status.code(), Some(1), "{code}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for text in ["ledger reconcile --all", "--no-verify"] {
+            assert_eq!(stdout.contains(text), steps, "{code} {text}: {stdout}");
+        }
+        assert!(stdout.contains("Blocked"), "{stdout}");
+    }
+}

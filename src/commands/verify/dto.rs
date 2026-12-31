@@ -65,6 +65,13 @@ pub struct VerifyCliJson {
     /// schemaVersion stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "fastCheck")]
     pub fast_check: Option<FastCheckJson>,
+    /// Changed files that no check of a passing fast run covers, where no
+    /// `fastCheck` says so (0874). At most 20 paths; `notExaminedCount` counts
+    /// all. Omitted when there is none. schemaVersion stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_examined_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_examined_paths: Vec<String>,
     /// `baseRef`, `baseCommit` and `baseUsed`. schemaVersion stays 1.
     #[serde(flatten)]
     pub base: Option<VerifyBaseJson>,
@@ -207,6 +214,8 @@ impl VerifyCliJson {
             execution_assurance: Some(execution_assurance),
             selection_evidence: None,
             fast_check: None,
+            not_examined_count: None,
+            not_examined_paths: Vec::new(),
             base: None,
         }
     }

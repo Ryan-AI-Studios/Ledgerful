@@ -6,6 +6,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in a project without a planner (such as Ruby, PHP, C#, Swift or Elixir), `verify --scope fast` now refuses every uncommitted change that is no document, image or `.gitignore`, and exits 1. Before, it said that there was nothing it examines, or that it planned no step, and exited 0. A push with such uncommitted changes is now stopped by the pre-push hook (0874).
+
+**Breaking:** the ledger gate hook (`ledger-gate:v4`) prints the steps for open transactions and drift, and the `--no-verify` bypass, only when the check ends with exit 1. Under `LEDGERFUL_LEDGER_GATE`, which the hook sets, `ledger status --exit-code` ends with 3 for every other reason: an unreadable configuration, a bad signature, a damaged database. An installed older block is replaced by `init`, `doctor --apply-hook-refresh` and `update --repair-hooks` (0874).
+
 **Breaking:** `ledger adr update-status`, `link` and `review` accept only decisions, the entries that `ledger adr list` shows. Before, they also changed any other entry and reported success. The `ID` column of `ledger adr list` is now the start of the transaction ID, which these commands take, not a row number; a number of fewer than 8 digits is refused. `--json` is unchanged: pass `txId`, not `id`. Details in `docs/breaking.md` (0873).
 
 **Breaking:** `reset --include-ledger` now also removes the graph store `ledger.cozo` and the files beside it, which held summaries, reasons and transaction IDs of the removed ledger. The next run no longer says that the database was gone. Without the option the store is listed as preserved. Details in `docs/breaking.md` (0873).
@@ -57,6 +61,9 @@ A decision is in the graph from the next graph build, as `proposed`, not only af
 
 ### Fixed
 
+- A passing fast run of a Rust project names the changed files that no check covers: a `Not examined:` line, and `notExaminedCount` and `notExaminedPaths` in the JSON (0874).
+- `ledger status` on a database with a missing ledger table gives the advice of `doctor` (0874).
+- `security impact` says after `N of M policies match changed files` that this is declared coverage and no enforcement, also when nothing matches (0874).
 - `index --incremental` now builds the call graph again when only a `Cargo.toml`, `package.json`, `tsconfig.json` or `jsconfig.json` changed in a way that moves a link, such as another `[lib] name`. Before, they said `Up to date, not built again` and kept the old links until `ledgerful index`. A new version number builds nothing (0872).
 - A `git commit` of a file with an open transaction was refused with "already has a PENDING transaction" when other transactions were open too, also in observe mode. The commit now records the transaction of its own file or folder, and the others stay open (0867).
 - `change-context` on a damaged `ledger.db` or graph store gives the same advice as `doctor` in `nextActions`, in place of `init` and `index --incremental`, which fail on it (0867).

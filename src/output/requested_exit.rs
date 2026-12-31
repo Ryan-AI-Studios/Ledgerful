@@ -13,6 +13,12 @@ pub fn request_exit(code: i32) {
     let _ = REQUESTED.compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
 }
 
+/// Record `code` in place of one recorded before (0874): the ledger gate hook
+/// tells its reasons apart by the code, and a bad signature has recorded 1.
+pub fn replace_exit(code: i32) {
+    REQUESTED.store(code, Ordering::SeqCst);
+}
+
 /// Take the requested exit code (if any) and reset. Used by `main`.
 pub fn take_requested_exit_code() -> Option<i32> {
     let c = REQUESTED.swap(0, Ordering::SeqCst);
@@ -30,5 +36,10 @@ mod tests {
         request_exit(1);
         assert_eq!(take_requested_exit_code(), Some(2));
         assert_eq!(take_requested_exit_code(), None);
+
+        // The same test, since the code is one value for the whole process.
+        request_exit(1);
+        replace_exit(3);
+        assert_eq!(take_requested_exit_code(), Some(3));
     }
 }

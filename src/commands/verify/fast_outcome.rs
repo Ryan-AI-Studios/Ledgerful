@@ -345,6 +345,25 @@ fn path_list(paths: &[String]) -> String {
     }
 }
 
+/// 0874: the changed files that a run without an outcome did not examine.
+pub(super) fn not_examined_line(paths: &[String]) -> Option<String> {
+    (!paths.is_empty()).then(|| {
+        format!(
+            "Not examined: {} (the fast check has no rule for these files).",
+            path_list(paths)
+        )
+    })
+}
+
+/// The `notExaminedPaths` of the JSON, cut as `uncheckedPaths` is, and the
+/// `notExaminedCount` of all of them.
+pub(super) fn not_examined_json(paths: &[String]) -> (Option<usize>, Vec<String>) {
+    (
+        (!paths.is_empty()).then_some(paths.len()),
+        paths.iter().take(JSON_PATHS_LIMIT).cloned().collect(),
+    )
+}
+
 fn check_count_phrase(count: usize) -> String {
     if count == 1 {
         "1 check".to_string()
@@ -1952,5 +1971,21 @@ mod tests {
         let executed =
             serde_json::to_value(executed_json(&outcome, &passing(&one))).expect("executed json");
         assert_eq!(executed["language"], "node");
+    }
+
+    #[test]
+    fn not_examined_names_a_few_files_and_is_silent_without_any() {
+        assert_eq!(not_examined_line(&[]), None);
+        assert_eq!(not_examined_json(&[]), (None, Vec::new()));
+        let paths: Vec<String> = (0..25).map(|n| format!("f{n:02}.rb")).collect();
+        assert_eq!(
+            not_examined_line(&paths).as_deref(),
+            Some(
+                "Not examined: f00.rb, f01.rb, f02.rb, f03.rb, f04.rb and 20 more (the fast check has no rule for these files)."
+            )
+        );
+        let (count, shown) = not_examined_json(&paths);
+        assert_eq!(count, Some(25));
+        assert_eq!(shown.len(), 20);
     }
 }

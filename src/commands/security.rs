@@ -570,6 +570,11 @@ fn execute_impact(
                         .to_string()
                         .if_supports_color(Stream::Stdout, |s| s.bold()),
                 );
+                // 0874: "0 of N" is a claim about declared coverage too.
+                println!(
+                    "{}",
+                    declared_not_enforced().if_supports_color(Stream::Stdout, |s| s.dimmed())
+                );
             }
             if let Some(note) = note.as_ref().filter(|note| **note != message) {
                 println!("  {note}");

@@ -18,6 +18,12 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A change the fast check cannot judge, and the ledger gate hook (0874)
+
+- In a project without a fast planner, `ledgerful verify --scope fast` refuses (exit 1) every uncommitted change that is no document, image or `.gitignore`, also an untracked or a deleted file. Before, a change such as `app.rb` or `index.php` exited 0. The pre-push hook runs this check, so such a push is stopped while the change is uncommitted. To go on, set `verify.mode = "explicit"` with `[[verify.steps]]`, as the refusal prints. A project with a planner does not begin to fail; a project without a change still exits 0.
+- A document or an image is a `.md`, `.mdx`, `.txt`, `.rst`, `.adoc`, `.pdf`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg`, `.webp`, `.ico`, `.bmp`, `.avif`, `.tif` or `.tiff` file, or a README, LICENSE or NOTICE without an extension. A `.txt` that lists requirements or constraints, and `CMakeLists.txt`, are none. A file below `docs/` with another extension, such as `docs/conf.yml`, is no document either. Packaging templates and the bump scripts keep their own step.
+- The ledger gate block is now `ledger-gate:v4`. It sets `LEDGERFUL_LEDGER_GATE=1` and prints the steps for open transactions and drift only after exit 1. With that variable set, `ledger status --exit-code` ends with 3 when it fails for another reason; without it the exit codes are unchanged. A `ledgerful` that is older than the hook ignores the variable and ends with 1, so the hook prints the steps as before. An older hook beside this release blocks on 3 as on 1.
+
 ### `ledger adr` takes only decisions (0873)
 
 `ledger adr update-status`, `link` and `review` accept only the entries that `ledger adr list` shows: those of the type `ARCHITECTURE` and those marked breaking. Both IDs of `link` must be one. Anything else exits with an error and changes nothing. The `ID` column of the list is the first 8 characters of the transaction ID, not the row number. A script that passed the row number, also `items[].id` of `--json`, must pass `items[].txId`. An argument of fewer than 8 characters that is all digits is refused as a row number.
