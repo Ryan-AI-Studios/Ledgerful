@@ -18,6 +18,13 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Health score and hotspot level of the dashboard API (0890)
+
+- `health_score` of `/api/projects` reads the working tree. Clean: the impact report does not count. With changes: the report counts when it was made for the current HEAD and analyzed changes; otherwise the risk is unknown and costs 40 points. Without a git repository, or when git cannot be read, the score is as before. So a `status` can change in both directions. Each request now reads the git status of the project.
+- `riskLevel` of `/api/hotspots` and of the hotspots in `/api/snapshot` is at most `MEDIUM` for a file of complexity below 10 and at most `HIGH` below 20. `riskScore`, `displayScore` and `rank` are unchanged.
+
+No migration and no `schemaVersion` change.
+
 ### Gin and `net/http` routes are read from the syntax (0883)
 
 The handler of a Gin route is the last argument: in `r.POST("/x", auth, pay)` it is `pay`, not `auth`. `r.Handle("GET", "/x", h)` is a `gin` route `GET /x`, not a `nethttp` route with path `GET`. Routes on `Group` objects, on parameters and fields of a Gin type and from `Match` are now listed, with the prefix of the groups in `mountPrefix` and `mountedPath` and `mountProvenance` `nest`; the path of such a route can be empty. A handler that is a call is `<unknown>`, not the last word of its text. `Handle` and `HandleFunc` on an object that is not a `ServeMux` are listed only under the rules below, so `bus.Handle("created", f)` is no route. So a change can have other route reasons and another risk level. Run `ledgerful index --incremental` once after the update; it reads the Go files again. No migration and no `schemaVersion` change. The forms that are read are under "Which Gin and `net/http` routes are read" in `docs/Features.md`.

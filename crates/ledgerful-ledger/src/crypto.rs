@@ -1252,6 +1252,15 @@ pub fn verify_entry_signature_with_result(
     verify_payload_bytes(payload.as_bytes(), signature_hex, public_key_hex)
 }
 
+/// Whether a stored public key is one of the pinned keys. Surrounding space and
+/// letter case do not count. This says nothing about a signature.
+pub fn is_trusted_public_key(public_key_hex: &str, trusted_public_keys: &[String]) -> bool {
+    let key_norm = public_key_hex.trim().to_ascii_lowercase();
+    trusted_public_keys
+        .iter()
+        .any(|k| k.trim().to_ascii_lowercase() == key_norm)
+}
+
 /// Classify a signature with optional trusted-key pin list and min_sig_version.
 pub fn classify_entry_signature(
     entry: &LedgerEntry,
@@ -1267,13 +1276,7 @@ pub fn classify_entry_signature(
             if !verify_entry_signature(&input, sig, pub_key) {
                 return SignatureTrustStatus::Invalid;
             }
-            let key_norm = pub_key.trim().to_ascii_lowercase();
-            if trusted_public_keys.is_empty() {
-                SignatureTrustStatus::ValidUnknownKey
-            } else if trusted_public_keys
-                .iter()
-                .any(|k| k.trim().to_ascii_lowercase() == key_norm)
-            {
+            if is_trusted_public_key(pub_key, trusted_public_keys) {
                 SignatureTrustStatus::ValidTrusted
             } else {
                 SignatureTrustStatus::ValidUnknownKey

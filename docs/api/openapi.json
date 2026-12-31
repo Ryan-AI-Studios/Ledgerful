@@ -1715,7 +1715,7 @@
       },
       "ComplianceSignatureEntry": {
         "type": "object",
-        "description": "`GET /api/compliance/signatures` — per-entry signature status for the\nrecent ledger.\n\nReturns a bare JSON array of `{ txId, entity, summary, committedAt,\nstatus, category }` (camelCase) sorted by `committed_at` DESC, bounded to\nthe most recent `COMPLIANCE_SIGNATURES_LIMIT` (100) entries.\n\n`status` is the string `VALID` | `INVALID` | `SKIPPED`:\n- `(Some(sig), Some(pub))` → `verify_signature(...)` → `VALID` if true,\n  else `INVALID`.\n- otherwise (no signature) → `INVALID` when `intent.require_signing` is\n  true (the CLI labels this `UNSIGNED`; the dashboard status set is\n  `{VALID,INVALID,SKIPPED}` per the E2 spec, so `UNSIGNED` maps to\n  `INVALID`), else `SKIPPED`.\n\n`category` is the `Category` enum's `Display` form (e.g. `\"FEATURE\"`).\n\nNo-DB path → empty array `[]` (200, not an error).",
+        "description": "`GET /api/compliance/signatures` — per-entry signature status for the\nrecent ledger.\n\nReturns a bare JSON array of `{ txId, entity, summary, committedAt,\nstatus, category, signerFingerprint, signerKnown }` (camelCase) sorted by\n`committed_at` DESC, bounded to the most recent\n`COMPLIANCE_SIGNATURES_LIMIT` (100) entries.\n\n`status` is the string `VALID` | `INVALID` | `SKIPPED`:\n- `(Some(sig), Some(pub))` → `verify_signature(...)` → `VALID` if true,\n  else `INVALID`.\n- otherwise (no signature) → `INVALID` when `intent.require_signing` is\n  true (the CLI labels this `UNSIGNED`; the dashboard status set is\n  `{VALID,INVALID,SKIPPED}` per the E2 spec, so `UNSIGNED` maps to\n  `INVALID`), else `SKIPPED`.\n\n`category` is the `Category` enum's `Display` form (e.g. `\"FEATURE\"`).\n\nNo-DB path → empty array `[]` (200, not an error).",
         "required": [
           "txId",
           "entity",
@@ -1733,6 +1733,20 @@
           },
           "entity": {
             "type": "string"
+          },
+          "signerFingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The first 16 hex characters of the entry's stored public key, as the CLI\nprints it. `null` when the entry has no key, or when the stored value is\nnot a 64-character hex key."
+          },
+          "signerKnown": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether that key is in `intent.trusted_public_keys`. It does not say\nthat the signature is valid: see `status`. `null` when the entry has no\nkey, `false` for a stored value that is not a key."
           },
           "status": {
             "type": "string"
@@ -2297,7 +2311,8 @@
             "minimum": 0
           },
           "riskLevel": {
-            "type": "string"
+            "type": "string",
+            "description": "`CRITICAL`, `HIGH`, `MEDIUM` or `LOW`, from `displayScore`, which is\nrelative to the strongest file of the project. A file with `complexity`\nbelow 10 is at most `MEDIUM`, below 20 at most `HIGH`."
           },
           "riskScore": {
             "type": "number",

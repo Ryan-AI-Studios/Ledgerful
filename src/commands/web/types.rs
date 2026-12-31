@@ -438,6 +438,9 @@ pub struct HotspotResponse {
     // Frontend-facing fields (the contract):
     pub id: String,
     pub file_path: String,
+    /// `CRITICAL`, `HIGH`, `MEDIUM` or `LOW`, from `displayScore`, which is
+    /// relative to the strongest file of the project. A file with `complexity`
+    /// below 10 is at most `MEDIUM`, below 20 at most `HIGH`.
     pub risk_level: String,
     pub risk_score: f32,
     pub last_touched_at: Option<String>,
@@ -474,6 +477,21 @@ pub fn risk_level_from_display_score(display_score: f32) -> String {
     }
 }
 
+/// The risk level of a hotspot: [`risk_level_from_display_score`], limited by
+/// the file's own complexity, because the display score is only relative to the
+/// strongest file of the project. Below 10 the level is at most `"MEDIUM"`,
+/// below 20 at most `"HIGH"`.
+pub fn risk_level_for_hotspot(display_score: f32, complexity: i32) -> String {
+    let level = risk_level_from_display_score(display_score);
+    if complexity < 10 && (level == "CRITICAL" || level == "HIGH") {
+        "MEDIUM".to_string()
+    } else if complexity < 20 && level == "CRITICAL" {
+        "HIGH".to_string()
+    } else {
+        level
+    }
+}
+
 /// Map internal `Hotspot` structs to `HotspotResponse` DTOs, enriching each
 /// with git metadata (`last_touched_at`, `contributor`) from the provided map.
 ///
@@ -498,7 +516,7 @@ pub fn map_hotspots_to_responses(
             HotspotResponse {
                 id: path_str.clone(),
                 file_path: path_str,
-                risk_level: risk_level_from_display_score(h.display_score),
+                risk_level: risk_level_for_hotspot(h.display_score, h.complexity),
                 risk_score: h.display_score,
                 last_touched_at,
                 contributor,
@@ -757,8 +775,9 @@ pub struct ComplianceSummaryResponse {
 /// recent ledger.
 ///
 /// Returns a bare JSON array of `{ txId, entity, summary, committedAt,
-/// status, category }` (camelCase) sorted by `committed_at` DESC, bounded to
-/// the most recent `COMPLIANCE_SIGNATURES_LIMIT` (100) entries.
+/// status, category, signerFingerprint, signerKnown }` (camelCase) sorted by
+/// `committed_at` DESC, bounded to the most recent
+/// `COMPLIANCE_SIGNATURES_LIMIT` (100) entries.
 ///
 /// `status` is the string `VALID` | `INVALID` | `SKIPPED`:
 /// - `(Some(sig), Some(pub))` → `verify_signature(...)` → `VALID` if true,
@@ -781,6 +800,14 @@ pub struct ComplianceSignatureEntry {
     pub committed_at: String,
     pub status: String,
     pub category: String,
+    /// The first 16 hex characters of the entry's stored public key, as the CLI
+    /// prints it. `null` when the entry has no key, or when the stored value is
+    /// not a 64-character hex key.
+    pub signer_fingerprint: Option<String>,
+    /// Whether that key is in `intent.trusted_public_keys`. It does not say
+    /// that the signature is valid: see `status`. `null` when the entry has no
+    /// key, `false` for a stored value that is not a key.
+    pub signer_known: Option<bool>,
 }
 
 #[cfg(test)]
@@ -829,6 +856,31 @@ mod hotspot_dto_tests {
     #[test]
     fn risk_level_low_at_zero() {
         assert_eq!(risk_level_from_display_score(0.0), "LOW");
+    }
+
+    #[test]
+    fn hotspot_level_is_limited_by_complexity() {
+        let cases = [
+            (5.0, 0, "MEDIUM"),
+            (5.0, 9, "MEDIUM"),
+            (5.0, 10, "HIGH"),
+            (5.0, 19, "HIGH"),
+            (5.0, 20, "CRITICAL"),
+            (3.5, 9, "MEDIUM"),
+            (3.5, 10, "HIGH"),
+            (1.0, 9, "LOW"),
+        ];
+        for (score, complexity, expected) in cases {
+            assert_eq!(
+                risk_level_for_hotspot(score, complexity),
+                expected,
+                "score={score} complexity={complexity}"
+            );
+        }
+        // The mapper passes the complexity on (`make_hotspot` sets 10).
+        let responses =
+            map_hotspots_to_responses(&[make_hotspot("src/a.rs", 0.9, 4.5, 5.0)], &HashMap::new());
+        assert_eq!(responses[0].risk_level, "HIGH");
     }
 
     #[test]

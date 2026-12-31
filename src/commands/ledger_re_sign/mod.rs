@@ -9,6 +9,7 @@ mod preflight;
 mod preview;
 
 pub use preview::enumerate_upgrade_candidates;
+pub(crate) use preview::key_fingerprint;
 
 use crate::commands::helpers::{get_layout, load_ledger_config};
 use crate::ledger::db::LedgerDb;
@@ -19,7 +20,7 @@ use mutate::apply_re_sign;
 use owo_colors::{OwoColorize, Stream, Style};
 use preflight::{ReSignPreflight, evaluate_re_sign_preflight, format_blocked};
 use preview::{
-    collect_candidate_preview, handle_empty_candidates, key_fingerprint, print_dry_run_listing,
+    collect_candidate_preview, handle_empty_candidates, print_dry_run_listing,
     resolve_dry_run_public_key, resolve_re_sign_keys_dir,
 };
 
