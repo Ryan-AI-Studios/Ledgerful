@@ -38,7 +38,7 @@ pub(crate) use imports::{
 };
 pub(crate) use imports::{join as join_path, manifest_digest, python_bases, script_paths};
 pub(crate) use java::{JAVA_FACTS, JAVA_FACTS_KEY, resolve_java};
-pub use module_calls::{Called, Made, ModuleRef, Returned};
+pub use module_calls::{Called, Made, ModuleRef, OfField, Returned};
 pub(crate) use module_calls::{
     python_class_bases, resolve_constructed, resolve_constructor, resolve_given,
     resolve_imported_object, resolve_made, resolve_member, resolve_module_call, resolve_order,

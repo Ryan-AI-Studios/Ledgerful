@@ -544,7 +544,8 @@ Not linked: `self.a.b.c()`, a field that is given what a function returns (`self
 a variable is linked in [Python](#a-method-called-on-what-a-function-returns-in-python-0903)
 and [TypeScript](#written-types-in-typescript-0907)), in JavaScript the result of a function,
 a field of another
-object (`app.db.fetch()`), a method that is handed over, `getattr`, a field that is bound only
+object (`app.db.fetch()`; TypeScript follows
+[written field types](#a-method-called-on-what-a-field-holds-in-typescript-0912)), a method that is handed over, `getattr`, a field that is bound only
 from outside the class, and a method that the file assigns on a field (`self.db.fetch = ..`). Not seen:
 `setattr`, `Object.assign`, and a field that is set through another name of `this` or `self`.
 
@@ -787,6 +788,45 @@ that a function makes. What replaces a method for one test only, as `monkeypatch
 `ledgerful index --incremental` reads the script and Python files of an older index once more,
 and builds the call graph anew, so another class in the module renews the links of the files
 that import it. `watch` does not read those callers again.
+
+### A method called on what a field holds in TypeScript (0912)
+
+In `.ts`, `.tsx`, `.mts` and `.cts` files the written type of a field says the class of what the
+field holds. With `interface Ctx { location: Location }` and `ctx: Ctx`, the call
+`ctx.location.child()` is a call of `child` of `Location`.
+
+**The field** is one of an interface, of an object type alias, of an object type written in
+place (`nested: { location: Location }`), or of a class, also `constructor(private readonly
+location: Location)`. Optional fields and `| null`, `| undefined` and `Kit<T>` count, as for
+[a written type](#a-method-called-on-a-field-or-a-typed-name-0847). The type is read in the
+file that declares the field, with that file's own imports. A type that does not declare the
+field is asked through what it extends, interfaces too (their methods are still not followed
+to a base).
+
+**What is followed:** up to five fields in a row (`ctx.nested.location`, `this.ctx.location`),
+`!` and `?.`, a destructured parameter or variable (`{ location }: Ctx`,
+`{ location: here }: Ctx`, `const { location } = ctx`, `{ location }: { location: Location }`),
+and `const l = ctx.location`. The root is a parameter or a variable with a written type, a
+`const` with `new Kit()`, or a field of `this`.
+
+**In doubt nothing:** a field that is declared twice with other types, `any`, a union of
+classes, a type parameter, `Partial<..>`, `Readonly<..>`, `Pick<..>`, `A & B`, an index
+signature, a getter or method of that name, a type that is not declared or imported in the
+declaring file (such as a global), a destructured name with a default or `...rest`, and a
+method that the calling file gives another value (`ctx.location.child = stub`,
+`Object.assign(ctx.location, { child })`), for every field of that name in the file. Nor is a
+variable that is taken from a field and assigned again (`let l = ctx.location; l = other`). A
+parameter or field with a written type stays that type when it is assigned again, also a
+destructured parameter. A link that was there before stays.
+
+**Not followed:** a root that holds what a function returns or that is imported as an object, a
+namespace type `ns.Ctx`, an object type written in place on a parameter that is not
+destructured, a `const` taken from a `const` without a field, and fields of a type alias of
+another form than an object.
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more,
+and builds the call graph anew, so another type of a field renews the links of the files that
+use it. `watch` does not read those callers again.
 
 ### Unused code in Python (0909)
 
@@ -2270,6 +2310,7 @@ The following remain out of reach of a name+path heuristic:
 - The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845),
   [a class that Python code names](#a-method-called-on-a-class-in-python-0850),
   [the written type of a field or name](#a-method-called-on-a-field-or-a-typed-name-0847),
+  [of the fields behind it in TypeScript](#a-method-called-on-what-a-field-holds-in-typescript-0912),
   [a Python class behind its module](#a-class-behind-its-module-in-python-0904)
   and [the return type of a Python function](#a-method-called-on-what-a-function-returns-in-python-0903):
   no inferred types

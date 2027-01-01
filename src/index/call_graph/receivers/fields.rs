@@ -63,6 +63,11 @@ pub(super) enum Receiver<'c> {
         class: usize,
         name: &'c str,
     },
+    /// Fields behind a name or behind `this`, as `ctx.location.run()` (0912).
+    Path {
+        root: Root<'c>,
+        path: Chain<'c>,
+    },
 }
 
 /// A class of Python.
@@ -87,7 +92,9 @@ pub(super) struct TypeNames<'c> {
     /// what the name means.
     hidden: HashMap<&'c str, Vec<(usize, usize)>>,
     /// The interfaces outside any block of a script, by where they start.
-    interfaces: HashMap<&'c str, usize>,
+    pub(super) interfaces: HashMap<&'c str, usize>,
+    /// The aliases of object types there, the same way (0912).
+    pub(super) aliases: HashMap<&'c str, usize>,
     /// What `import type` and `{ type Kit }` outside any block give a name, and
     /// where. Only a written type means it.
     imports: HashMap<&'c str, Vec<(ModuleRef, usize)>>,
@@ -111,7 +118,7 @@ impl<'c> TypeNames<'c> {
         }
     }
 
-    fn hides(&self, name: &str, at: usize) -> bool {
+    pub(super) fn hides(&self, name: &str, at: usize) -> bool {
         self.hidden.get(name).is_some_and(|ranges| {
             let before = ranges.partition_point(|range| range.0 <= at);
             before > 0 && at < ranges[before - 1].1
@@ -129,9 +136,9 @@ pub(super) struct Field<'c> {
 /// The one class that a field holds.
 #[derive(Debug, Clone)]
 pub(super) struct Held<'c> {
-    class: &'c str,
+    pub(super) class: &'c str,
     /// What [`Scopes::class_at`] says of it.
-    found: (Option<usize>, Vec<ModuleRef>),
+    pub(super) found: (Option<usize>, Vec<ModuleRef>),
     at: usize,
     /// Some place that decided is a written type.
     typed: bool,
@@ -487,6 +494,7 @@ pub(super) fn python_function(walk: &mut Walk<'_>, node: Node, around: usize, in
                 source: Source::Parameter,
                 or_type: None,
                 call: None,
+                path: Chain::default(),
             };
             walk.objects.keep(inside, text(name, content), typed);
         }
@@ -612,6 +620,7 @@ pub(super) fn python_assignment(walk: &mut Walk<'_>, node: Node, scope: usize) {
                 source: Source::Typed,
                 or_type: None,
                 call,
+                path: Chain::default(),
             };
             walk.objects.keep(scope, name, typed);
         }
@@ -679,22 +688,227 @@ pub(super) fn script_parameters(walk: &mut Walk<'_>, node: Node, inside: usize) 
         ) else {
             continue;
         };
-        if name.kind() != "identifier" {
-            continue;
-        }
-        if let Some((class, made_at)) = script_type(written, content) {
+        let typed = Construction {
+            class: "",
+            at: node.start_byte(),
+            made_at: 0,
+            // The default of a later parameter sees it.
+            after: parameter.end_byte(),
+            source: Source::Parameter,
+            or_type: None,
+            call: None,
+            path: Chain::default(),
+        };
+        if name.kind() == "object_pattern" {
+            destructured(walk, inside, name, written, typed);
+        } else if name.kind() == "identifier"
+            && let Some((class, made_at)) = script_type(written, content)
+        {
             let typed = Construction {
                 class,
-                at: node.start_byte(),
                 made_at,
-                // The default of a later parameter sees it.
-                after: parameter.end_byte(),
-                source: Source::Parameter,
-                or_type: None,
-                call: None,
+                ..typed
             };
             walk.objects.keep(inside, text(name, content), typed);
         }
+    }
+}
+
+/// The object type that `written` is, also with `null` and `undefined`.
+pub(crate) fn object_type_of<'t>(written: Node<'t>, content: &str) -> Option<Node<'t>> {
+    let mut nodes = vec![written];
+    let mut found = None;
+    while let Some(node) = nodes.pop() {
+        match node.kind() {
+            _ if matches!(text(node, content), "null" | "undefined") => {}
+            "union_type" => nodes.extend(parts(node)),
+            "object_type" if found.is_none() => found = Some(node),
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// The names that the object pattern `pattern` binds, each with the fields that
+/// it is taken from (0912). A name with a default and `...rest` say nothing.
+fn pattern_paths<'c>(pattern: Node, content: &'c str) -> Vec<(Chain<'c>, &'c str)> {
+    let mut found = Vec::new();
+    let mut nodes = vec![(pattern, Chain::default())];
+    while let Some((node, path)) = nodes.pop() {
+        for part in parts(node) {
+            match part.kind() {
+                "shorthand_property_identifier_pattern" => {
+                    let name = text(part, content);
+                    found.extend(path.then(&[name]).map(|path| (path, name)));
+                }
+                "pair_pattern" => {
+                    let (Some(key), Some(value)) = (
+                        part.child_by_field_name("key"),
+                        part.child_by_field_name("value"),
+                    ) else {
+                        continue;
+                    };
+                    if !matches!(
+                        key.kind(),
+                        "property_identifier" | "private_property_identifier"
+                    ) {
+                        continue;
+                    }
+                    let Some(path) = path.then(&[text(key, content)]) else {
+                        continue;
+                    };
+                    match value.kind() {
+                        "identifier" => found.push((path, text(value, content))),
+                        "object_pattern" => nodes.push((value, path)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Keep what `pattern` with the type annotation `written` binds (0912). A type
+/// written in place says the class there; a named one is asked when the links
+/// are made.
+fn destructured<'c>(
+    walk: &mut Walk<'c>,
+    scope: usize,
+    pattern: Node,
+    written: Node,
+    typed: Construction<'c>,
+) {
+    let content = walk.content;
+    if written.kind() != "type_annotation" {
+        return;
+    }
+    let Some(written) = parts(written).first().copied() else {
+        return;
+    };
+    for (path, name) in pattern_paths(pattern, content) {
+        // Into the object types that are written in place.
+        let mut at = written;
+        let mut taken = 0;
+        while taken < path.len
+            && let Some(body) = object_type_of(at, content)
+            && let Some(next) = property_type(body, path.names[taken], content)
+        {
+            at = next;
+            taken += 1;
+        }
+        let Some((class, made_at)) = script_type_of(at, content) else {
+            continue;
+        };
+        let Some(rest) = Chain::default().then(&path.names()[taken..]) else {
+            continue;
+        };
+        let held = Construction {
+            class,
+            made_at,
+            path: rest,
+            ..typed
+        };
+        walk.objects.keep(scope, name, held);
+    }
+}
+
+/// The type of the one property `name` of the object type `body`.
+fn property_type<'t>(body: Node<'t>, name: &str, content: &str) -> Option<Node<'t>> {
+    let mut named = parts(body).into_iter().filter(|member| {
+        member
+            .child_by_field_name("name")
+            .is_some_and(|of| text(of, content) == name)
+    });
+    let (member, None) = (named.next()?, named.next()) else {
+        return None;
+    };
+    if member.kind() != "property_signature" {
+        return None;
+    }
+    let annotation = member.child_by_field_name("type")?;
+    parts(annotation).first().copied()
+}
+
+/// The name or `this` that `value` reads fields of, and the fields, as
+/// `ctx.nested.location`, also with `!` and `?.` (0912).
+fn fields_of<'c>(mut value: Node, this: This, content: &'c str) -> Option<(Root<'c>, Chain<'c>)> {
+    let mut names = Vec::new();
+    loop {
+        match value.kind() {
+            "non_null_expression" | "parenthesized_expression" => {
+                value = *parts(value).first()?;
+            }
+            "member_expression" if names.len() < MAX_STEPS => {
+                names.push(text(value.child_by_field_name("property")?, content));
+                value = value.child_by_field_name("object")?;
+            }
+            _ => break,
+        }
+    }
+    names.reverse();
+    let path = Chain::default().then(&names)?;
+    let root = match (value.kind(), this) {
+        ("identifier", _) => Root::Name(text(value, content)),
+        ("this", This::Instance(class)) => Root::Own(class),
+        _ => return None,
+    };
+    Some((root, path))
+}
+
+/// `const l = ctx.location` and `const { location } = ctx` without a written
+/// type: what the name holds is what the fields hold (0912). With one, the
+/// pattern is read by it.
+pub(super) fn script_member_value(walk: &mut Walk<'_>, declarator: Node, scope: usize, this: This) {
+    let content = walk.content;
+    let Some(name) = declarator.child_by_field_name("name") else {
+        return;
+    };
+    let typed = Construction {
+        class: "",
+        at: declarator.start_byte(),
+        made_at: 0,
+        after: 0,
+        source: Source::Typed,
+        or_type: None,
+        call: None,
+        path: Chain::default(),
+    };
+    if let Some(written) = declarator.child_by_field_name("type") {
+        if name.kind() == "object_pattern" {
+            destructured(walk, scope, name, written, typed);
+        }
+        return;
+    }
+    let Some(value) = declarator.child_by_field_name("value") else {
+        return;
+    };
+    let Some((root, path)) = fields_of(value, this, content) else {
+        return;
+    };
+    let names = match name.kind() {
+        "object_pattern" => pattern_paths(name, content),
+        // `const a = b` is not followed.
+        "identifier" if path.len > 0 => vec![(Chain::default(), text(name, content))],
+        _ => return,
+    };
+    let (class, own) = match root {
+        Root::Name(name) => (name, None),
+        Root::Own(class) => ("this", Some(class)),
+    };
+    for (more, name) in names {
+        let Some(path) = path.then(more.names()) else {
+            continue;
+        };
+        let held = Construction {
+            class,
+            made_at: value.start_byte(),
+            source: Source::Member(own),
+            path,
+            ..typed
+        };
+        walk.objects.keep(scope, name, held);
     }
 }
 
@@ -728,6 +942,7 @@ pub(super) fn script_variable(walk: &mut Walk<'_>, declarator: Node, scope: usiz
             source: Source::Typed,
             or_type: None,
             call: None,
+            path: Chain::default(),
         };
         walk.objects.keep(scope, text(name, content), typed);
     }
@@ -815,6 +1030,16 @@ fn script_local_type(walk: &mut Walk<'_>, node: Node, block: usize) {
         walk.objects
             .types
             .interfaces
+            .entry(name)
+            .or_insert_with(|| node.start_byte());
+    } else if node
+        .child_by_field_name("value")
+        .and_then(|value| object_type_of(value, content))
+        .is_some()
+    {
+        walk.objects
+            .types
+            .aliases
             .entry(name)
             .or_insert_with(|| node.start_byte());
     }
@@ -1004,19 +1229,15 @@ fn script_receiver(walk: &mut Walk<'_>, call: Node, this: This) {
     let receiver = match (object.kind(), this) {
         ("identifier", _) if asserted => Receiver::Name(text(object, content)),
         ("this", This::Instance(class)) => Receiver::Own(class),
-        ("member_expression", This::Instance(class)) => {
-            let (Some(inner), Some(property)) = (
-                object.child_by_field_name("object"),
-                object.child_by_field_name("property"),
-            ) else {
-                return;
-            };
-            if inner.kind() != "this" {
-                return;
-            }
-            Receiver::Field {
-                class,
-                name: text(property, content),
+        ("member_expression" | "parenthesized_expression", _) => {
+            match fields_of(object, this, content) {
+                // `this.repo` has rules of its own.
+                Some((Root::Own(class), path)) if path.len == 1 => Receiver::Field {
+                    class,
+                    name: path.names[0],
+                },
+                Some((root, path)) if path.len > 0 => Receiver::Path { root, path },
+                _ => return,
             }
         }
         _ => return,
@@ -1109,7 +1330,7 @@ impl<'c> Scopes<'c> {
 
     /// The class that the written type `name` at `at` means, as
     /// [`Self::class_at`] says it; also an interface of a script file.
-    fn type_at(&self, name: &str, at: usize) -> Option<(Option<usize>, Vec<ModuleRef>)> {
+    pub(super) fn type_at(&self, name: &str, at: usize) -> Option<(Option<usize>, Vec<ModuleRef>)> {
         if self.objects.types.hides(name, at) {
             return None;
         }
@@ -1200,7 +1421,7 @@ impl<'c> Receivers<'c> {
 
     /// The class of the field, from the class or else from the first class above
     /// it in the file that binds it.
-    fn held(&self, scopes: &Scopes<'c>, class: usize, field: &str) -> Option<Held<'c>> {
+    pub(super) fn held(&self, scopes: &Scopes<'c>, class: usize, field: &str) -> Option<Held<'c>> {
         match self.decided(scopes, class, field) {
             Decision::Sure(held) => return Some(held),
             Decision::Unsure => return None,
@@ -1262,7 +1483,7 @@ impl<'c> Scopes<'c> {
                 Says::Made(name, at) => (name, at, false),
                 Says::Written(name, at) => (name, at, true),
                 Says::Taken(name, at) => match self.variable(name, at) {
-                    Some(taken) if taken.source == Source::Parameter => {
+                    Some(taken) if taken.source == Source::Parameter && taken.path.len == 0 => {
                         (taken.class, taken.made_at, true)
                     }
                     _ => return Decision::Unsure,
@@ -1409,6 +1630,7 @@ impl<'c> Receivers<'c> {
             otherwise: None,
             returned: None,
             all: Vec::new(),
+            field: None,
             given: scopes.objects.gives(path, method),
         })
     }
@@ -1915,6 +2137,127 @@ mod tests {
             let made = Receivers::new("a.py", &content).made(&call, |_| true);
             assert_eq!(tried(made.as_ref()), expected, "{content}");
         }
+    }
+
+    /// The type and the fields behind which the call marked by `~` is made, as
+    /// `Ctx.nested.location`; `-` for no fields.
+    fn behind_of(content: &str) -> String {
+        let made = made_of("a.ts", content);
+        let Some((made, field)) = made.and_then(|made| {
+            let field = made.field.clone()?;
+            Some((made, field))
+        }) else {
+            return "-".to_string();
+        };
+        let root = made
+            .own
+            .or_else(|| made.from.first().and_then(|of| of.member.clone()))
+            .unwrap_or_default();
+        format!("{root}.{}", field.path.join("."))
+    }
+
+    const CTX: &str = "import { Ctx, Location } from './kit';\n";
+
+    #[test]
+    fn a_call_behind_the_fields_of_a_typed_name() {
+        for (content, expected) in [
+            (
+                "function f(ctx: Ctx) { ~ctx.location.run(); }",
+                "Ctx.location",
+            ),
+            (
+                "function f(ctx: Ctx) { ~ctx.nested.location.run(); }",
+                "Ctx.nested.location",
+            ),
+            (
+                "function f(ctx: Ctx | null) { ~ctx!.maybe?.run(); }",
+                "Ctx.maybe",
+            ),
+            (
+                "function f({ location }: Ctx) { ~location.run(); }",
+                "Ctx.location",
+            ),
+            (
+                "const f = ({ location: here }: Ctx) => { ~here.run(); };",
+                "Ctx.location",
+            ),
+            (
+                "function f({ nested: { location } }: Ctx) { ~location.run(); }",
+                "Ctx.nested.location",
+            ),
+            (
+                "function f({ a }: { a: Ctx }) { ~a.location.run(); }",
+                "Ctx.location",
+            ),
+            (
+                "function f(ctx: Ctx) { const { location } = ctx; ~location.run(); }",
+                "Ctx.location",
+            ),
+            (
+                "function f(ctx: Ctx) { const l = ctx.location; ~l.run(); }",
+                "Ctx.location",
+            ),
+            (
+                "function f(ctx: Ctx) { const n = ctx.nested; ~n.location.run(); }",
+                "Ctx.nested.location",
+            ),
+            (
+                "class S { constructor(private ctx: Ctx) {} f() { ~this.ctx.location.run(); } }",
+                "Ctx.location",
+            ),
+            (
+                "class S { ctx: Ctx; f() { const { location } = this.ctx; ~location.run(); } }",
+                "Ctx.location",
+            ),
+            (
+                "interface Own { a: Location }\nfunction f(o: Own) { ~o.a.run(); }",
+                "Own.a",
+            ),
+            (
+                "type Own = { a: Location };\nfunction f({ a }: Own) { ~a.run(); }",
+                "Own.a",
+            ),
+        ] {
+            let content = format!("{CTX}{content}");
+            assert_eq!(behind_of(&content), expected, "{content}");
+        }
+        // A type written in place says the class itself.
+        check(
+            "a.ts",
+            "Location?",
+            &[
+                "import { Location } from './kit';\nfunction f({ location }: { location: Location }) { ~location.run(); }",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_name_taken_from_a_value_says_nothing_of_its_own() {
+        for content in [
+            "function f({ location = other }: Ctx) { ~location.run(); }",
+            "function f({ ...location }: Ctx) { ~location.run(); }",
+            "function f({ [key]: location }: Ctx) { ~location.run(); }",
+            "function f({ location }) { ~location.run(); }",
+            "function f({ location }: any) { ~location.run(); }",
+            "function f({ Location }: any) { ~Location.run(); }",
+            "function f({ location }: Partial<Ctx>) { ~location.run(); }",
+            "function f({ location }: Ctx & Other) { ~location.run(); }",
+            "function f<Ctx>({ location }: Ctx) { ~location.run(); }",
+            "function f(ctx: Ctx) { let { location } = ctx; location = x; ~location.run(); }",
+            "function f(ctx: Ctx) { ctx.location.run = x; ~ctx.location.run(); }",
+            "function f() { { interface Own { a: Location } function g(o: Own) { ~o.a.run(); } } }",
+        ] {
+            let content = format!("{CTX}{content}");
+            assert_eq!(behind_of(&content), "-", "{content}");
+        }
+        // A destructured parameter is no class for a field of the own class.
+        check(
+            "a.ts",
+            "-",
+            &[
+                "import { Ctx } from './kit';\nclass A { constructor({ a }: Ctx) { this.b = a; } f() { ~this.b.run(); } }",
+            ],
+        );
     }
 
     #[test]

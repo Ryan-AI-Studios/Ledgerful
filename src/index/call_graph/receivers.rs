@@ -16,7 +16,9 @@ use crate::index::languages::python::{
 };
 use crate::index::languages::typescript::{ScriptClasses, select_ts_language};
 use crate::index::module_exports::{GIVEN_MEMBER, suppresses};
-use crate::index::resolve::{Called, Family, Hidden, Made, ModuleRef, Returned, file_family};
+use crate::index::resolve::{
+    Called, Family, Hidden, Made, ModuleRef, OfField, Returned, file_family,
+};
 use std::cell::{Cell, OnceCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +27,7 @@ use tree_sitter::{Language, Node, Parser};
 
 mod fields;
 
-pub(crate) use fields::{python_type, script_type_of};
+pub(crate) use fields::{object_type_of, python_type, script_type_of};
 
 /// So many return types are followed behind one object (0903). It also ends
 /// `x = x.next()`, where the call is asked of the binding itself.
@@ -96,6 +98,41 @@ enum Source {
     /// A call of no plain name: its return type says it (0903), or the class
     /// behind the module of `lib.Kit()` (0904).
     Returned,
+    /// `const l = ctx.location` of a script (0912): what the fields hold of the
+    /// object of the name `class`, or of `this` of the class that is declared at
+    /// this byte.
+    Member(Option<usize>),
+}
+
+/// The names of fields behind one another, `nested.location` (0912). No more
+/// than [`MAX_STEPS`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Chain<'c> {
+    names: [&'c str; MAX_STEPS],
+    len: usize,
+}
+
+impl<'c> Chain<'c> {
+    fn names(&self) -> &[&'c str] {
+        &self.names[..self.len]
+    }
+
+    /// `None` when there are too many.
+    fn then(mut self, names: &[&'c str]) -> Option<Self> {
+        let end = self.len + names.len();
+        self.names.get_mut(self.len..end)?.copy_from_slice(names);
+        self.len = end;
+        Some(self)
+    }
+}
+
+/// Whose fields a path of a script starts with.
+#[derive(Debug, Clone, Copy)]
+enum Root<'c> {
+    /// The object of the name.
+    Name(&'c str),
+    /// `this` of the class that is declared at the byte.
+    Own(usize),
 }
 
 /// A call of Python whose value a variable is given (0903), or that is the
@@ -127,6 +164,9 @@ struct Construction<'c> {
     or_type: Option<(&'c str, usize)>,
     /// The call that is the value, whose return type is asked last.
     call: Option<Call<'c>>,
+    /// The name holds what these fields of the object of the type, or of the
+    /// object that [`Source::Member`] says, hold (0912).
+    path: Chain<'c>,
 }
 
 /// What a file says of the objects that it makes (0845).
@@ -166,6 +206,9 @@ struct Objects<'c> {
     /// The written type of a script variable that is given a construction, by
     /// its scope and declaration (0907).
     written: HashMap<(usize, usize), (&'c str, usize)>,
+    /// The same of a field, `a.field.method = ..` and `Object.assign(a.field, ..)`,
+    /// by the last name of the object (0912).
+    deep: HashSet<(&'c str, Option<&'c str>)>,
 }
 
 impl<'c> Objects<'c> {
@@ -409,8 +452,14 @@ impl<'c> Receivers<'c> {
         // call on a class (0850).
         // `make().run()` of a script (0907).
         let on_expression = call.evidence.ends_with(EXPRESSION_EVIDENCE);
-        let may =
-            variable.is_some() || self_field.is_some() || kept_elsewhere || python || on_expression;
+        // `ctx.location.run()` of TypeScript (0912).
+        let behind_fields = self.typed_script() && callee.matches('.').count() >= 2;
+        let may = variable.is_some()
+            || self_field.is_some()
+            || kept_elsewhere
+            || python
+            || on_expression
+            || behind_fields;
         // The grammar does not read a line break after `new`. Looked for once, as
         // a long file has many calls.
         let constructs = || {
@@ -433,6 +482,9 @@ impl<'c> Receivers<'c> {
                 self.on_field(scopes, class, name, method)
             }
             Some(fields::Receiver::Name(name)) => self.on_variable(scopes, name, at, method),
+            Some(fields::Receiver::Path { root, path }) => {
+                self.on_path(scopes, root, path, at, method)
+            }
             // `this.name()` has rules of its own (0816).
             Some(fields::Receiver::Own(_)) => None,
             None => match (self_field, variable) {
@@ -486,6 +538,11 @@ impl<'c> Receivers<'c> {
             return None;
         }
         if let [one] = held {
+            // `Object.assign(location, ..)` of what a field holds (0912).
+            let of_field = matches!(one.source, Source::Member(_)) || one.path.len > 0;
+            if of_field && scopes.objects.gives(name, method) {
+                return None;
+            }
             return self.on_binding(scopes, *one, method, steps);
         }
         let left = self.asks.get();
@@ -508,6 +565,7 @@ impl<'c> Receivers<'c> {
             otherwise: None,
             returned: None,
             all,
+            field: None,
             given: false,
         })
     }
@@ -521,6 +579,18 @@ impl<'c> Receivers<'c> {
         method: &str,
         steps: usize,
     ) -> Option<Made> {
+        // What a field holds, not the object of the type (0912).
+        match held.source {
+            Source::Member(own) => {
+                let root = own.map_or(Root::Name(held.class), Root::Own);
+                return self.on_path(scopes, root, held.path, held.made_at, method);
+            }
+            Source::Parameter | Source::Typed if held.path.len > 0 => {
+                let found = scopes.shape_at(held.class, held.made_at)?;
+                return scopes.of_fields(held.class, found, held.path.names(), method);
+            }
+            _ => {}
+        }
         // `lib.Kit()` is a call until the module shows the class (0904).
         let through = || {
             held.call
@@ -543,11 +613,54 @@ impl<'c> Receivers<'c> {
             ),
             Source::Parameter => self.on_type(scopes, held.class, held.made_at, method),
             Source::Returned => through(),
+            Source::Member(_) => None,
         };
         let returned = held
             .call
             .and_then(|call| self.on_returned(scopes, call, method, steps));
         or_else(said, returned)
+    }
+
+    /// The call of `method` on what the fields `path` of `root` hold, where
+    /// `root` is read at `at` (0912).
+    fn on_path(
+        &self,
+        scopes: &Scopes<'c>,
+        root: Root<'c>,
+        path: Chain<'c>,
+        at: usize,
+        method: &str,
+    ) -> Option<Made> {
+        let (mut root, mut path, mut at) = (root, path, at);
+        // `const b = a.x` behind `const a = b.x` ends here too.
+        for _ in 0..MAX_STEPS {
+            let name = match root {
+                Root::Own(class) => {
+                    let (first, rest) = path.names().split_first()?;
+                    if rest.is_empty() {
+                        return self.on_field(scopes, class, first, method);
+                    }
+                    let held = self.held(scopes, class, first)?;
+                    return scopes.of_fields(held.class, held.found, rest, method);
+                }
+                Root::Name(name) => name,
+            };
+            let one = scopes.variable(name, at)?;
+            let all = one.path.then(path.names())?;
+            let found = match one.source {
+                Source::Parameter | Source::Typed => scopes.shape_at(one.class, one.made_at),
+                Source::Made => scopes.class_at(one.class, one.made_at),
+                Source::Member(own) => {
+                    root = own.map_or(Root::Name(one.class), Root::Own);
+                    path = all;
+                    at = one.made_at;
+                    continue;
+                }
+                Source::Returned => None,
+            };
+            return scopes.of_fields(one.class, found?, all.names(), method);
+        }
+        None
     }
 
     /// The call of `method` on the object of `lib.Kit()` of Python, whose class
@@ -620,6 +733,9 @@ impl<'c> Receivers<'c> {
                 self.on_field(scopes, class, name, method)
             }
             Some(fields::Receiver::Name(name)) => self.on_held(scopes, name, at, method, steps),
+            Some(fields::Receiver::Path { root, path }) => {
+                self.on_path(scopes, root, path, at, method)
+            }
             Some(fields::Receiver::Own(class)) => {
                 let name = *scopes.objects.script_names.get(&class)?;
                 self.method_on(scopes, name, (Some(class), Vec::new()), at, method)
@@ -717,6 +833,7 @@ impl<'c> Receivers<'c> {
                 replaced,
             })),
             all: Vec::new(),
+            field: None,
             given: false,
         })
     }
@@ -790,6 +907,7 @@ impl<'c> Receivers<'c> {
             otherwise: None,
             returned: None,
             all: Vec::new(),
+            field: None,
             given: false,
         };
         if let Some(declared_at) = declared_at {
@@ -1071,6 +1189,64 @@ impl<'c> Scopes<'c> {
             (bound, &[one]) if bound.places.len() == 1 => Some(one),
             _ => None,
         }
+    }
+
+    /// [`Self::type_at`], or an object type alias of the file, whose fields are
+    /// read (0912).
+    fn shape_at(&self, name: &str, at: usize) -> Option<(Option<usize>, Vec<ModuleRef>)> {
+        self.type_at(name, at).or_else(|| {
+            let start = *self.objects.types.aliases.get(name)?;
+            (!self.objects.types.hides(name, at)).then(|| (Some(start), Vec::new()))
+        })
+    }
+
+    /// The call of `method` on what the fields `path` hold of an object of the
+    /// type `name`, of which [`Self::shape_at`] says `found` (0912). The fields
+    /// are read by the rows of the file that declares the type.
+    fn of_fields(
+        &self,
+        name: &str,
+        found: (Option<usize>, Vec<ModuleRef>),
+        path: &[&str],
+        method: &str,
+    ) -> Option<Made> {
+        let last = *path.last()?;
+        if self.objects.replaced.contains(&(last, method))
+            || self.objects.deep.contains(&(last, Some(method)))
+            || self.objects.deep.contains(&(last, None))
+        {
+            return None;
+        }
+        let (declared_at, from) = found;
+        // The rows are of the types outside any block.
+        let outside = |at: usize| {
+            self.objects.types.interfaces.get(name) == Some(&at)
+                || self.objects.types.aliases.get(name) == Some(&at)
+                || self.scopes[0]
+                    .names
+                    .get(name)
+                    .and_then(|bound| bound.places.first())
+                    .is_some_and(|place| place.0 == at)
+        };
+        if declared_at.is_some_and(|at| !outside(at)) {
+            return None;
+        }
+        let written = self.objects.patched.iter().chain(&self.objects.prototyped);
+        let mut replaced: Vec<String> = written
+            .filter(|(_, written)| *written == method)
+            .map(|(object, _)| object.to_string())
+            .collect();
+        replaced.sort_unstable();
+        replaced.dedup();
+        Some(Made {
+            own: declared_at.map(|_| name.to_string()),
+            typed: true,
+            field: Some(Box::new(OfField {
+                path: path.iter().map(|name| name.to_string()).collect(),
+                replaced,
+            })),
+            ..Made::of(method, from)
+        })
     }
 
     /// The bindings of the nearest `name` around `at` that say a class, when
@@ -1894,6 +2070,7 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
         },
         or_type: None,
         call,
+        path: Chain::default(),
     };
     walk.objects.keep(scope, text(left, content), made);
 }
@@ -2119,6 +2296,11 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
         let at = node.start_byte();
         let mut inside = (block, function);
         for (object, member) in written_members(node, content) {
+            if object.kind() == "member_expression"
+                && let Some(field) = object.child_by_field_name("property")
+            {
+                walk.objects.deep.insert((text(field, content), member));
+            }
             let object = text(object, content);
             walk.objects.members_given.insert((object, member));
         }
@@ -2197,8 +2379,8 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                     walk.own(block, text(name, content), at);
                 }
             }
-            "lexical_declaration" => declaration_script(walk, node, block),
-            "variable_declaration" => declaration_script(walk, node, function),
+            "lexical_declaration" => declaration_script(walk, node, block, this),
+            "variable_declaration" => declaration_script(walk, node, function, this),
             "import_statement" => import_script(walk, node, block),
             "assignment_expression" | "augmented_assignment_expression" => {
                 if let Some(left) = node.child_by_field_name("left") {
@@ -2229,7 +2411,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
 
 /// `const a = require('./a')` gives `a` the module; every other declaration
 /// gives its names a value.
-fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
+fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize, this: fields::This) {
     let content = walk.content;
     for declarator in parts(node) {
         let Some(name) = declarator.child_by_field_name("name") else {
@@ -2271,6 +2453,7 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                         source: Source::Made,
                         or_type: None,
                         call: None,
+                        path: Chain::default(),
                     };
                     walk.objects.keep(scope, text(name, content), made);
                 }
@@ -2287,10 +2470,12 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                         source: Source::Returned,
                         or_type: None,
                         call: Some(call),
+                        path: Chain::default(),
                     };
                     walk.objects.keep(scope, text(name, content), made);
                 }
                 fields::script_variable(walk, declarator, scope);
+                fields::script_member_value(walk, declarator, scope, this);
                 let given = given(value, content);
                 for name in pattern_names(name, content) {
                     walk.bind(scope, name, To::Value(given.clone()), at);
@@ -2848,8 +3033,11 @@ mod tests {
                     return None;
                 }
                 let (_, made) = scopes.variables("kit", at)?;
-                // Only a call says it, which the file alone does not tell.
-                if made.iter().any(|one| one.source == Source::Returned) {
+                // Only a call or a field says it, which the file alone does not
+                // tell.
+                let elsewhere =
+                    |one: &Construction| matches!(one.source, Source::Returned | Source::Member(_));
+                if made.iter().any(elsewhere) {
                     return None;
                 }
                 let classes: Vec<&str> = made.iter().map(|one| one.class).collect();

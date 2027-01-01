@@ -18,6 +18,23 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Calls behind a typed field of TypeScript are linked (0912)
+
+In TypeScript, a method called on what a field holds, as `ctx.location.child()` or after
+`({ location }: Ctx)`, is now linked to the class or interface that the written type of the field
+names.
+
+- A changed method can have more callers, and so larger `riskReasons`, blast radius and more
+  chosen tests. `dead-code` can take such a method as used.
+- A link that was there before stays as it was.
+- The index has new rows (`#field:`, `#fieldas:`) for the types of a file.
+- The next `ledgerful index --incremental` reads the script and Python files again and builds
+  the call graph anew. A call graph built by an older release reads as `incomplete` until it is
+  built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method called on what a field
+holds in TypeScript".
+
 ### Calls on an imported object are linked (0911)
 
 A method called on an object that another module of the project makes once, as
