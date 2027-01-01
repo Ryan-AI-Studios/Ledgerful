@@ -431,8 +431,8 @@ impl<'a> Version<'a> {
 
     /// The lines of the class at `index`, in order, without the functions inside
     /// that are symbols (0899). `None` for what is no class. What only says that
-    /// a class is empty, `pass` or a `{}` in one line, goes with the first method
-    /// and is no own part.
+    /// a class is empty goes with the first method and is no own part: `pass`,
+    /// `...` or a `{}`, in a line of its own or not.
     fn own_part(&self, index: usize) -> Option<Vec<String>> {
         if self.symbols.get(index)?.kind != SymbolKind::Class {
             return None;
@@ -448,18 +448,26 @@ impl<'a> Version<'a> {
             .collect();
         let mut lines = self.lines_between(whole, inside, false);
         if self.python {
-            lines.retain(|line| !matches!(line.trim(), "pass" | "..."));
             for line in &mut lines {
-                let head = line.strip_suffix("pass").map(str::trim_end);
-                if let Some(head) = head.filter(|head| head.ends_with(':')) {
+                let bare = line.trim_end_matches([';', ' ', '\t']);
+                let head = bare
+                    .strip_suffix("pass")
+                    .or_else(|| bare.strip_suffix("..."))
+                    .map(str::trim_end)
+                    .filter(|head| head.is_empty() || head.ends_with(':'));
+                if let Some(head) = head {
                     *line = head.to_string();
                 }
             }
+            lines.retain(|line| !line.is_empty());
         } else if let Some(last) = lines.pop() {
-            let head = last.strip_suffix('}').map(str::trim_end);
-            match head.filter(|head| head.ends_with('{')) {
-                Some(head) => lines.extend([head.to_string(), "}".to_string()]),
-                None => lines.push(last),
+            // The brace that ends the class is a line of its own, however it is
+            // written.
+            match last.strip_suffix('}').map(str::trim_end) {
+                Some(head) if !head.is_empty() => {
+                    lines.extend([head.to_string(), "}".to_string()]);
+                }
+                _ => lines.push(last),
             }
         }
         Some(lines)
@@ -1759,6 +1767,16 @@ mod tests {
             ),
             (
                 "a.py",
+                "class Kit(Base): ...  # Why.\n",
+                "class Kit(Base):\n    def go(self):\n        return 1\n",
+            ),
+            (
+                "a.py",
+                "class Kit(\n    Base,\n): pass;\n",
+                "class Kit(\n    Base,\n):\n    def go(self):\n        return 1\n",
+            ),
+            (
+                "a.py",
                 "class Kit(Base):\n    \"\"\"Why.\"\"\"\n\n    ...\n",
                 "class Kit(Base):\n    \"\"\"Why.\"\"\"\n\n    def go(self):\n        return 1\n",
             ),
@@ -1766,6 +1784,11 @@ mod tests {
                 "a.ts",
                 "export class Kit extends Base {}\n",
                 "export class Kit extends Base {\n  go() {\n    return 1;\n  }\n}\n",
+            ),
+            (
+                "a.ts",
+                "export class Kit { size = 1; }\n",
+                "export class Kit { size = 1; go() {} }\n",
             ),
         ] {
             assert!(only_functions_differ(path, empty, full), "{empty}");

@@ -573,8 +573,10 @@ fn python_body(class: Node, content: &str) -> Option<(bool, bool)> {
             ),
             "assignment" => {
                 let left = node.child_by_field_name("left");
-                if left.is_some_and(|left| text(left, content) == "__init__") {
-                    return None;
+                match left.map(|left| text(left, content)) {
+                    Some("__init__") => return None,
+                    Some("__new__") => new = true,
+                    _ => {}
                 }
             }
             _ => nodes.extend(parts(node).into_iter().map(|part| (part, false))),
