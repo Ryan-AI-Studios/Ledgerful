@@ -747,8 +747,9 @@ settle it: after `class V(Mixin, Other)` with `Mixin` from outside, `Other` is n
 
 No target is given when
 
-- a base is not sure: bound twice, behind `from a import *`, a call such as `mix(A)`,
-  `a.b.Base` with two dots, or `lib.Base` of a module of the project that does not have it;
+- a base is not sure: bound twice, known to the file of the class only by its own
+  `from a import *`, a call such as `mix(A)`, `a.b.Base` with two dots, or `lib.Base` of a
+  module of the project that does not have it;
 - Python refuses the order (`class X(A, B)` with `B(A)`) or the bases form a circle;
 - a class of the order gives the name a value, also `self.name = ..` in one of its methods, or
   defines `__getattribute__`, or has a metaclass other than `ABCMeta`;
