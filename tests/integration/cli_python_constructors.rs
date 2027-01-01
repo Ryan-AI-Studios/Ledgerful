@@ -107,19 +107,36 @@ const MODELS: &str = "from dataclasses import dataclass\n\
      \x20   def __init__(self):\n\
      \x20       pass\n\
      \n\
+     class Shared(Enum):\n\
+     \x20   def __init__(self, value):\n\
+     \x20       self.v = value\n\
+     \n\
+     class Perhaps(Plain):\n\
+     \x20   if VERSION > 1:\n\
+     \x20       def __new__(cls):\n\
+     \x20           return object.__new__(cls)\n\
+     \n\
      def near():\n\
-     \x20   return BelowNew()\n";
+     \x20   return BelowNew()\n\
+     \n\
+     def perhaps():\n\
+     \x20   return Perhaps()\n";
 
 /// Another class of a name, so that the name alone is not enough.
 const TWIN: &str = "class New:\n\
      \x20   def __new__(cls):\n\
      \x20       return object.__new__(cls)\n";
 
-const APP: &str = "from shop.models import Both, BelowMade, BelowNew, Colour, Made, New, Own, Shade, Toggle\n\
+const APP: &str = "from shop.models import Both, BelowMade, BelowNew, Colour, Made, New, Own, Perhaps, Shade, Shared, Toggle\n\
      import shop.models as models\n\
      \n\
      class Far(New):\n\
      \x20   pass\n\
+     \n\
+     class Tint(Shared):\n\
+     \x20   RED = 1\n\
+     \x20   def __init__(self, value):\n\
+     \x20       super().__init__(value)\n\
      \n\
      def own():\n\
      \x20   return Own()\n\
@@ -146,7 +163,7 @@ const APP: &str = "from shop.models import Both, BelowMade, BelowNew, Colour, Ma
      \x20   return Toggle()\n\
      \n\
      def enums():\n\
-     \x20   return [Colour(1), Shade(1)]\n\
+     \x20   return [Colour(1), Shade(1), Perhaps()]\n\
      \n\
      def through():\n\
      \x20   return models.BelowNew()\n";
@@ -165,6 +182,8 @@ fn shop() -> (TempDir, PathBuf) {
 fn python_calls_of_a_class_reach_its_constructor__slow() {
     let (_tmp, root) = shop();
     let expected = [
+        // `super()` in an enum runs the `__init__` of an imported enum above.
+        "app.py:Tint.__init__ -> shop/models.py:Shared.__init__",
         "app.py:below -> shop/models.py:BelowNew",
         "app.py:below_made -> shop/models.py:BelowMade",
         "app.py:both -> shop/models.py:Both.__init__",
@@ -176,7 +195,8 @@ fn python_calls_of_a_class_reach_its_constructor__slow() {
         "app.py:toggle -> shop/models.py:Toggle.__init__",
         "shop/models.py:near -> shop/models.py:New.__new__",
     ];
-    // `super().__init__()` of `Calls` goes to no `__new__`, and no enum is linked.
+    // `super().__init__()` of `Calls` goes to no `__new__`, no call of an enum is
+    // linked, and no class whose `__new__` stands in an `if`.
     assert_eq!(links(&root), expected);
     ledgerful(&root, &["index", "--incremental"]);
     assert_eq!(links(&root), expected);

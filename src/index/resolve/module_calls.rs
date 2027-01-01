@@ -441,6 +441,7 @@ impl<'a> Search<'_, 'a> {
         if self.constructs {
             match self.row(file_id, &format!("{GIVEN_CTOR}{owner}")) {
                 Some("") => {}
+                Some(CTOR_OF_ENUM) if !self.called => {}
                 Some(line) if self.called && line != CTOR_OF_ENUM => run = line,
                 _ => {
                     let sure =
