@@ -8,6 +8,7 @@ use crate::index::languages::rust::join_mount_prefix;
 use crate::index::languages::typescript::join_prefix;
 use crate::index::resolve::{FileBindings, ImportIndex, PathTarget};
 use crate::index::test_mapping::is_test_path;
+use crate::index::test_modules::is_only_for_tests;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -159,6 +160,18 @@ fn read_mounts(conn: &Connection) -> Result<HashMap<Router, Vec<Mount>>> {
         .into_diagnostic()?;
     let mut rows = statement.query([]).into_diagnostic()?;
     let mut mounts: HashMap<Router, Vec<Mount>> = HashMap::new();
+    let mut test_files: HashMap<i64, bool> = HashMap::new();
+    let mut is_test = |file_id: i64| -> Result<bool> {
+        let Some(path) = paths.get(&file_id) else {
+            return Ok(false);
+        };
+        if let Some(&known) = test_files.get(&file_id) {
+            return Ok(known);
+        }
+        let test = is_test_path(path) || is_only_for_tests(conn, path)?;
+        test_files.insert(file_id, test);
+        Ok(test)
+    };
     while let Some(row) = rows.next().into_diagnostic()? {
         let file_id: i64 = row.get(0).into_diagnostic()?;
         let Some(from) = paths.get(&file_id) else {
@@ -191,7 +204,7 @@ fn read_mounts(conn: &Connection) -> Result<HashMap<Router, Vec<Mount>>> {
             continue;
         };
         // A test often mounts a router somewhere else than the product does.
-        if is_test_path(from) && !paths.get(&target).is_some_and(|to| is_test_path(to)) {
+        if is_test(file_id)? && !is_test(target)? {
             continue;
         }
         mounts.entry((target, router)).or_default().push(Mount {
@@ -593,6 +606,31 @@ mod tests {
                 rust_prefixes(&[users, (from, &mounting)]),
                 ["/a /u"],
                 "{from} {call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rust_router_nested_at_the_root_adds_nothing() {
+        let main =
+            "mod users;\nfn app() -> Router { Router::new().nest(\"/a\", users::router()) }\n";
+        for (users, prefix) in [
+            (
+                "pub fn router() -> Router { Router::new().nest(\"/\", inner()) }\n\
+                 fn inner() -> Router { Router::new().route(\"/\", get(list)) }\n",
+                "/a /",
+            ),
+            (
+                "pub fn router() -> Router {\n\
+                 Router::new().nest(\"/b\", Router::new().nest(\"/\", \
+                 Router::new().route(\"/\", get(list))))\n}\n",
+                "/a/b /",
+            ),
+        ] {
+            assert_eq!(
+                rust_prefixes(&[("src/users.rs", users), ("src/main.rs", main)]),
+                [prefix],
+                "{users}"
             );
         }
     }

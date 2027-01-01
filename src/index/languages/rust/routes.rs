@@ -1441,6 +1441,7 @@ mod routes_unwrap_tests {
             "/// Docs.\n#[cfg( test )]\n#[allow(dead_code)]\n// Why.\nfn t() -> Router { Router::new().merge(handlers::router()) }",
             "#[cfg(test)]\nimpl App { fn t() -> Router { Router::new().nest(\"/t\", handlers::router()) } }",
             "#[cfg(test)]\nmod t { fn t() -> Router { Router::new().nest(\"/t\", crate::handlers::router()) } }",
+            "mod t {\n    //! Docs.\n    #![allow(dead_code)]\n    #![cfg(test)]\n    fn t() -> Router { Router::new().nest(\"/t\", crate::handlers::router()) } }",
             "fn other() {\n    #[cfg(test)]\n    let _t: Router = Router::new().nest(\"/t\", handlers::router());\n}",
         ] {
             let content = format!(
@@ -1452,6 +1453,13 @@ mod routes_unwrap_tests {
                 "{only}"
             );
         }
+        assert!(
+            mounts(
+                "// Copyright.\n#![cfg(test)]\nfn t() -> Router {\n\
+                 Router::new().nest(\"/t\", crate::handlers::router())\n}\n"
+            )
+            .is_empty()
+        );
         // Code without the tests is the program.
         assert_eq!(
             mounts(

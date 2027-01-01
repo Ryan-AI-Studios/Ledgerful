@@ -193,12 +193,13 @@ pub(super) struct Mounts<'t, 'a> {
     done: HashMap<Owner<'a>, Told>,
 }
 
-/// `outer` in front of `inner`; either can be empty.
+/// `outer` in front of `inner`; either can be empty. A router that is nested at
+/// `/`, as axum 0.7 allows, is where the outer one is.
 pub(crate) fn join(outer: &str, inner: &str) -> String {
     if outer.is_empty() {
         return inner.to_string();
     }
-    if inner.is_empty() {
+    if inner.is_empty() || inner == "/" {
         return outer.to_string();
     }
     format!(
@@ -784,6 +785,24 @@ impl<'t, 'a> Mounts<'t, 'a> {
         }
     }
 
+    /// Whether `node`, a file or the body of an item, begins with `#![cfg(test)]`.
+    fn is_test_body(&self, node: Node<'t>) -> bool {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            match child.kind() {
+                "inner_attribute_item" => {
+                    let attribute = text_of(child, self.content).replacen("#!", "#", 1);
+                    if cfg_attr_is_exact_test(&attribute) {
+                        return true;
+                    }
+                }
+                "line_comment" | "block_comment" => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Whether `node` stands in a test function or in anything, such as a module,
     /// an `impl` or a `let`, that has a `#[cfg(test)]`.
     fn in_test_code(&self, node: Node<'t>) -> bool {
@@ -792,6 +811,9 @@ impl<'t, 'a> Mounts<'t, 'a> {
             if node.kind() == "function_item"
                 && function_has_test_attrs(node, self.around, self.content)
             {
+                return true;
+            }
+            if self.is_test_body(node) {
                 return true;
             }
             let mut previous = self.around.prev_sibling(node);
