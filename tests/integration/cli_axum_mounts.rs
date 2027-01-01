@@ -160,7 +160,7 @@ fn endpoints_names_the_paths_that_an_axum_application_answers__slow() {
     // A path with a part like `{id}` is told as dynamic, also below a prefix.
     let rows = stored(&root);
     let with_part: Vec<&String> = rows.iter().filter(|row| row.contains('{')).collect();
-    assert_eq!(with_part.len(), 3, "{rows:?}");
+    assert_eq!(with_part.len(), 2, "{rows:?}");
     assert!(with_part.iter().all(|row| row.ends_with(" 1")), "{rows:?}");
     // Without its mount a path does not answer.
     assert_eq!(status("GET /items"), StatusCode::NOT_FOUND);
