@@ -117,7 +117,11 @@ impl<'c> FileUseCollector<'c> {
         }
         let span = symbols
             .iter()
-            .find(|row| row.id == symbol_id && is_callable_kind(&row.symbol_kind))
+            .find(|row| {
+                // A class that is made there is a target too (0899).
+                row.id == symbol_id
+                    && (is_callable_kind(&row.symbol_kind) || row.symbol_kind == "Class")
+            })
             .and_then(|row| row.span)
             .and_then(|(start, end)| usize::try_from(start).ok().zip(usize::try_from(end).ok()));
         let functions = self

@@ -18,6 +18,15 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Who makes an object of a class without a constructor is linked (0899)
+
+`Order(3)` in Python and `new Order()` in TypeScript and JavaScript now have the class `Order` as their target when it declares no constructor, such as a dataclass or an exception. Before, they had none. A call target can therefore be a symbol of the kind `Class`.
+
+- A changed field, base or decorator of such a class names who makes one: `Structurally coupled: make makes Order`. An edit of a method in the class does not.
+- A call on an expression in Python, such as `Value().size()`, no longer goes to a plain function `size`.
+- `ask`, the graph, the baseline and the dependencies between files and services hold these calls too, so their counts grow once.
+- The next `ledgerful index --incremental` reads the scripts and Python files again and builds the call graph anew.
+
 ### A method that an imported class inherits is linked (0898)
 
 `kit.run()` in Python, TypeScript and JavaScript is now linked also when the class of `kit` is imported and gets `run` from a class above it, in the same file as the class or in a further one. The same holds for `self.run()`, `this.run()` and `super().run()` in a class with an imported base. Before, these calls had no sure target, so a change of a base method could miss its callers.

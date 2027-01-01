@@ -20,10 +20,15 @@ const MAX_STEPS: usize = 5;
 
 /// The classes of a script whose `#ctor:` row is written: the only class of
 /// their name in the file, outside any function and class, not `declare`, never
-/// assigned again, with a `constructor` that has a body.
-pub(super) fn script_classes<'c>(root: Node, content: &'c str) -> BTreeSet<&'c str> {
+/// assigned again, with a `constructor` that has a body. Then those that are so
+/// but have none, whose `#made:` row is written (0899).
+pub(super) fn script_classes<'c>(
+    root: Node,
+    content: &'c str,
+) -> (BTreeSet<&'c str>, BTreeSet<&'c str>) {
     let mut count: HashMap<&'c str, usize> = HashMap::new();
     let mut declaring = BTreeSet::new();
+    let mut bare = BTreeSet::new();
     let mut assigned: HashSet<&'c str> = HashSet::new();
     // With each node, whether it is inside something that hides its classes.
     let mut nodes = vec![(root, false)];
@@ -44,8 +49,9 @@ pub(super) fn script_classes<'c>(root: Node, content: &'c str) -> BTreeSet<&'c s
                                 })
                         })
                     });
-                    if built && !hidden {
-                        declaring.insert(name);
+                    if !hidden {
+                        let all = if built { &mut declaring } else { &mut bare };
+                        all.insert(name);
                     }
                 }
             }
@@ -75,8 +81,10 @@ pub(super) fn script_classes<'c>(root: Node, content: &'c str) -> BTreeSet<&'c s
                 .map(|child| (child, inside)),
         );
     }
-    declaring.retain(|name| count.get(name) == Some(&1) && !assigned.contains(name));
-    declaring
+    let sure = |name: &&'c str| count.get(name) == Some(&1) && !assigned.contains(name);
+    declaring.retain(sure);
+    bare.retain(sure);
+    (declaring, bare)
 }
 
 /// What a plain class of a Python file says of its construction.
@@ -104,6 +112,9 @@ pub(crate) struct PythonClasses<'c> {
     /// The classes whose methods an object of them surely has, as far as the
     /// statement of the class says (0845).
     objects: BTreeSet<&'c str>,
+    /// Those of `objects` whose body declares neither `__init__` nor `__new__`
+    /// (0899).
+    bare: BTreeSet<&'c str>,
 }
 
 impl<'c> PythonClasses<'c> {
@@ -120,6 +131,17 @@ impl<'c> PythonClasses<'c> {
     /// (0845).
     pub(super) fn objects(&self) -> impl Iterator<Item = &'c str> {
         self.objects.iter().copied()
+    }
+
+    /// Those of [`Self::objects`] that declare no constructor (0899).
+    pub(super) fn bare(&self) -> impl Iterator<Item = &'c str> {
+        self.bare.iter().copied()
+    }
+
+    /// Whether a call of `name` in the file surely makes an object of a class of
+    /// the file that declares no constructor (0899).
+    pub(crate) fn makes_itself(&self, name: &str) -> bool {
+        self.bare.contains(name) && self.rebound(name) == 0
     }
 
     /// How often the file binds the name beside a `def`, `class` or `import`
@@ -544,8 +566,10 @@ fn python_body(class: Node, content: &str) -> Option<(bool, bool)> {
             ),
             "assignment" => {
                 let left = node.child_by_field_name("left");
-                if left.is_some_and(|left| text(left, content) == "__init__") {
-                    return None;
+                match left.map(|left| text(left, content)) {
+                    Some("__init__") => return None,
+                    Some("__new__") => new = true,
+                    _ => {}
                 }
             }
             _ => nodes.extend(parts(node).into_iter().map(|part| (part, false))),
@@ -652,6 +676,9 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
         }
         if keeps_methods(node, content) {
             classes.objects.insert(name);
+            if python_body(node, content) == Some((false, false)) {
+                classes.bare.insert(name);
+            }
         }
         // A construction of a decorated class is not followed (0822).
         if node

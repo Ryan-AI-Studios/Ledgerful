@@ -10,9 +10,9 @@ use crate::index::resolve::{
     ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
     is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
     resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_java, resolve_loaded,
-    resolve_made, resolve_member, resolve_module_call, resolve_own_name, resolve_required,
-    resolve_script_method, resolve_tag, resolve_this, resolve_value, rust_method_call,
-    unlinked_call,
+    resolve_made, resolve_member, resolve_module_call, resolve_on_object, resolve_own_name,
+    resolve_required, resolve_script_method, resolve_tag, resolve_this, resolve_value,
+    rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -550,7 +550,7 @@ fn resolve_by_evidence(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResul
 
 /// The target of a call as it is written: none for a value of the name, for a JSX tag only a
 /// function that the file declares or imports, or that of `ns.Row()` for
-/// `<ns.Row />`, and for `x().name()` in a script only a method.
+/// `<ns.Row />`, and for `x().name()` in a script or in Python only a method.
 fn resolve_written(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     // Go has its own rules (0863).
     if let Some(found) = resolve_go(&input, call, true) {
@@ -582,7 +582,7 @@ fn resolve_written(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
                 .or_else(|| resolve_loaded(&input, &call.evidence))
                 .or_else(|| resolve_constructed(&input, constructed(&call.evidence)?))
                 .or_else(|| resolve_script_method(&input))
-                .unwrap_or_else(|| resolve_callee(input))
+                .unwrap_or_else(|| resolve_on_object(input))
         }
         _ => resolve_callee(input),
     }

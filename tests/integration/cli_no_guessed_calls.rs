@@ -259,7 +259,7 @@ fn a_python_call_is_linked_only_to_a_name_the_file_is_given__slow() {
             "p13:unimported -> UNRESOLVED",
             "p14:from_one -> lib.py",
             "p15:placeholder -> UNRESOLVED",
-            "p16:Widget -> UNRESOLVED",
+            "p16:Widget -> a.py",
             "p17:elsewhere -> UNRESOLVED",
             "p18:iter -> UNRESOLVED",
             "p19:helper -> UNRESOLVED",

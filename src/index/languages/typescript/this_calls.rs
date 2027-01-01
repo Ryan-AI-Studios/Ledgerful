@@ -5,7 +5,9 @@
 //! [`SUPER_EVIDENCE`]. Without a mark the call stays as it was.
 
 use crate::index::call_facts::loaded;
-use crate::index::call_graph::{INIT_BASE_EVIDENCE, INIT_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE};
+use crate::index::call_graph::{
+    INIT_BASE_EVIDENCE, INIT_EVIDENCE, MADE_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE,
+};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -347,7 +349,17 @@ impl<'c> Classes<'c> {
             .unwrap_or(self.root);
         loop {
             if let Some(&found) = self.declared.get(&(scope, name)) {
-                return self.constructor(found?, false);
+                let init = self.constructor(found?, false);
+                let class = self.all.get(&found?)?;
+                let own = init
+                    .as_deref()
+                    .is_some_and(|mark| mark.starts_with(INIT_EVIDENCE));
+                if own || class.constructor || class.ambient {
+                    return init;
+                }
+                // The class itself, as the file has no constructor for it (0899).
+                let base = init.unwrap_or_default();
+                return Some(format!("{MADE_EVIDENCE}{}{base}", class.name));
             }
             scope = *self.outer.get(&scope)?;
         }

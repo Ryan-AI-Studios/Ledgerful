@@ -566,7 +566,8 @@ to the only method of the name.
   `Kit.create = other` or `kit.Kit.create = other`, and `kit.Kit.create()` also when it
   assigns `Kit` so (`kit.Kit = other`);
 - a name that two imports give, in the branches of `try` or `if`, when one of the two classes
-  does not have the method itself. This holds for a call on an object of it too;
+  does not have the method, itself or from a class above it. This holds for a call on an
+  object of it too;
 - a name that the class body gives a value (`create = other.create`), a property, a nested
   class, and a name that the file of the class assigns as `Kit.create`. So is a name that a
   method assigns to its own object (`self.create = ..`), although `Kit.create` is then still
@@ -597,7 +598,8 @@ and so on, up to a limit of about 15 classes. The method goes to the nearest cla
 - Python: the bases in Python's order, as for
   [`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported base that stands
   beside other bases, in any class of that file, is asked alone, without the classes above it,
-  because Python can ask one of the others first.
+  because Python can ask one of the others first. Of the classes of one file at most five are
+  asked.
 
 The search ends without a link at
 
@@ -627,7 +629,8 @@ function or class of the file, or one import. An imported `Header` is followed a
 also through files that pass it on, with the same limit of 8 files, so a circle of files ends.
 
 **What is linked.** A function is linked from every form above. A class is linked only by
-`new Card.Header()`, to its constructor, when it surely declares one, as for `new Kit()`.
+`new Card.Header()`, to its constructor, or to the class itself when it surely declares none,
+as for `new Kit()`.
 `<Card.Header />` of a class is not linked, as `<Kit />` of a class is not. A value use such as
 `register(Card.Header)` is linked where it is for `Card.Header = function () {}`: only when
 `Card` is a module to the calling file, as after `const Card = require('./card')`.
@@ -778,8 +781,8 @@ class changed. `watch` does not read the callers again, as for `this.name()`.
 
 `new Kit(..)` in TypeScript and JavaScript is a call of `Kit.constructor`, and `Kit(..)` in
 Python a call of `Kit.__init__`, when the code surely names one class of the project that
-declares it. A change of the constructor then names its users. No link goes to the class
-itself.
+declares it. A change of the constructor then names its users. A class without a constructor
+is [linked itself](#objects-of-a-class-without-a-constructor-0899).
 
 The class is found by the rules that exist:
 
@@ -792,8 +795,7 @@ The class is found by the rules that exist:
 
 A class of the calling file that has no constructor of its own uses the one of the class that
 it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
-classes, and of an imported base only its own constructor. An imported class without its own
-constructor is not linked. `super(..)` in a constructor of a script is a call of the
+classes, and of an imported base only its own constructor. `super(..)` in a constructor of a script is a call of the
 constructor above, and so are `super().__init__(..)` and `super(Kit, self).__init__(..)` of
 Python. With several bases beside `object`, `ABC`, `Generic[T]` and `Protocol` the first one is asked, as for
 [`super().name()`](#selfname-clsname-and-supername-in-python-0823).
@@ -810,14 +812,18 @@ Not linked:
   (`Outer.Inner()`), and a `declare class`;
 - a name that two classes of one file have, or that the file assigns again;
 - `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
-- in Python a class with a decorator or a written `metaclass=`, a class with `__new__` and no
-  `__init__`, a class without `__init__` that has several bases or a base written with a dot
-  (`lib.Base`), and a name that only `from a import *` gives. A base `Base[T]` is `Base` (0823).
+- in Python a class with a written `metaclass=`, a class with `__new__` and no `__init__`, and
+  a name that only `from a import *` gives.
+
+Not linked to a constructor: in Python a class with a decorator, and a class without `__init__`
+that has several bases or a base written with a dot (`lib.Base`). Without a
+constructor of its own it can be [linked itself](#objects-of-a-class-without-a-constructor-0899).
+A base `Base[T]` is `Base`
+(0823).
 
 A metaclass that a base class has is not seen, and neither is a constructor that returns
 another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,
-C and C++, `cls(..)`, `type(self)(..)`, and classes without a written `__init__`, such as
-dataclasses and named tuples. A link that a call already had stays: `new load()` of a function
+C and C++, `cls(..)` and `type(self)(..)`. A link that a call already had stays: `new load()` of a function
 is a call of the function. A `super().__init__()` whose base is not known is not linked
 (0823).
 
@@ -828,6 +834,40 @@ with the next `index`.
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### Objects of a class without a constructor (0899)
+
+`Order(3)` in Python and `new Order()` in a script are linked to the class `Order` itself when
+no constructor was found by the rules above and the code surely names one class of the project
+that declares none: a dataclass, a model with fields, an exception, a class with fields only.
+The class is found as for a constructor, also outside any function (`FIRST = Order(1)`). In
+Python a decorator is accepted that keeps the methods of the class, such as `@dataclass`.
+
+A change then names who makes such an object (`Structurally coupled: make makes Order`), but
+only when the own part of the class changed: its first line with the bases, its decorators, its
+fields and other statements. An edit, a new or a removed method inside the class gives that
+reason to the callers of that method only, also when it is the first one of a class with only
+`pass`, `...` or `{}`. A class inside the class belongs to the other statements. Code outside any
+function that makes the object is told as `app.py uses Order`.
+
+Limits:
+
+- A call has one target. When a class of the calling file gets its constructor from a class
+  above and that is found, the link goes there, and a changed field of the class below names
+  nobody. So it is for a field of a class that declares a constructor.
+- An imported class that gets its constructor from a class above is linked itself.
+- When the class is removed, the files that import it by name are told, as before. Code that
+  reaches it through its module (`models.Order()`) is not.
+- Not linked: a class with `__new__` and no `__init__`, with a written `metaclass=` or with
+  another decorator, a class with a namesake in its file, and a `declare class`. `super(..)`
+  and `super().__init__()` never lead to a class.
+- Code that only names the class, as in a type or `isinstance`, makes no object.
+
+A call on an expression in Python, such as `Value().size()` or `make().size()`, never goes to a
+plain function `size`, also when that is the only function of the name or an imported one.
+
+`ledgerful index --incremental` reads the scripts and Python files of an older index once more
+and builds the call graph anew.
 
 ### A module that is one function (0814)
 
@@ -931,7 +971,8 @@ another function, also inside a callback. What a script or module only gives out
 (`export default { a }`, `module.exports = { a }`) is no use.
 
 `dead-code` takes such a function and what it calls as reachable. A change of it names
-the file in the reason `Structurally coupled: <file> uses <function>`, in
+the file in the reason `Structurally coupled: <file> uses <function>` (or the class that it
+makes an object of, 0899), in
 `structuralCouplings` and in the files of `blastRadius` to look at; there is no edge in
 `blastRadius`, which needs a calling symbol. `ask` lists the file as a caller. The rows
 of a file go with the file, and the rows to a function go with the function.

@@ -79,7 +79,8 @@ const SCRIPTS: [(&str, &str); 8] = [
     ),
 ];
 
-const SCRIPT_LINKS: [&str; 12] = [
+const SCRIPT_LINKS: [&str; 13] = [
+    "app.js:inherited -> lib/sub.js:Sub",
     "app.js:inner -> lib/list.js:List.constructor",
     "app.js:loaded -> lib/list.js:List.constructor",
     "app.js:main -> lib/kit.js:Main.constructor",
@@ -275,8 +276,10 @@ fn a_constructor_comes_and_goes_with_an_incremental_index__slow() {
     let without = "export class Kit {}\n";
     let app = "import { Kit } from './kit';\nexport function run() { new Kit(); }\n";
     let linked = ["app.js:run -> kit.js:Kit.constructor"];
+    // Without one the class itself is the target (0899).
+    let made = ["app.js:run -> kit.js:Kit"];
     let (_tmp, root) = project(&[("kit.js", without), ("app.js", app)]);
-    assert_eq!(links(&root), Vec::<String>::new());
+    assert_eq!(links(&root), made);
     write(&root, "kit.js", with);
     ledgerful(&root, &["index", "--incremental"]);
     assert_eq!(links(&root), linked);
@@ -301,7 +304,7 @@ fn a_constructor_comes_and_goes_with_an_incremental_index__slow() {
     assert_eq!(links(&root), Vec::<String>::new());
 
     ledgerful(&root, &["index", "--incremental"]);
-    assert_eq!(links(&root), Vec::<String>::new());
+    assert_eq!(links(&root), made);
 
     // A constructor that `watch` has read is linked with the next `index`.
     change(with);

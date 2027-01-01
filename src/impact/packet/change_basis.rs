@@ -199,6 +199,9 @@ pub struct FileBasis {
 pub struct SymbolComparison {
     /// A current symbol with no entry here is unknown.
     pub symbol_changes: BTreeMap<SymbolId, SymbolChange>,
+    /// Edited classes of which only functions inside differ: the head, the
+    /// decorators, the fields and the other statements are as before (0899).
+    pub only_members_changed: BTreeSet<SymbolId>,
     /// Current symbols that were public before and are no longer, whether
     /// private now or narrower, such as `pub(crate)`.
     pub narrowed: BTreeSet<SymbolId>,
@@ -322,6 +325,13 @@ impl ImpactPacket {
             .symbol_changes
             .get(&symbol_id(sym))
             .copied()
+    }
+
+    /// Whether `sym` of `file` is an edited class of which only functions inside
+    /// differ (0899).
+    pub(crate) fn only_members_changed(&self, file: &ChangedFile, sym: &Symbol) -> bool {
+        self.symbol_comparison(file)
+            .is_some_and(|comparison| comparison.only_members_changed.contains(&symbol_id(sym)))
     }
 
     /// Only code that a normal build leaves out was edited in `file`.

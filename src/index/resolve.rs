@@ -669,6 +669,24 @@ pub(crate) fn resolve_script_method(input: &ResolveInput<'_>) -> Option<ResolveR
     Some(pick_by_name(input, name, matches))
 }
 
+/// A call on an expression in Python, `Value().size()`, which is kept as `size`:
+/// what its name says, but never a plain function of that name (0899).
+pub(crate) fn resolve_on_object(input: ResolveInput<'_>) -> ResolveResult {
+    let name = input.callee_name;
+    let named = input.candidates_by_bare_name.get(name);
+    let python = !name.contains('.') && input.family(input.caller_file_id) == Some(Family::Python);
+    let found = resolve_callee(input);
+    let is_method = |id: i64| {
+        let mut all = named.into_iter().flatten();
+        all.any(|c| c.symbol_id == id && c.qualified_name.contains('.'))
+    };
+    if python && found.callee_symbol_id.is_some_and(|id| !is_method(id)) {
+        unresolved(name)
+    } else {
+        found
+    }
+}
+
 /// The own name of a function value, used inside it (0815): the callee is the
 /// name of its row, `Owner.name` or that of its variable or `exports.name`.
 pub(crate) fn resolve_own_name(input: &ResolveInput<'_>) -> ResolveResult {

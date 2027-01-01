@@ -1,7 +1,7 @@
 use super::self_calls::SelfClasses;
 use crate::index::call_graph::{
-    ABOVE_EVIDENCE, CallEdge, CallKind, INIT_BASE_EVIDENCE, INIT_EVIDENCE, ResolutionStatus,
-    VALUE_EVIDENCE,
+    ABOVE_EVIDENCE, CallEdge, CallKind, INIT_BASE_EVIDENCE, INIT_EVIDENCE, MADE_EVIDENCE,
+    ResolutionStatus, VALUE_EVIDENCE,
 };
 use crate::index::module_exports::constructors::{PythonClasses, python_bases, python_classes};
 use crate::index::symbols::Symbol;
@@ -516,15 +516,24 @@ pub(crate) fn as_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c
     names
 }
 
-/// The mark of `name()` when it constructs a class of the file (0822).
+/// The mark of `name()` when it constructs a class of the file (0822), with the
+/// class itself when the file has no `__init__` for it (0899).
 fn constructed_mark(name: &str, scopes: &Scopes) -> Option<String> {
-    if !scopes.classes.has(name) {
-        return None;
-    }
-    Some(match scopes.classes.init_of(name)? {
-        Ok(class) => format!("{INIT_EVIDENCE}{class}.__init__"),
-        Err(base) => format!("{INIT_BASE_EVIDENCE}{base}"),
-    })
+    let classes = &scopes.classes;
+    let init = match classes.has(name) {
+        true => classes.init_of(name),
+        false => None,
+    };
+    let base = match init {
+        Some(Ok(class)) => return Some(format!("{INIT_EVIDENCE}{class}.__init__")),
+        Some(Err(base)) => format!("{INIT_BASE_EVIDENCE}{base}"),
+        None => String::new(),
+    };
+    let made = match classes.makes_itself(name) {
+        true => format!("{MADE_EVIDENCE}{name}"),
+        false => String::new(),
+    };
+    Some(format!("{made}{base}")).filter(|mark| !mark.is_empty())
 }
 
 /// The mark of `super().__init__` or `super(Kit, self).__init__` in a method of

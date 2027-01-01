@@ -129,8 +129,9 @@ const FILES: [(&str, &str); 18] = [
     ),
 ];
 
-const LINKS: [&str; 22] = [
+const LINKS: [&str; 27] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
+    "app.js:made -> lib/kit.js:Kit:1",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
     "app.js:passed -> lib/kit.js:Main.make:7",
@@ -138,17 +139,21 @@ const LINKS: [&str; 22] = [
     "app.js:unique -> lib/kit.js:Kit.spin:5",
     "app.js:whole -> lib/kit.js:Main.make:7",
     "common.js:inside -> lib/list.js:List.push:1",
+    "common.js:inside -> lib/list.js:List:1",
     "common.js:local -> common.js:Bag.add:7",
     "common.js:part -> lib/other.js:Kit.build:1",
     "common.js:whole -> lib/list.js:List.from:1",
     "common.js:whole -> lib/list.js:List.push:1",
+    "common.js:whole -> lib/list.js:List:1",
     "hides.js:real -> hides.js:Jar.get:1",
     "lazy.js:direct -> lib/tin.js:Tin.add:1",
     "lazy.js:direct -> lib/tin.js:Tin.from:1",
+    "lazy.js:direct -> lib/tin.js:Tin:1",
     "lazy.js:inner -> lib/tin.js:Tin.from:1",
     "maybe.js:maybe -> lib/tin.js:Tin.from:1",
     "outer.js:outer -> lib/tin.js:Tin.from:1",
     "own.js:own -> own.js:Own.get:1",
+    "own.js:own -> own.js:Own:1",
     "shadow.js:real -> lib/kit.js:Kit.build:2",
     "spread.js:spread -> lib/tin.js:Tin.from:1",
     "whole.js:whole -> lib/tin2.js:Tin2.from:1",

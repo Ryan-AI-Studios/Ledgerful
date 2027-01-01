@@ -22,6 +22,10 @@
 //! A row [`GIVEN_CTOR`] with a name says that the class of this name surely
 //! declares its constructor, see [`constructors`] (0822).
 //!
+//! A row [`GIVEN_MADE`] with a name says that the class of this name surely is
+//! one class that declares no constructor: who makes an object of it uses the
+//! class itself (0899).
+//!
 //! A row [`GIVEN_OBJECT`] with a class name says what a call on an object of
 //! the class may not be (0845), and so what a call on a Python class itself may
 //! not be (0850): its lines are the names that are no method. A
@@ -72,6 +76,7 @@ pub(crate) const GIVEN_NAME: &str = "#out:";
 pub(crate) const GIVEN_STAR: &str = "#out:*";
 pub(crate) const GIVEN_ITSELF: &str = "#itself";
 pub(crate) const GIVEN_CTOR: &str = "#ctor:";
+pub(crate) const GIVEN_MADE: &str = "#made:";
 pub(crate) const GIVEN_OBJECT: &str = "#obj:";
 pub(crate) const GIVEN_MEMBER: &str = "#member:";
 pub(crate) const GIVEN_ABOVE: &str = "#above:";
@@ -147,11 +152,11 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     );
     let mut objects: Vec<(&str, BTreeSet<&str>)> = Vec::new();
     let mut several = BTreeSet::new();
-    let built: Vec<&str> = if python {
+    let (built, bare): (Vec<&str>, Vec<&str>) = if python {
         let classes = constructors::python_classes(root, content);
         // Also without a class that gets rows of its own, as `several` is for the
         // whole file: a class with an unknown decorator has bases too.
-        if content.contains("class ") {
+        if content.contains("class") {
             let read = self_classes(root, content, &classes);
             above.extend(classes.objects().filter_map(|name| {
                 let lines = read.lines_above(name);
@@ -162,12 +167,11 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
             let plain = classes.objects();
             objects.extend(plain.filter_map(|name| Some((name, values.remove(name)?))));
         }
-        classes.declaring().collect()
+        (classes.declaring().collect(), classes.bare().collect())
     } else {
         objects.extend(constructors::script_hidden(root, content));
-        constructors::script_classes(root, content)
-            .into_iter()
-            .collect()
+        let (built, bare) = constructors::script_classes(root, content);
+        (built.into_iter().collect(), bare.into_iter().collect())
     };
     rows.extend(objects.into_iter().map(|(name, values)| {
         let values: Vec<&str> = values.into_iter().collect();
@@ -187,6 +191,10 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         built
             .into_iter()
             .map(|name| row(format!("{GIVEN_CTOR}{name}"), String::new())),
+    );
+    rows.extend(
+        bare.into_iter()
+            .map(|name| row(format!("{GIVEN_MADE}{name}"), String::new())),
     );
     rows
 }
