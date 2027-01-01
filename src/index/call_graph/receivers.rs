@@ -180,8 +180,9 @@ struct Objects<'c> {
     calls: HashMap<(usize, usize), Call<'c>>,
     /// `object.name = ..` anywhere in the file.
     patched: HashSet<(&'c str, &'c str)>,
-    /// What a script gives an object, `kit.go = ..` and `Object.assign(all.kit, ..)`:
-    /// the object as written and the member, `None` for any (0911).
+    /// What a script gives an object, `kit.go = ..` and `Object.assign(all.kit, ..)`,
+    /// and Python by `setattr(kit, "go", ..)`: the object as written and the
+    /// member, `None` for any (0911).
     members_given: HashSet<(&'c str, Option<&'c str>)>,
     /// A script's `Object.prototype.name = ..`.
     prototyped: HashSet<(&'c str, &'c str)>,
@@ -211,6 +212,21 @@ struct Objects<'c> {
 }
 
 impl<'c> Objects<'c> {
+    /// Whether the file gives the object `path`, or a part of it, the member
+    /// `method` in one of the ways of `members_given` (0911).
+    fn gives(&self, path: &str, method: &str) -> bool {
+        let mut asked = Some((path, method));
+        while let Some((object, member)) = asked {
+            if self.members_given.contains(&(object, Some(member)))
+                || self.members_given.contains(&(object, None))
+            {
+                return true;
+            }
+            asked = object.rsplit_once('.');
+        }
+        false
+    }
+
     /// Note that a binding of `name` in `scope` says a class. A second word of
     /// the same binding replaces the first.
     fn keep(&mut self, scope: usize, name: &'c str, made: Construction<'c>) {
@@ -545,6 +561,7 @@ impl<'c> Receivers<'c> {
             returned: None,
             all,
             field: None,
+            given: false,
         })
     }
 
@@ -812,6 +829,7 @@ impl<'c> Receivers<'c> {
             })),
             all: Vec::new(),
             field: None,
+            given: false,
         })
     }
 
@@ -885,6 +903,7 @@ impl<'c> Receivers<'c> {
             returned: None,
             all: Vec::new(),
             field: None,
+            given: false,
         };
         if let Some(declared_at) = declared_at {
             self.above(&mut made, scopes, class, (declared_at, made_at))?;
@@ -1031,8 +1050,7 @@ impl<'c> Receivers<'c> {
         let objects = &scopes.objects;
         let last = name.unwrap_or(first);
         if objects.patched.contains(&(last, method))
-            || objects.members_given.contains(&(receiver, Some(method)))
-            || objects.members_given.contains(&(receiver, None))
+            || objects.gives(receiver, method)
             || objects.prototyped.contains(&(last, method))
             || name.is_some_and(|name| objects.patched.contains(&(first, name)))
         {
@@ -1846,7 +1864,10 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     patched_python(walk, left);
                 }
             }
-            "call" => call_on_call(walk, node),
+            "call" => {
+                call_on_call(walk, node);
+                set_python(walk, node);
+            }
             "delete_statement" => {
                 for target in parts(node) {
                     let mut names = Vec::new();
@@ -2170,6 +2191,23 @@ fn call_on_call_script(walk: &mut Walk<'_>, node: Node) {
     if let Some(call) = call {
         let outer = (node.start_byte(), node.end_byte());
         walk.objects.calls.insert(outer, Call { awaited, ..call });
+    }
+}
+
+/// `setattr(kit, "go", ..)` of Python, as [`written_members`] for a script (0911).
+fn set_python(walk: &mut Walk<'_>, call: Node) {
+    let content = walk.content;
+    let function = call.child_by_field_name("function");
+    if !function.is_some_and(|function| text(function, content) == "setattr") {
+        return;
+    }
+    let arguments = call.child_by_field_name("arguments").map(parts);
+    if let Some([object, name, ..]) = arguments.as_deref() {
+        // `f"go"` and a computed name can be any.
+        let name = string_of(*name, content)
+            .filter(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        let object = text(*object, content);
+        walk.objects.members_given.insert((object, name));
     }
 }
 

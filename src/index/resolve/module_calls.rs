@@ -72,6 +72,9 @@ pub struct Made {
     /// The object is what fields hold of an object of the class, interface or
     /// type that `own` or `from` name (0912).
     pub(crate) field: Option<Box<OfField>>,
+    /// The calling file gives the receiver the method by `setattr`, which only
+    /// the rule for an object of another module asks (0911).
+    pub(crate) given: bool,
 }
 
 /// Fields behind one another of a type of TypeScript (0912).
@@ -98,6 +101,7 @@ impl Made {
             returned: None,
             all: Vec::new(),
             field: None,
+            given: false,
         }
     }
 }
@@ -1813,7 +1817,11 @@ pub(crate) fn resolve_imported_object(
     // Python keeps what the receiver can be as for a class (0850).
     let made = if search.python {
         reach.made.filter(|made| {
-            made.on_class && made.own.is_none() && made.returned.is_none() && made.all.is_empty()
+            made.on_class
+                && !made.given
+                && made.own.is_none()
+                && made.returned.is_none()
+                && made.all.is_empty()
         })?
     } else {
         reach.object?
