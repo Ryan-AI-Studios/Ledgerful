@@ -135,6 +135,25 @@ log.logger = None
 def n12(): log.logger.info(1)
 "#;
 
+/// The file gives the object the method by `setattr`.
+const ATTR_PY: &str = r#"
+from pk import log
+from pk.log import logger, typed, held
+
+setattr(logger, "info", print)
+setattr(typed, "other", print)
+setattr(held, input(), print)
+setattr(log, "logger", None)
+setattr(log.typed, "info", print)
+
+def n13(): logger.info(1)
+def a8(): typed.info(1)
+def n14(): held.info(1)
+def n15(): log.logger.info(1)
+def n16(): log.typed.info(1)
+def a9(): log.held.info(1)
+"#;
+
 const PYTHON: &[&str] = &[
     "a1 -> Logger.info",
     "a2 -> Logger.info",
@@ -143,6 +162,8 @@ const PYTHON: &[&str] = &[
     "a5 -> Logger.info",
     "a6 -> Logger.info",
     "a7 -> Logger.info",
+    "a8 -> Logger.info",
+    "a9 -> Logger.info",
 ];
 
 fn python() -> Vec<(&'static str, &'static str)> {
@@ -151,6 +172,7 @@ fn python() -> Vec<(&'static str, &'static str)> {
         ("pk/log.py", LOG_PY),
         ("app.py", APP_PY),
         ("set.py", SET_PY),
+        ("attr.py", ATTR_PY),
     ]
 }
 

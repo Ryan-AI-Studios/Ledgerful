@@ -69,6 +69,9 @@ pub struct Made {
     /// The object has several bindings, and this is what each says (0905). All
     /// have to mean the same method. Nothing else is read then.
     pub(crate) all: Vec<Made>,
+    /// The calling file gives the receiver the method by `setattr`, which only
+    /// the rule for an object of another module asks (0911).
+    pub(crate) given: bool,
 }
 
 impl Made {
@@ -86,6 +89,7 @@ impl Made {
             otherwise: None,
             returned: None,
             all: Vec::new(),
+            given: false,
         }
     }
 }
@@ -1531,7 +1535,11 @@ pub(crate) fn resolve_imported_object(
     // Python keeps what the receiver can be as for a class (0850).
     let made = if search.python {
         reach.made.filter(|made| {
-            made.on_class && made.own.is_none() && made.returned.is_none() && made.all.is_empty()
+            made.on_class
+                && !made.given
+                && made.own.is_none()
+                && made.returned.is_none()
+                && made.all.is_empty()
         })?
     } else {
         reach.object?

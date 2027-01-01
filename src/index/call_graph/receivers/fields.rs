@@ -1393,6 +1393,7 @@ impl<'c> Receivers<'c> {
             }
             let mut made = self.method_on(scopes, path, found, at, method)?;
             made.on_class = true;
+            made.given = scopes.objects.gives(path, method);
             return Some(made);
         };
         let from = scopes.find(module, at);
@@ -1408,6 +1409,7 @@ impl<'c> Receivers<'c> {
             otherwise: None,
             returned: None,
             all: Vec::new(),
+            given: scopes.objects.gives(path, method),
         })
     }
 }
