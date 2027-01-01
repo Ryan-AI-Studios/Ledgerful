@@ -149,7 +149,9 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     let mut several = BTreeSet::new();
     let built: Vec<&str> = if python {
         let classes = constructors::python_classes(root, content);
-        if classes.objects().next().is_some() {
+        // Also without a class that gets rows of its own, as `several` is for the
+        // whole file: a class with an unknown decorator has bases too.
+        if content.contains("class ") {
             let read = self_classes(root, content, &classes);
             above.extend(classes.objects().filter_map(|name| {
                 let lines = read.lines_above(name);
