@@ -206,9 +206,9 @@ struct Objects<'c> {
     /// The written type of a script variable that is given a construction, by
     /// its scope and declaration (0907).
     written: HashMap<(usize, usize), (&'c str, usize)>,
-    /// `a.field.method = ..` of a script, as the last field and the method
-    /// (0912).
-    deep: HashSet<(&'c str, &'c str)>,
+    /// The same of a field, `a.field.method = ..` and `Object.assign(a.field, ..)`,
+    /// by the last name of the object (0912).
+    deep: HashSet<(&'c str, Option<&'c str>)>,
 }
 
 impl<'c> Objects<'c> {
@@ -538,6 +538,11 @@ impl<'c> Receivers<'c> {
             return None;
         }
         if let [one] = held {
+            // `Object.assign(location, ..)` of what a field holds (0912).
+            let of_field = matches!(one.source, Source::Member(_)) || one.path.len > 0;
+            if of_field && scopes.objects.gives(name, method) {
+                return None;
+            }
             return self.on_binding(scopes, *one, method, steps);
         }
         let left = self.asks.get();
@@ -1207,7 +1212,8 @@ impl<'c> Scopes<'c> {
     ) -> Option<Made> {
         let last = *path.last()?;
         if self.objects.replaced.contains(&(last, method))
-            || self.objects.deep.contains(&(last, method))
+            || self.objects.deep.contains(&(last, Some(method)))
+            || self.objects.deep.contains(&(last, None))
         {
             return None;
         }
@@ -2277,10 +2283,6 @@ fn patched_script(walk: &mut Walk<'_>, target: Node) {
             {
                 let replaced = (text(class, content), member);
                 walk.objects.prototyped.insert(replaced);
-            } else if object.kind() == "member_expression"
-                && let Some(property) = object.child_by_field_name("property")
-            {
-                walk.objects.deep.insert((text(property, content), member));
             }
         }
     }
@@ -2294,6 +2296,11 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
         let at = node.start_byte();
         let mut inside = (block, function);
         for (object, member) in written_members(node, content) {
+            if object.kind() == "member_expression"
+                && let Some(field) = object.child_by_field_name("property")
+            {
+                walk.objects.deep.insert((text(field, content), member));
+            }
             let object = text(object, content);
             walk.objects.members_given.insert((object, member));
         }

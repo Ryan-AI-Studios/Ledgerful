@@ -181,6 +181,25 @@ export function n15(c: Ctx2) { c.location.child(); }
 export function n16(ctx: any) { ctx.location.child(); }
 "#;
 
+/// The file gives the object another method.
+const PUT: &str = r#"
+import { Ctx } from './types';
+export function n17(c: Ctx) { Object.assign(c.location, { child() {} }); c.location.child(); }
+export function a29(c: Ctx) { c.maybe!.child(); }
+"#;
+const PUT_INDEX: &str = r#"
+import { Ctx } from './types';
+export function n18(c: Ctx) { c.location['child'] = () => {}; c.location.child(); }
+"#;
+const PUT_NAME: &str = r#"
+import { Ctx } from './types';
+export function n19({ location }: Ctx) {
+    Object.defineProperty(location, 'child', {});
+    location.child();
+}
+export function a30(c: Ctx) { c.location.child(); }
+"#;
+
 /// Its own `Ctx2` goes before that of the star.
 const SHADOW: &str = r#"
 export * from './types';
@@ -197,13 +216,16 @@ fn files() -> Vec<(&'static str, &'static str)> {
         ("src/bare.ts", BARE),
         ("src/app.ts", APP),
         ("src/neg.ts", NEG),
+        ("src/put.ts", PUT),
+        ("src/put_index.ts", PUT_INDEX),
+        ("src/put_name.ts", PUT_NAME),
     ]
 }
 
 fn expected() -> Vec<String> {
     let mut all: Vec<String> = (1..=10)
         .chain(12..=23)
-        .chain(25..=28)
+        .chain(25..=30)
         .map(|n| format!("a{n:02} -> Location.child"))
         .collect();
     all.extend(

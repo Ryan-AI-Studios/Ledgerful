@@ -813,8 +813,10 @@ and `const l = ctx.location`. The root is a parameter or a variable with a writt
 classes, a type parameter, `Partial<..>`, `Readonly<..>`, `Pick<..>`, `A & B`, an index
 signature, a getter or method of that name, a type that is not declared or imported in the
 declaring file (such as a global), a destructured name with a default or `...rest`, and a
-method that the calling file assigns (`ctx.location.child = stub`). A name or field with a
-written type stays that type when it is assigned again. A link that was there before stays.
+method that the calling file gives another value (`ctx.location.child = stub`,
+`Object.assign(ctx.location, { child })`), for every field of that name in the file. A name or
+field with a written type stays that type when it is assigned again. A link that was there
+before stays.
 
 **Not followed:** a root that holds what a function returns or that is imported as an object, a
 namespace type `ns.Ctx`, an object type written in place on a parameter that is not
