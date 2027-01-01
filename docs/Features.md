@@ -127,9 +127,18 @@ The routes are read from the syntax of each Rust file, one file at a time. These
 - `on(MethodFilter::GET, handler)` with one constant of the methods above.
 - Actix `.route("/path", web::get().to(handler))`, listed as `Actix`.
 
-The mount prefix is set when the same file says it: a router in a `let` variable or written inside the `nest` call, or one that a free function of the file returns, also in `Ok(..)`, when every use of that function (test code aside) is a plain call such as `users()` and leads to the same place. A function that is called through a path (`admin::routes()` of an inline module, `self::routes()`) or given away as a value gives no prefix. Nested prefixes add up. A router with two different places, or a place that the file does not say, has no prefix.
+Within one file the mount prefix is set as follows: a router in a `let` variable or written inside the `nest` call, or one that a free function of the file returns, also in `Ok(..)`, when every use of that function (test code aside) is a plain call such as `users()` and leads to the same place. A function that is called through a path (`admin::routes()` of an inline module, `self::routes()`) or given away as a value gives no prefix. Nested prefixes add up. The route `/` of a nested router is shown at the prefix itself (`/users`, not `/users/`), as Axum serves it. A router with two different places, or a place that the file does not say, has no prefix.
 
-Other forms are not read, and their routes are missing or have no prefix. Examples: routers of other files (`.nest("/x", api::router())`), `merge` of method routers, a method router in a variable, a path in a constant or `format!`, a renamed import (`get as g`), `MethodFilter` expressions, `CONNECT`, a router from `let (a, b) = ..`, and macros that register routes.
+A mount of a router of another file is followed (0896), as in `.nest("/x", api::router())`:
+
+- **The router** is what a free function at the top of its file returns, when nothing in that file calls the function and it is no test. Without these, its routes show only the prefix of their own file.
+- **The call** is a path from `crate`, `self` or `super`, a path that starts with a `mod` of the file (not one with `#[path]`), or a name that a `use` of such a path brings in, also with `as`. The arguments of the call do not matter. The value reaches `nest` or `merge`, or a function returns it whose return type names `Router`.
+- **The module** of the path must be one indexed file, by the layout that Cargo uses. Mounts through several files add up.
+- A route gets no prefix from other files when two mounts give different prefixes (`merge` gives an empty one), when a place before the router is no string or goes through a call that may change the router (`wrap(api::router())`), when the mount stands in a method, or when the mounts form a circle. It then keeps the prefix of its own file. A mount in test code counts for nothing.
+
+A mount is not seen through the name of a crate (`my_app::api::router()` from `main.rs`), a glob import, a re-export, a path inside an inline module other than one from `crate`, a method or a macro. When a router is mounted in one of these ways and also in a way that is read, the route shows the one that is read.
+
+Other forms are not read, and their routes are missing or have no prefix. Examples: `merge` of method routers, a method router in a variable, a path in a constant or `format!`, a renamed import (`get as g`), `MethodFilter` expressions, `CONNECT`, a router from `let (a, b) = ..`, and macros that register routes.
 
 ### Which Express and Fastify routes are read (0884)
 

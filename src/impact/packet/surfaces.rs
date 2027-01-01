@@ -117,10 +117,12 @@ pub struct Service {
     pub rpc_endpoints: Vec<String>,
 }
 
-/// The address of a route below the prefix that it is mounted under.
-pub(crate) fn join_mount(prefix: &str, path: &str) -> String {
-    // Flask and FastAPI mount an empty path at the prefix itself (0882).
-    if path.is_empty() {
+/// The address of a route of `framework` below the prefix that it is mounted
+/// under.
+pub(crate) fn join_mount(framework: &str, prefix: &str, path: &str) -> String {
+    // Flask and FastAPI mount an empty path at the prefix itself (0882), Axum
+    // the path `/` (0896); in the others `/` stays.
+    if path.is_empty() || (framework == "Axum" && path == "/" && !prefix.ends_with('/')) {
         return prefix.to_string();
     }
     let prefix = prefix.trim_end_matches('/');
@@ -132,6 +134,9 @@ pub(crate) fn join_mount(prefix: &str, path: &str) -> String {
 }
 
 /// [`join_mount`], or `path` itself without a prefix.
-pub(crate) fn route_address(prefix: Option<&str>, path: &str) -> String {
-    prefix.map_or_else(|| path.to_string(), |prefix| join_mount(prefix, path))
+pub(crate) fn route_address(framework: &str, prefix: Option<&str>, path: &str) -> String {
+    prefix.map_or_else(
+        || path.to_string(),
+        |prefix| join_mount(framework, prefix, path),
+    )
 }

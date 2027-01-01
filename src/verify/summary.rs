@@ -90,6 +90,9 @@ fn first_report(lines: &[String]) -> Option<usize> {
 /// A line that begins the report of a failure in a runner Ledgerful plans.
 fn begins_report(line: &str) -> bool {
     let line = line.trim_start();
+    if is_expected_tap_failure(line) {
+        return false;
+    }
     [
         "--- FAIL",
         "FAIL ",
@@ -102,6 +105,15 @@ fn begins_report(line: &str) -> bool {
     .any(|start| line.starts_with(start))
         || (line.starts_with("● ") && !line.starts_with("● Console"))
         || is_go_compile_error(line)
+}
+
+/// `not ok 3 - ships # TODO later`: TAP does not count it as a failure.
+fn is_expected_tap_failure(line: &str) -> bool {
+    line.starts_with("not ok ")
+        && line.rsplit_once(" # ").is_some_and(|(_, directive)| {
+            let word = directive.split_whitespace().next().unwrap_or_default();
+            word.eq_ignore_ascii_case("todo") || word.eq_ignore_ascii_case("skip")
+        })
 }
 
 /// `./price.go:10:2: undefined: rate`, as `go test` and `go vet` write it.
@@ -237,6 +249,11 @@ mod tests {
             passing("ok", 200)
         );
         assert_keeps(&tap, &["location: '/a.test.js:5:20'", "499 !== 0"]);
+
+        // A failure that TAP expects stands in front of the real one.
+        let todo = format!("not ok 1 - later # TODO not built\n{tap}");
+        assert_keeps(&todo, &["location: '/a.test.js:5:20'", "499 !== 0"]);
+        assert!(begins_report("not ok 2 - reads # TODOs"));
 
         // Mocha has no line that begins its reports.
         let mocha = format!(

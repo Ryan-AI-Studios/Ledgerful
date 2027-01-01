@@ -1,5 +1,5 @@
 use super::route_mounts::Mounts;
-use crate::index::routes::ExtractedRoute;
+use crate::index::routes::{ExtractedRoute, FileRoutes};
 use crate::index::symbols::Symbol;
 use crate::index::syntax_tree::Surroundings;
 use miette::{IntoDiagnostic, Result};
@@ -8,7 +8,12 @@ use tree_sitter::{Node, Parser};
 /// A route, and for a builder route the `.route(..)` call that registers it.
 type Found<'t> = (Option<Node<'t>>, ExtractedRoute);
 
-pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<ExtractedRoute>> {
+pub fn extract_routes(content: &str, symbols: &[Symbol]) -> Result<Vec<ExtractedRoute>> {
+    Ok(extract_file_routes(content, symbols)?.routes)
+}
+
+/// [`extract_routes`] with the mounts of routers of other files (0896).
+pub fn extract_file_routes(content: &str, _symbols: &[Symbol]) -> Result<FileRoutes> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -30,18 +35,35 @@ pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<Extracte
         &handler_info,
     );
 
-    let mut mounts = None;
+    // Without one of these words no router of another file is mounted.
+    let may_mount = [".nest(", ".merge(", "Router"]
+        .iter()
+        .any(|word| content.contains(word));
+    let mut mounts = (may_mount || found.iter().any(|(call, _)| call.is_some()))
+        .then(|| Mounts::new(root, &around, content));
     let mut routes: Vec<ExtractedRoute> = found
         .into_iter()
         .map(|(call, mut route)| {
-            if let Some(call) = call {
-                route.mount_prefix = mounts
-                    .get_or_insert_with(|| Mounts::new(root, &around, content))
-                    .prefix(call);
+            if let Some(call) = call
+                && let Some(mounts) = mounts.as_mut()
+            {
+                let (prefix, router) = mounts.place(call);
+                // Composing across files, which covers Axum, reads it so too.
+                if route.framework == "Axum" {
+                    route.is_dynamic |= prefix
+                        .as_deref()
+                        .is_some_and(|prefix| prefix.contains([':', '*', '{']));
+                    route.router = router.map(str::to_string);
+                }
+                route.mount_prefix = prefix;
             }
             route
         })
         .collect();
+    let linked = match mounts.as_mut() {
+        Some(mounts) if may_mount => mounts.linked(),
+        _ => Vec::new(),
+    };
 
     routes.sort_by(|a, b| {
         a.path_pattern
@@ -51,7 +73,10 @@ pub fn extract_routes(content: &str, _symbols: &[Symbol]) -> Result<Vec<Extracte
             .then_with(|| a.handler_name.cmp(&b.handler_name))
     });
 
-    Ok(routes)
+    Ok(FileRoutes {
+        routes,
+        mounts: linked,
+    })
 }
 
 #[derive(Default, Debug)]
@@ -1247,6 +1272,253 @@ mod routes_unwrap_tests {
                 [format!("GET {expected} h Axum")],
                 "{content}"
             );
+        }
+    }
+
+    /// Each mount of a router of another file: parent, path and prefix.
+    fn mounts(content: &str) -> Vec<String> {
+        extract_file_routes(content, &[])
+            .expect("extract")
+            .mounts
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} {}::{} {}",
+                    m.parent.as_deref().unwrap_or("-"),
+                    m.module,
+                    m.name,
+                    m.prefix.as_deref().unwrap_or("?")
+                )
+            })
+            .collect()
+    }
+
+    /// `body` returns a router from `app`.
+    fn mounting(head: &str, body: &str) -> Vec<String> {
+        mounts(&format!("{head}\nfn app() -> Router {{ {body} }}\n"))
+    }
+
+    #[test]
+    fn a_router_of_another_file_is_a_mount() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "mod handlers;",
+                r#"Router::new().nest("/api", handlers::router())"#,
+                &["app self::handlers::router /api"],
+            ),
+            (
+                "",
+                r#"Router::new().nest("/api", crate::web::users::router(state, 1))"#,
+                &["app crate::web::users::router /api"],
+            ),
+            (
+                "",
+                r#"Router::new().nest("/api", super::users::router::<S>())"#,
+                &["app super::users::router /api"],
+            ),
+            (
+                "use crate::handlers;",
+                r#"Router::new().nest("/api", handlers::router())"#,
+                &["app crate::handlers::router /api"],
+            ),
+            (
+                "use crate::handlers::router as api;",
+                r#"Router::new().nest("/api", api())"#,
+                &["app crate::handlers::router /api"],
+            ),
+            (
+                "use crate::{web::{self, admin::router}};",
+                r#"Router::new().nest("/w", web::router()).nest("/a", router())"#,
+                &[
+                    "app crate::web::router /w",
+                    "app crate::web::admin::router /a",
+                ],
+            ),
+            (
+                "mod api;\nuse api::users;",
+                r#"Router::new().nest("/u", users::router())"#,
+                &["app self::api::users::router /u"],
+            ),
+            (
+                "use crate::web;\nuse web::users as people;",
+                r#"Router::new().nest("/u", people::router())"#,
+                &["app crate::web::users::router /u"],
+            ),
+            (
+                "mod handlers;",
+                "Router::new().merge(handlers::router())",
+                &["app self::handlers::router "],
+            ),
+            // Returned as it is.
+            (
+                "mod handlers;",
+                "handlers::router().layer(layer)",
+                &["app self::handlers::router "],
+            ),
+            (
+                "mod handlers;",
+                r#"let users = handlers::router(); Router::new().nest("/u", users)"#,
+                &["app self::handlers::router /u"],
+            ),
+            (
+                "mod handlers;",
+                r#"Router::new().nest("/a", Router::new().nest("/b", handlers::router()))"#,
+                &["app self::handlers::router /a/b"],
+            ),
+            // Two places.
+            (
+                "mod handlers;",
+                r#"Router::new().nest("/a", handlers::router()).nest("/b", handlers::router())"#,
+                &[
+                    "app self::handlers::router /a",
+                    "app self::handlers::router /b",
+                ],
+            ),
+            // Places that are not told.
+            (
+                "mod handlers;",
+                r#"let a = handlers::router(); Router::new().nest("/a", a.clone()).nest("/b", a)"#,
+                &["- self::handlers::router ?"],
+            ),
+            (
+                "mod handlers;",
+                "Router::new().nest(PREFIX, handlers::router())",
+                &["- self::handlers::router ?"],
+            ),
+            (
+                "mod handlers;",
+                r#"Router::new().nest("/a", wrap(handlers::router()))"#,
+                &["- self::handlers::router ?"],
+            ),
+            (
+                "mod handlers;",
+                "Router::new().merge(wrap(handlers::router()))",
+                &["- self::handlers::router ?"],
+            ),
+            (
+                "mod handlers;",
+                r#"Router::new().nest_service("/a", handlers::router())"#,
+                &["- self::handlers::router ?"],
+            ),
+        ];
+        for (head, body, expected) in cases {
+            assert_eq!(mounting(head, body), *expected, "{head} {body}");
+        }
+    }
+
+    #[test]
+    fn a_mount_in_a_result_or_in_main() {
+        assert_eq!(
+            mounts(
+                "mod handlers;\nfn app() -> Result<Router> {\n\
+                 Ok(Router::new().nest(\"/a\", handlers::router()?))\n}\n"
+            ),
+            ["app self::handlers::router /a"]
+        );
+        assert_eq!(
+            mounts(
+                "mod handlers;\nasync fn main() {\n\
+                 let app = Router::new().nest(\"/a\", handlers::router());\n\
+                 axum::serve(listener, app).await.unwrap();\n}\n"
+            ),
+            ["- self::handlers::router /a"]
+        );
+        // A method can be called from anywhere.
+        assert_eq!(
+            mounts(
+                "mod handlers;\nimpl App {\n fn router() -> Router {\n\
+                 Router::new().nest(\"/a\", handlers::router())\n }\n}\n"
+            ),
+            ["- self::handlers::router ?"]
+        );
+    }
+
+    #[test]
+    fn what_is_no_mount_of_another_file() {
+        let cases: &[(&str, &str)] = &[
+            // Another crate.
+            ("", r#"Router::new().nest("/a", other::router())"#),
+            (
+                "use other::api;",
+                r#"Router::new().nest("/a", api::router())"#,
+            ),
+            // An inline module, also under the name of a file.
+            (
+                "mod api { pub fn router() -> Router { Router::new() } }",
+                r#"Router::new().nest("/a", api::router())"#,
+            ),
+            (
+                "#[path = \"x.rs\"]\nmod api;",
+                r#"Router::new().nest("/a", api::router())"#,
+            ),
+            // A function of this file.
+            (
+                "fn sub() -> Router { Router::new() }",
+                r#"Router::new().nest("/a", sub()).nest("/b", self::sub())"#,
+            ),
+            // Methods.
+            (
+                "use crate::web::Api;",
+                r#"Router::new().nest("/a", self.router()).nest("/b", state.api.router())"#,
+            ),
+            // No router comes of it.
+            (
+                "mod config;",
+                "let settings = config::load(); Router::new().with_state(settings)",
+            ),
+            (
+                "mod config;",
+                r#"Router::new().route("/a", config::handler()).layer(config::layer())"#,
+            ),
+        ];
+        for (head, body) in cases {
+            assert_eq!(mounting(head, body), Vec::<String>::new(), "{head} {body}");
+        }
+        for content in [
+            "mod handlers;\nfn start() { axum::serve(listener, handlers::router()); }\n",
+            "mod handlers;\n#[cfg(test)]\nmod tests {\n fn app() -> Router {\n\
+             Router::new().nest(\"/t\", crate::handlers::router())\n }\n}\n",
+            "mod handlers;\n#[tokio::test]\nasync fn t() {\n\
+             let app = Router::new().nest(\"/t\", handlers::router());\n}\n",
+        ] {
+            assert_eq!(mounts(content), Vec::<String>::new(), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_route_names_the_function_under_which_it_leaves_its_file() {
+        let router = |content: &str| -> Vec<(Option<String>, Option<String>)> {
+            extract_routes(content, &[])
+                .expect("extract")
+                .into_iter()
+                .map(|r| (r.mount_prefix, r.router))
+                .collect()
+        };
+        let some = |text: &str| Some(text.to_string());
+        let inner = r#"Router::new().route("/c", get(h))"#;
+        assert_eq!(
+            router(&format!("pub fn router() -> Router {{ {inner} }}")),
+            [(None, some("router"))]
+        );
+        assert_eq!(
+            router(&format!(
+                "pub fn router() -> Router {{ Router::new().nest(\"/v1\", sub()) }}\n\
+                 fn sub() -> Router {{ {inner} }}"
+            )),
+            [(some("/v1"), some("router"))]
+        );
+        for content in [
+            // Called here, in an inline module, a method, wrapped, a test.
+            format!("fn app() {{ serve(router()); }}\nfn router() -> Router {{ {inner} }}"),
+            format!("mod api {{ pub fn router() -> Router {{ {inner} }} }}"),
+            format!("impl App {{ fn router() -> Router {{ {inner} }} }}"),
+            format!("fn router() -> Router {{ wrap({inner}) }}"),
+            format!("#[test]\nfn router() -> Router {{ {inner} }}"),
+            // Served where it is.
+            format!("fn main() {{ let app = {inner}; serve(app); }}"),
+        ] {
+            let found = router(&content);
+            assert_eq!(found, [(None, None)], "{content}");
         }
     }
 

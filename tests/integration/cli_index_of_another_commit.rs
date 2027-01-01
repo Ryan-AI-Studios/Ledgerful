@@ -212,3 +212,43 @@ fn range_reports__graph_of_another_commit__say_so__slow() {
     let pr = json(&root, &["scan", "--pr", "HEAD~1..HEAD", "--format", "json"]);
     assert!(graph_warning(&pr["analysisWarnings"]).is_some(), "{pr:#}");
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn unknown_index_commit__is_stale_and_keeps_every_caller__slow() {
+    let (_tmp, root) = two_commits();
+    index_here(&root);
+    git_cmd(&root, &["commit", "-q", "--amend", "-m", "other"]);
+    git_cmd(&root, &["reflog", "expire", "--expire=now", "--all"]);
+    git_cmd(&root, &["gc", "-q", "--prune=now"]);
+    edit_price(&root);
+
+    let report = context(&root);
+    assert_eq!(calls_status(&report), "stale", "{report:#}");
+    let warning = graph_warning(&report["analysisWarnings"]).unwrap_or_default();
+    assert!(warning.contains("git cannot compare it"), "{report:#}");
+    let paths = read_paths(&report);
+    assert!(paths.contains(&"src/old.js"), "{report:#}");
+    assert!(paths.contains(&"src/late.js"), "{report:#}");
+}
+
+#[test]
+#[allow(non_snake_case)]
+fn range_head_not_checked_out__its_files_decide__slow() {
+    let (_tmp, root) = two_commits();
+    index_here(&root);
+    git_cmd(&root, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+    edit_price(&root);
+    git_add_and_commit(&root, "change");
+    git_cmd(&root, &["checkout", "-q", "-"]);
+    // On disk, but not in the head of the range.
+    assert!(root.join("src/late.js").exists());
+
+    let review = json(
+        &root,
+        &["review", "HEAD~1..side", "--json", "--timeout", "0"],
+    );
+    let warning = graph_warning(&review["blast"]["honestyNotes"]).unwrap_or_default();
+    assert!(warning.ends_with(LEFT_OUT), "{review:#}");
+    assert_eq!(review["blast"]["edges"], 1, "{review:#}");
+}

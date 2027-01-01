@@ -307,7 +307,11 @@ impl ImpactProvider for DependencyImpactProvider {
                         let text = format!(
                             "Public API route change: {} {}",
                             route.method,
-                            route_address(route.mount_prefix.as_deref(), &route.path_pattern)
+                            route_address(
+                                &route.framework,
+                                route.mount_prefix.as_deref(),
+                                &route.path_pattern
+                            )
                         );
                         reasons.push(
                             surface_of(change, text)
@@ -366,6 +370,7 @@ fn address_of(route: &RouteChange, indexed: &[ApiRoute]) -> String {
         .filter(|first| prefixes.all(|other| other == *first))
         .unwrap_or_else(|| own.to_string());
     route_address(
+        &route.framework,
         Some(prefix.as_str()).filter(|prefix| !prefix.is_empty()),
         &route.path_pattern,
     )
@@ -559,6 +564,10 @@ mod tests {
             let route = RouteChange {
                 method: "GET".to_string(),
                 path_pattern: "/new".to_string(),
+                framework: rows
+                    .first()
+                    .map_or("Express", |row| row.framework.as_str())
+                    .to_string(),
                 own_prefix: text(own),
                 router: text(router),
                 added: false,
@@ -574,6 +583,15 @@ mod tests {
         let fastapi = [row("api", "fastapi", "/api/old", "/old")];
         assert_eq!(address("api", "/old", &fastapi), "/api/old/new");
         assert_eq!(address("api", "/v2", &fastapi), "/api/v2/new");
+        let axum = [row("router", "Axum", "/api/old", "/old")];
+        assert_eq!(address("router", "/v2", &axum), "/api/v2/new");
+        // Axum serves `/` of a nested router at the prefix, the others below it.
+        let root = |framework: &str, prefix: &str| {
+            crate::impact::packet::route_address(framework, Some(prefix), "/")
+        };
+        assert_eq!(root("Axum", "/users"), "/users");
+        assert_eq!(root("Axum", "/users/"), "/users/");
+        assert_eq!(root("fastapi", "/users"), "/users/");
         // The prefix of the file only.
         let alone = [row("bp", "flask", "/old", "/old")];
         assert_eq!(address("bp", "/v2", &alone), "/v2/new");

@@ -341,6 +341,7 @@ fn route_changes(
             changes.push(RouteChange {
                 method: route.method.clone(),
                 path_pattern: route.path_pattern.clone(),
+                framework: route.framework.clone(),
                 own_prefix: route.mount_prefix.clone(),
                 router: route.router.clone(),
                 removed: false,
@@ -362,6 +363,7 @@ fn route_changes(
         changes.push(RouteChange {
             method: route.method.clone(),
             path_pattern: route.path_pattern.clone(),
+            framework: route.framework.clone(),
             own_prefix: route.mount_prefix.clone(),
             router: route.router.clone(),
             removed: true,

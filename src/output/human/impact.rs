@@ -204,6 +204,7 @@ pub fn print_impact_summary_with_full(packet: &ImpactPacket, full: bool) {
                     "  - {} {}  [{}]  ({})",
                     flow.method,
                     crate::impact::packet::route_address(
+                        &flow.framework,
                         flow.mount_prefix.as_deref(),
                         &flow.path_pattern
                     ),
