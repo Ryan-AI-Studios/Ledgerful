@@ -109,6 +109,7 @@ mod cli_prospective_paths;
 mod cli_prototype_methods;
 mod cli_python_constructors;
 mod cli_python_flat_tests;
+mod cli_qualified_python_classes;
 mod cli_range_flows;
 mod cli_read_list;
 mod cli_release;

@@ -84,7 +84,8 @@ enum Source {
     Typed,
     /// The written type of a parameter.
     Parameter,
-    /// A call that is no construction: only its return type says it (0903).
+    /// A call of no plain name: its return type says it (0903), or the class
+    /// behind the module of `lib.Kit()` (0904).
     Returned,
 }
 
@@ -123,7 +124,7 @@ struct Objects<'c> {
     /// By scope and variable, the last of each.
     variables: HashMap<(usize, &'c str), Construction<'c>>,
     /// `Class(..).name(..)` of Python, by where the outer call starts and ends:
-    /// the class and where the object is made.
+    /// the class, also as `lib.Class`, and where the object is made.
     calls: HashMap<(usize, usize), (&'c str, usize)>,
     /// `object.name = ..` anywhere in the file.
     patched: HashSet<(&'c str, &'c str)>,
@@ -411,6 +412,11 @@ impl<'c> Receivers<'c> {
         if scopes.objects.patched.contains(&(name, method)) {
             return None;
         }
+        // `lib.Kit()` is a call until the module shows the class (0904).
+        let through = || {
+            held.call
+                .and_then(|call| self.on_made_through(scopes, call, method))
+        };
         let said = match held.source {
             Source::Made => {
                 let made = scopes.class_at(held.class, held.made_at).and_then(|found| {
@@ -421,15 +427,29 @@ impl<'c> Receivers<'c> {
                     .and_then(|(class, written)| self.on_type(scopes, class, written, method));
                 or_else(made, typed)
             }
-            Source::Typed | Source::Parameter => {
-                self.on_type(scopes, held.class, held.made_at, method)
-            }
-            Source::Returned => None,
+            // What is made decides before the written type, as for a plain name.
+            Source::Typed => or_else(
+                through(),
+                self.on_type(scopes, held.class, held.made_at, method),
+            ),
+            Source::Parameter => self.on_type(scopes, held.class, held.made_at, method),
+            Source::Returned => through(),
         };
         let returned = held
             .call
             .and_then(|call| self.on_returned(scopes, call, method, steps));
         or_else(said, returned)
+    }
+
+    /// The call of `method` on the object of `lib.Kit()` of Python, whose class
+    /// is behind a module (0904). An awaited call is no construction.
+    fn on_made_through(&self, scopes: &Scopes<'c>, call: Call<'c>, method: &str) -> Option<Made> {
+        if call.awaited || !fields::dotted(call.callee) {
+            return None;
+        }
+        let at = call.span.0;
+        let found = scopes.class_at(call.callee, at)?;
+        self.method_on(scopes, call.callee, found, at, method)
     }
 
     /// The call of `method` on what `call` returns (0903): how the calling file
@@ -546,6 +566,12 @@ impl<'c> Receivers<'c> {
             return None;
         }
         let (declared_at, from) = found;
+        // `lib.Kit` of Python is the class `Kit` that the module `lib` gives
+        // (0904).
+        let within = class.rsplit_once('.').map(|(_, last)| last);
+        if within.is_some_and(|last| scopes.objects.patched.contains(&(last, method))) {
+            return None;
+        }
         // The file replaces a method of a class from elsewhere. For one of its
         // own, the row of the file says it.
         if declared_at.is_none() && scopes.objects.prototyped.contains(&(class, method)) {
@@ -556,7 +582,7 @@ impl<'c> Receivers<'c> {
             own: declared_at.map(|_| class.to_string()),
             above: None,
             from,
-            within: None,
+            within: within.map(str::to_string),
             on_class: false,
             only: false,
             typed: false,
@@ -850,9 +876,13 @@ impl<'c> Scopes<'c> {
     }
 
     /// What the class `name` is at `at`: where it is declared when the file
-    /// declares it, else the imports that it can be (0845). `None` for anything
-    /// else.
+    /// declares it, else the imports that it can be (0845). For `lib.Kit` of
+    /// Python these are the modules that `lib` can be (0904). `None` for
+    /// anything else.
     fn class_at(&self, name: &str, at: usize) -> Option<(Option<usize>, Vec<ModuleRef>)> {
+        if self.python && name.contains('.') {
+            return self.class_through(name, at).map(|from| (None, from));
+        }
         if !self.python && self.reassigned.contains(name) {
             return None;
         }
@@ -1055,13 +1085,23 @@ fn call_of<'c>(mut value: Node, content: &'c str) -> Option<Call<'c>> {
                 object.kind() == "call"
                     && object
                         .child_by_field_name("function")
-                        .is_some_and(|class| class.kind() == "identifier")
+                        .is_some_and(|class| class_name(class, content).is_some())
             });
     ((names && callee != "super") || constructed).then_some(Call {
         callee,
         span: (value.start_byte(), value.end_byte()),
         awaited,
     })
+}
+
+/// `Kit` or `lib.Kit` as what a call of Python calls.
+fn class_name<'c>(function: Node, content: &'c str) -> Option<&'c str> {
+    let name = text(function, content);
+    match function.kind() {
+        "identifier" => Some(name),
+        "attribute" => fields::dotted(name).then_some(name),
+        _ => None,
+    }
 }
 
 fn text<'c>(node: Node, content: &'c str) -> &'c str {
@@ -1557,7 +1597,8 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
         .insert((scope, text(left, content)), made);
 }
 
-/// `Class(..).name(..)`, also with the object in brackets (0845).
+/// `Class(..).name(..)`, also with the object in brackets (0845) and with the
+/// module in front of the class (0904).
 fn constructed_call(walk: &mut Walk<'_>, node: Node) {
     let content = walk.content;
     let Some(callee) = node.child_by_field_name("function") else {
@@ -1575,13 +1616,13 @@ fn constructed_call(walk: &mut Walk<'_>, node: Node) {
         object = inner;
     }
     if object.kind() == "call"
-        && let Some(class) = object.child_by_field_name("function")
-        && class.kind() == "identifier"
-        && text(class, content) != "super"
+        && let Some(function) = object.child_by_field_name("function")
+        && let Some(class) = class_name(function, content)
+        && class != "super"
     {
         walk.objects.calls.insert(
             (node.start_byte(), node.end_byte()),
-            (text(class, content), object.start_byte()),
+            (class, object.start_byte()),
         );
     }
 }

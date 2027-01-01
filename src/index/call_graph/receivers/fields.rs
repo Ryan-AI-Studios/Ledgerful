@@ -208,6 +208,16 @@ fn identifier(word: &str) -> bool {
         && word != "None"
 }
 
+/// `lib.Kit` or `a.b.Kit`: names with dots between them (0904).
+pub(super) fn dotted(name: &str) -> bool {
+    name.contains('.') && name.split('.').all(identifier)
+}
+
+/// A name, also behind others: `Kit` or `lib.Kit`.
+fn qualified(name: &str) -> bool {
+    name.split('.').all(identifier)
+}
+
 /// A written type of Python without the quotes around it.
 fn unquoted(written: &str) -> &str {
     let written = written.trim();
@@ -219,8 +229,8 @@ fn unquoted(written: &str) -> &str {
 
 /// The class that a written type of Python names: `Kit`, `Kit | None`,
 /// `None | Kit` and `Optional[Kit]`, as a whole or the name in it also as a
-/// string, each also with arguments, `Repo[User]` (0898). Nothing for any other
-/// form.
+/// string, each also with arguments, `Repo[User]` (0898), and with the module in
+/// front of it, `lib.Kit` (0904). Nothing for any other form.
 pub(crate) fn python_type(written: &str) -> Option<&str> {
     let written = unquoted(written);
     let optional = written.strip_prefix("typing.").unwrap_or(written);
@@ -228,7 +238,7 @@ pub(crate) fn python_type(written: &str) -> Option<&str> {
         .strip_prefix("Optional[")
         .and_then(|rest| rest.strip_suffix(']'))
     {
-        return Some(without_arguments(unquoted(inner))).filter(|name| identifier(name));
+        return Some(without_arguments(unquoted(inner))).filter(|name| qualified(name));
     }
     let mut parts = written.split('|').map(unquoted);
     let name = match (parts.next(), parts.next(), parts.next()) {
@@ -237,7 +247,7 @@ pub(crate) fn python_type(written: &str) -> Option<&str> {
         _ => return None,
     };
     let name = without_arguments(name);
-    identifier(name).then_some(name)
+    qualified(name).then_some(name)
 }
 
 /// `Repo` of `Repo[User]`.
@@ -280,6 +290,16 @@ fn called<'c>(value: Node, content: &'c str) -> Option<(&'c str, usize)> {
     (function.kind() == "identifier" && name != "super").then_some((name, value.start_byte()))
 }
 
+/// `lib.Kit` of the call `lib.Kit()`, and where it stands (0904).
+fn called_through<'c>(value: Node, content: &'c str) -> Option<(&'c str, usize)> {
+    if value.kind() != "call" {
+        return None;
+    }
+    let function = value.child_by_field_name("function")?;
+    let name = text(function, content);
+    (function.kind() == "attribute" && dotted(name)).then_some((name, value.start_byte()))
+}
+
 /// By PEP 8 the name of a function, not of a class.
 fn lowercase(name: &str) -> bool {
     name.trim_start_matches('_').starts_with(char::is_lowercase)
@@ -304,17 +324,25 @@ fn python_says<'c>(
     content: &'c str,
 ) -> Says<'c> {
     let construction = value.and_then(|value| called(value, content));
+    let through = value.and_then(|value| called_through(value, content));
     if let Some(written) = written {
         // A construction decides, as for a variable.
         return match construction {
             Some((class, made_at)) if !lowercase(class) => Says::Made(class, made_at),
-            _ => match python_type(text(written, content)) {
-                Some(class) => Says::Written(class, written.start_byte()),
-                None => Says::Unsure,
+            // The type also stays before `lib.Kit()`, as a module from outside
+            // the project, such as `threading.Lock()`, says nothing.
+            _ => match (python_type(text(written, content)), through) {
+                (Some(class), _) => Says::Written(class, written.start_byte()),
+                (None, Some((class, made_at)))
+                    if !class.rsplit('.').next().is_some_and(lowercase) =>
+                {
+                    Says::Made(class, made_at)
+                }
+                (None, _) => Says::Unsure,
             },
         };
     }
-    match (construction, value) {
+    match (construction.or(through), value) {
         (Some((class, made_at)), _) => Says::Made(class, made_at),
         (None, Some(value)) if value.kind() == "none" => Says::Nothing,
         (None, Some(value)) if value.kind() == "identifier" => {
@@ -1255,6 +1283,21 @@ impl<'c> Scopes<'c> {
 }
 
 impl Scopes<'_> {
+    /// The modules that `a.b` of `a.b.Kit` at `at` of Python can be, when it is
+    /// surely a module that the file imports (0904). The doubts are those of
+    /// [`Receivers::on_class`] about the path.
+    pub(super) fn class_through(&self, path: &str, at: usize) -> Option<Vec<ModuleRef>> {
+        let (module, _) = path.rsplit_once('.')?;
+        let root = module.split('.').next().unwrap_or(module);
+        let from = self.find(module, at);
+        let sure = !from.is_empty()
+            && !self.objects.dropped.contains(root)
+            && !self.objects.types.hides(root, at)
+            && !self.also_other(root, at)
+            && !self.gives_a_part_of(path);
+        sure.then_some(from)
+    }
+
     /// Whether the scope that binds `name` around `at` also binds it to
     /// something that no import gives, before the call or after it (0850).
     fn also_other(&self, name: &str, at: usize) -> bool {
@@ -1682,14 +1725,16 @@ mod tests {
             ("x = await make()\n~x.run()", "await make()"),
             ("from lib import make\nx = make()\n~x.run()", "make, make()"),
             // A method of `lib` is the second reading, after that of a module.
-            ("import lib\nx = lib.make()\n~x.run()", "[].make()"),
+            // `make` can be a class of `lib` too (0904), as for `x = make()`.
+            ("import lib\nx = lib.make()\n~x.run()", "make, [].make()"),
             (
                 "def make():\n    pass\nx = make()\n~x.run()",
                 "make, make()",
             ),
             (
                 "from kit import Kit\nx = Kit.load()\n~x.run()",
-                "[Kit].load()",
+                // `Kit` can be a module with a class `load` (0904).
+                "load, [Kit].load()",
             ),
             (
                 "from kit import Kit\nk = Kit()\nx = k.make()\n~x.run()",
@@ -1719,6 +1764,100 @@ mod tests {
             "def f():\n    x = x.next()\n    ~x.run()",
         ] {
             assert_eq!(says(content), "", "{content}");
+        }
+    }
+
+    #[test]
+    fn a_python_class_behind_a_module() {
+        check(
+            "a.py",
+            "Kit",
+            &[
+                "import lib\nkit = lib.Kit()\n~kit.run()",
+                "from pkg import lib\nkit = lib.Kit()\n~kit.run()",
+                "import a.b\nkit = a.b.Kit()\n~kit.run()",
+                "import a.b as lib\nkit = lib.Kit(1)\n~kit.run()",
+                "import lib\nclass A:\n    def __init__(self):\n        self.db = lib.Kit()\n    def f(self):\n        ~self.db.run()",
+                "import lib\nclass A:\n    db = lib.Kit()\n    def f(self):\n        ~self.db.run()",
+            ],
+        );
+        check(
+            "a.py",
+            "Kit?",
+            &[
+                "import lib\ndef f(kit: lib.Kit):\n    ~kit.run()",
+                "import lib\ndef f(kit: \"lib.Kit\" | None = None):\n    ~kit.run()",
+                "import lib\ndef f(kit: Optional[lib.Kit]):\n    ~kit.run()",
+                "import lib\ndef f(kit: lib.Kit[int]):\n    ~kit.run()",
+                "if TYPE_CHECKING:\n    import lib\ndef f(kit: \"lib.Kit\"):\n    ~kit.run()",
+                "import lib\nkit: lib.Kit = x\n~kit.run()",
+                "import lib\nclass A:\n    db: lib.Kit\n    def f(self):\n        ~self.db.run()",
+                "import lib\nclass A:\n    def __init__(self, db: lib.Kit):\n        self.db = db\n    def f(self):\n        ~self.db.run()",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_name_in_front_that_is_not_surely_a_module() {
+        check(
+            "a.py",
+            "-",
+            &[
+                "import lib\ndef f(lib):\n    kit = lib.Kit()\n    ~kit.run()",
+                "import lib\ndef f():\n    lib = other()\n    kit = lib.Kit()\n    ~kit.run()",
+                "import lib\nlib = other\nkit = lib.Kit()\n~kit.run()",
+                "lib = other\nkit = lib.Kit()\n~kit.run()",
+                "class Outer:\n    pass\nkit = Outer.Inner()\n~kit.run()",
+                "import pkg\nkit = pkg.mod.Kit()\n~kit.run()",
+                "import lib\nlib.Kit = x\nkit = lib.Kit()\n~kit.run()",
+                "import lib\nlib.Kit.run = x\nkit = lib.Kit()\n~kit.run()",
+                "import lib\nfrom lib import Kit\nKit.run = x\nkit = lib.Kit()\n~kit.run()",
+                "import lib\nkit = lib.Kit()\nkit.run = x\n~kit.run()",
+                "import lib\nkit = lib.Kit()\nkit = other()\n~kit.run()",
+                "import lib\nkit = await lib.Kit()\n~kit.run()",
+                "import lib\ndef f(lib, kit: lib.Kit):\n    ~kit.run()",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_written_type_beside_a_class_behind_a_module() {
+        let base = "import lib\nfrom kit import Kit\n";
+        // What is made comes first for a variable, as with a plain name.
+        assert_eq!(
+            says(&format!("{base}kit: Kit = lib.Sub()\n~kit.run()")),
+            "Sub, Kit?, [].Sub()"
+        );
+        // A field keeps its type: the module can be from outside the project.
+        let field = |written: &str| {
+            format!(
+                "{base}class A:\n    def __init__(self):\n        self.db: {written} = lib.Sub()\n    def f(self):\n        ~self.db.run()"
+            )
+        };
+        check("a.py", "Kit?", &[field("Kit").as_str()]);
+        check("a.py", "Sub", &[field("Kit | Other").as_str()]);
+    }
+
+    #[test]
+    fn a_method_of_a_class_behind_a_module_that_is_made_in_place() {
+        for (object, expected) in [("lib.Kit()", "Kit"), ("(a.b.Kit(1))", "Kit")] {
+            let content = format!("import lib\nimport a.b\n{object}.run()");
+            let at = content.find(object).expect("a place");
+            let call = CallEdge {
+                caller_name: "f".to_string(),
+                caller_file: "a.py".into(),
+                callee_name: "run".to_string(),
+                callee_file: None,
+                call_kind: CallKind::MethodCall,
+                resolution_status: crate::index::call_graph::ResolutionStatus::Resolved,
+                confidence: 1.0,
+                evidence: format!("method_call:{object}.run()"),
+                self_type: None,
+                args: None,
+                at: Some(at),
+            };
+            let made = Receivers::new("a.py", &content).made(&call, |_| true);
+            assert_eq!(tried(made.as_ref()), expected, "{content}");
         }
     }
 

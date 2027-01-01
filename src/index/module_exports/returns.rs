@@ -122,7 +122,10 @@ pub(super) fn python_returns(root: Node, content: &str) -> Vec<(String, String)>
     }
     let mut rows = BTreeMap::new();
     for one in found {
-        if one.generator || declared.get(&one.key) != Some(&1) || variables.contains(one.class) {
+        if one.generator
+            || declared.get(&one.key) != Some(&1)
+            || variables.contains(root_of(one.class))
+        {
             continue;
         }
         let line = if one.awaited {
@@ -133,6 +136,11 @@ pub(super) fn python_returns(root: Node, content: &str) -> Vec<(String, String)>
         rows.insert(one.key, line);
     }
     rows.into_iter().collect()
+}
+
+/// `models` of `models.Kit`.
+fn root_of(named: &str) -> &str {
+    named.split('.').next().unwrap_or(named)
 }
 
 /// `make` or `Kit.create`, for what a call from elsewhere can name.
@@ -167,9 +175,11 @@ fn returned<'c>(
         "Self"
     } else {
         let named = python_type(written)?;
-        let hidden = type_parameters(node, content).contains(named)
-            || class.is_some_and(|class| class.hidden.contains(named));
-        if hidden || named == "Self" {
+        // Of `models.Kit` (0904), `models` can be hidden.
+        let root = root_of(named);
+        let hidden = type_parameters(node, content).contains(root)
+            || class.is_some_and(|class| class.hidden.contains(root));
+        if hidden || named.rsplit('.').next() == Some("Self") {
             return None;
         }
         named
@@ -311,12 +321,26 @@ class Kit:
     }
 
     #[test]
+    fn a_class_behind_a_module_keeps_the_module() {
+        let content = "\
+def make() -> models.Kit:
+    pass
+async def later() -> \"Optional[a.b.Kit[T]]\":
+    pass
+";
+        assert_eq!(rows(content), ["later=await a.b.Kit", "make=models.Kit"]);
+    }
+
+    #[test]
     fn a_return_type_that_is_not_sure_gives_no_row() {
         for content in [
             "def f():\n    pass\n",
             "def f() -> None:\n    pass\n",
             "def f() -> Self:\n    pass\n",
-            "def f() -> models.Kit:\n    pass\n",
+            "def f() -> typing_alias.Self:\n    pass\n",
+            "def f[models]() -> models.Kit:\n    pass\n",
+            "class A:\n    models = 1\n    def f(self) -> models.Kit:\n        pass\n",
+            "models = TypeVar(\"models\")\ndef f() -> models.Kit:\n    pass\n",
             "def f() -> Kit | Other:\n    pass\n",
             "def f() -> Kit:\n    yield 1\n",
             "def f() -> Kit:\n    x = yield\n",
