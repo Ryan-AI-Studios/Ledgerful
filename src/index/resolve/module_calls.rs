@@ -465,6 +465,12 @@ impl<'s, 'a> Search<'s, 'a> {
         {
             return own;
         }
+        // A value of the name in this class hides what is above it, also for
+        // `self.name()` (0908).
+        let values = self.row(file_id, &format!("{GIVEN_OBJECT}{owner}"));
+        if values.is_some_and(|values| values.lines().any(|value| value == method)) {
+            return Answer::Doubt;
+        }
         // What a class above has is asked for an object, by the same rules.
         let object = std::mem::replace(&mut self.object, true);
         self.climbs -= 1;
