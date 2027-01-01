@@ -811,14 +811,18 @@ Not linked:
   (`Outer.Inner()`), and a `declare class`;
 - a name that two classes of one file have, or that the file assigns again;
 - `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
-- in Python a class with a decorator or a written `metaclass=`, a class with `__new__` and no
-  `__init__`, a class without `__init__` that has several bases or a base written with a dot
-  (`lib.Base`), and a name that only `from a import *` gives. A base `Base[T]` is `Base` (0823).
+- in Python a class with a written `metaclass=`, a class with `__new__` and no `__init__`, and
+  a name that only `from a import *` gives.
+
+Not linked to a constructor: in Python a class with a decorator, and a class without `__init__`
+that has several bases or a base written with a dot (`lib.Base`). Without a
+constructor of its own it can be [linked itself](#objects-of-a-class-without-a-constructor-0899).
+A base `Base[T]` is `Base`
+(0823).
 
 A metaclass that a base class has is not seen, and neither is a constructor that returns
 another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,
-C and C++, `cls(..)`, `type(self)(..)`, and classes without a written `__init__`, such as
-dataclasses and named tuples. A link that a call already had stays: `new load()` of a function
+C and C++, `cls(..)` and `type(self)(..)`. A link that a call already had stays: `new load()` of a function
 is a call of the function. A `super().__init__()` whose base is not known is not linked
 (0823).
 
@@ -840,15 +844,19 @@ Python a decorator is accepted that keeps the methods of the class, such as `@da
 
 A change then names who makes such an object (`Structurally coupled: make makes Order`), but
 only when the own part of the class changed: its first line with the bases, its decorators, its
-fields and other statements. An edit, a new or a removed method inside the class names the
-callers of that method only.
+fields and other statements. An edit, a new or a removed method inside the class gives that
+reason to the callers of that method only, also when it is the first one of a class with only
+`pass` or `{}`. A class inside the class belongs to the other statements. Code outside any
+function that makes the object is told as `app.py uses Order`.
 
 Limits:
 
-- A call has one target. When the constructor of a class above is found, the link goes there,
-  and a changed field of the class below names nobody. So it is for a field of a class that
-  declares a constructor.
+- A call has one target. When a class of the calling file gets its constructor from a class
+  above and that is found, the link goes there, and a changed field of the class below names
+  nobody. So it is for a field of a class that declares a constructor.
 - An imported class that gets its constructor from a class above is linked itself.
+- When the class is removed, the files that import it by name are told, as before. Code that
+  reaches it through its module (`models.Order()`) is not.
 - Not linked: a class with `__new__` and no `__init__`, with a written `metaclass=` or with
   another decorator, a class with a namesake in its file, and a `declare class`. `super(..)`
   and `super().__init__()` never lead to a class.
@@ -962,7 +970,8 @@ another function, also inside a callback. What a script or module only gives out
 (`export default { a }`, `module.exports = { a }`) is no use.
 
 `dead-code` takes such a function and what it calls as reachable. A change of it names
-the file in the reason `Structurally coupled: <file> uses <function>`, in
+the file in the reason `Structurally coupled: <file> uses <function>` (or the class that it
+makes an object of, 0899), in
 `structuralCouplings` and in the files of `blastRadius` to look at; there is no edge in
 `blastRadius`, which needs a calling symbol. `ask` lists the file as a caller. The rows
 of a file go with the file, and the rows to a function go with the function.

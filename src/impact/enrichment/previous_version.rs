@@ -411,7 +411,9 @@ impl<'a> Version<'a> {
     }
 
     /// The lines of the class at `index`, in order, without the functions inside
-    /// that are symbols (0899). `None` for what is no class.
+    /// that are symbols (0899). `None` for what is no class. What only says that
+    /// a class is empty, `pass` or a `{}` in one line, goes with the first method
+    /// and is no own part.
     fn own_part(&self, index: usize) -> Option<Vec<String>> {
         if self.symbols.get(index)?.kind != SymbolKind::Class {
             return None;
@@ -425,7 +427,23 @@ impl<'a> Version<'a> {
             .filter_map(|(_, span)| span.as_ref())
             .filter(|span| whole.start < span.start && span.end <= whole.end)
             .collect();
-        Some(self.lines_between(whole, inside, false))
+        let mut lines = self.lines_between(whole, inside, false);
+        if self.python {
+            lines.retain(|line| !matches!(line.trim(), "pass" | "..."));
+            for line in &mut lines {
+                let head = line.strip_suffix("pass").map(str::trim_end);
+                if let Some(head) = head.filter(|head| head.ends_with(':')) {
+                    *line = head.to_string();
+                }
+            }
+        } else if let Some(last) = lines.pop() {
+            let head = last.strip_suffix('}').map(str::trim_end);
+            match head.filter(|head| head.ends_with('{')) {
+                Some(head) => lines.extend([head.to_string(), "}".to_string()]),
+                None => lines.push(last),
+            }
+        }
+        Some(lines)
     }
 
     /// The lines that none of `spans` holds. With `exact`, indentation counts, and
@@ -1672,6 +1690,47 @@ mod tests {
         ] {
             let after = script.replace(from, to);
             assert!(!only_functions_differ("a.ts", script, &after), "{after}");
+        }
+        // A class without anything gets its first method, or loses its last.
+        for (path, empty, full) in [
+            (
+                "a.py",
+                "class Kit(Base):\n    pass\n",
+                "class Kit(Base):\n    def go(self):\n        return 1\n",
+            ),
+            (
+                "a.py",
+                "class Kit(Base): pass\n",
+                "class Kit(Base):\n    def go(self):\n        return 1\n",
+            ),
+            (
+                "a.py",
+                "class Kit(Base):\n    \"\"\"Why.\"\"\"\n\n    ...\n",
+                "class Kit(Base):\n    \"\"\"Why.\"\"\"\n\n    def go(self):\n        return 1\n",
+            ),
+            (
+                "a.ts",
+                "export class Kit extends Base {}\n",
+                "export class Kit extends Base {\n  go() {\n    return 1;\n  }\n}\n",
+            ),
+        ] {
+            assert!(only_functions_differ(path, empty, full), "{empty}");
+            assert!(only_functions_differ(path, full, empty), "{empty}");
+        }
+        for (path, empty, full) in [
+            (
+                "a.py",
+                "class Kit(Base):\n    pass\n",
+                "class Kit(Base):\n    size: int\n",
+            ),
+            (
+                "a.ts",
+                "export class Kit extends Base {}\n",
+                "export class Kit extends Base {\n  size = {};\n}\n",
+            ),
+        ] {
+            assert!(!only_functions_differ(path, empty, full), "{empty}");
+            assert!(!only_functions_differ(path, full, empty), "{empty}");
         }
         // The order of fields is that of the arguments of a dataclass.
         let two = "class Kit:\n    a: int\n    b: int\n";
