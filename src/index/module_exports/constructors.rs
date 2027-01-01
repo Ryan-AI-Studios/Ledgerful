@@ -686,6 +686,7 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
 
 #[cfg(test)]
 mod tests {
+    use super::{parts, python_bases};
     use crate::index::call_facts::add_call_facts;
     use std::path::Path;
 
