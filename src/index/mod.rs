@@ -61,6 +61,7 @@ pub mod symbols;
 pub mod syntax_tree;
 pub(crate) mod test_links;
 pub mod test_mapping;
+pub(crate) mod test_modules;
 pub mod topology;
 pub mod types;
 pub(crate) mod unnamed_tests;
