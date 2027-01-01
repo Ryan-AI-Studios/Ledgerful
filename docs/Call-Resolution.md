@@ -530,7 +530,8 @@ declares it gives it out: `export interface`, `export default interface`, `expor
 `export type { I }`, also through the type-only forms above.
 
 **What changes.** A call that is stored with its object, such as `self.db.fetch`, changes only
-when it was `UNRESOLVED`. `this.#repo.save()`, `this.repo?.save()`, `this.repo!.save()` and
+when it was `UNRESOLVED`, but for a Python `kit: Base = lib.Kit()`, which is a `Kit` since
+[0904](#a-class-behind-its-module-in-python-0904). `this.#repo.save()`, `this.repo?.save()`, `this.repo!.save()` and
 `client!.get()` are stored by the method name alone (`save`, `get`). They go to the sure class
 first, as Python's `Kit().run()` does, also when the name alone linked them to another method
 or left them `AMBIGUOUS`. Without a sure class and method a call keeps what it had: for these

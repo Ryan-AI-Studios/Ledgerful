@@ -23,7 +23,7 @@ This document tracks dependency and project-level compatibility concerns for the
 In Python, a method called on a variable with several bindings now has a target when each binding leads to the same method, as `coll = client.create_collection("a")`, later `coll = client.get_collection("a")`, or `kit = None` then `if x: kit = Kit()`. A class with `@runtime_checkable` or `metaclass=ABCMeta` is now read as one without. Before, these had none.
 
 - A changed method or constructor can name more callers. `riskReasons`, the blast radius and the chosen tests can grow.
-- A call that makes an object of a class with `metaclass=ABCMeta` or `@runtime_checkable` is linked by the rules of any class, to its constructor or to the class.
+- A call that makes an object of a class with `metaclass=ABCMeta` or `@runtime_checkable`, or of a class below one, is linked by the rules of any class, to its constructor or to the class. `Sub()` of a class below one could have the class as its target and can now have the constructor that it inherits.
 - The next `ledgerful index --incremental` reads the script and Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
 
 What is linked and what is not: `docs/Call-Resolution.md`, "A Python variable with several bindings".
