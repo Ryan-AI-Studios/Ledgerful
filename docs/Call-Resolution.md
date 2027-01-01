@@ -620,7 +620,9 @@ class body and namespace, `Kit.prototype.run = other`, `(Kit.prototype as any).r
 `Object.defineProperty(Kit.prototype, 'run', ..)` take the name `run` for `Kit`, as a field
 does: the classes above `Kit` are not asked for it. `Kit.prototype = ..`,
 `Object.assign(Kit.prototype, ..)`, `Object.defineProperties(Kit.prototype, ..)` and a
-`Kit.prototype[key] = ..` with a name that the text does not give do so for every name. This
+`Kit.prototype[key] = ..` with a name that the text does not give do so for every name. Which
+names these are is not known, so a call can still go to the only method of the name in the
+project. This
 holds for `new Kit().run()` in any file and for `this.run()` in the class. A `Kit.run` that the
 index has, as after `Kit.prototype.run = function () {}`, keeps its calls. Only the file that
 declares the class is read for this.
