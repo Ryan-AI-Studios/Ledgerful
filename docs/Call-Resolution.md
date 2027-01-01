@@ -364,6 +364,8 @@ Without such a name, and in Python without a sure class and method of `Kit().nam
 below), the only method of the project with the name is meant: `expression.name()` goes to
 the only method `name`, `X.name()` to the only `X.name`. A Python
 [call on a class](#a-method-called-on-a-class-in-python-0850) that is sure goes to that class.
+`new Kit().name()` goes to no other method when `Kit` extends a class and has a field `name` or
+writes `name` to its prototype (0900).
 Not when `name` is one that arrays,
 strings, maps, promises or other built-ins have too, such as `push`, `get`, `join` or `then`
 (the list is in `src/index/std_methods.rs`): `parts.map(..).join()` is no call of a method

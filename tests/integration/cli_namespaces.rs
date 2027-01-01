@@ -227,3 +227,30 @@ export function here() {
         ]
     );
 }
+
+/// Here `run` is the only method of the name, which a call on an object that
+/// nothing tells goes to.
+#[test]
+#[allow(non_snake_case)]
+fn a_name_that_a_class_holds_is_no_other_method__slow() {
+    let (_tmp, root) = project(&[
+        ("src/base.ts", "export class Base {\n  run() {}\n}\n"),
+        (
+            "src/kit.ts",
+            "import { Base } from './base';\n\
+             function other() {}\n\
+             export class Kit extends Base {}\n\
+             (Kit.prototype as any).run = other;\n\
+             export class Fit extends Base {\n  run = other;\n}\n\
+             export function here() {\n  new Kit().run();\n}\n",
+        ),
+        (
+            "src/app.ts",
+            "import { Fit, Kit } from './kit';\n\
+             export function prototype() {\n  new Kit().run();\n}\n\
+             export function field() {\n  new Fit().run();\n}\n\
+             export function unknown(make: any) {\n  make().run();\n}\n",
+        ),
+    ]);
+    assert_eq!(links(&root), ["src/app.ts:unknown -> src/base.ts:Base.run"]);
+}
