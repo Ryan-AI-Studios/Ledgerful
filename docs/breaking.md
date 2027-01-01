@@ -24,6 +24,7 @@ In Python, a row of calls such as `Search().rank(1).where(2)` or `self.querybuil
 
 - **Links can go away.** The old link was a guess by the name, and was wrong where the object came from outside the project, such as `Query().where(1)` of a package. A true link is gone too where the code does not say the class: a function without a return type, `cls()`, `type(self)()`, a decorated class, a row that starts at `super()`. Such a method can have fewer callers, and smaller `riskReasons`, blast radius and chosen tests.
 - `dead-code` can list a Python method that only such a link kept in use.
+- `self.run()` is no longer linked to a method above an imported base class that gives the name another value, such as `run = None`.
 - A row that is followed can add callers, and replaces `AMBIGUOUS` or `UNRESOLVED` rows.
 - The next `ledgerful index --incremental` reads the script and Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
 
