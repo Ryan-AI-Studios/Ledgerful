@@ -629,7 +629,8 @@ function or class of the file, or one import. An imported `Header` is followed a
 also through files that pass it on, with the same limit of 8 files, so a circle of files ends.
 
 **What is linked.** A function is linked from every form above. A class is linked only by
-`new Card.Header()`, to its constructor, when it surely declares one, as for `new Kit()`.
+`new Card.Header()`, to its constructor, or to the class itself when it surely declares none,
+as for `new Kit()`.
 `<Card.Header />` of a class is not linked, as `<Kit />` of a class is not. A value use such as
 `register(Card.Header)` is linked where it is for `Card.Header = function () {}`: only when
 `Card` is a module to the calling file, as after `const Card = require('./card')`.
@@ -846,7 +847,7 @@ A change then names who makes such an object (`Structurally coupled: make makes 
 only when the own part of the class changed: its first line with the bases, its decorators, its
 fields and other statements. An edit, a new or a removed method inside the class gives that
 reason to the callers of that method only, also when it is the first one of a class with only
-`pass` or `{}`. A class inside the class belongs to the other statements. Code outside any
+`pass`, `...` or `{}`. A class inside the class belongs to the other statements. Code outside any
 function that makes the object is told as `app.py uses Order`.
 
 Limits:
