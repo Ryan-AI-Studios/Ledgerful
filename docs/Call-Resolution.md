@@ -814,9 +814,10 @@ classes, a type parameter, `Partial<..>`, `Readonly<..>`, `Pick<..>`, `A & B`, a
 signature, a getter or method of that name, a type that is not declared or imported in the
 declaring file (such as a global), a destructured name with a default or `...rest`, and a
 method that the calling file gives another value (`ctx.location.child = stub`,
-`Object.assign(ctx.location, { child })`), for every field of that name in the file. A name or
-field with a written type stays that type when it is assigned again. A link that was there
-before stays.
+`Object.assign(ctx.location, { child })`), for every field of that name in the file. Nor is a
+variable that is taken from a field and assigned again (`let l = ctx.location; l = other`). A
+parameter or field with a written type stays that type when it is assigned again, also a
+destructured parameter. A link that was there before stays.
 
 **Not followed:** a root that holds what a function returns or that is imported as an object, a
 namespace type `ns.Ctx`, an object type written in place on a parameter that is not
