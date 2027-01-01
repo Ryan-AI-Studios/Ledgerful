@@ -628,6 +628,108 @@ pub(crate) fn string_of<'c>(node: Node, content: &'c str) -> Option<&'c str> {
     (node.kind() == "string").then(|| text(node, content).trim_matches(|c| c == '"' || c == '\''))
 }
 
+/// The members that the statement or call `node` of a script gives an object, as
+/// `(object, name)` (0911): `kit.go = ..`, `kit['go'] = ..`, also in a pattern,
+/// and `Object.assign(kit, { go })` with what is like it. Without a name it can
+/// be any member, as for `kit[key] = ..` and `Object.assign(kit, other)`.
+pub(crate) fn written_members<'t, 'c>(
+    node: Node<'t>,
+    content: &'c str,
+) -> Vec<(Node<'t>, Option<&'c str>)> {
+    let target = match node.kind() {
+        "assignment_expression" | "augmented_assignment_expression" => "left",
+        "for_in_statement" if node.child_by_field_name("kind").is_none() => "left",
+        "update_expression" => "argument",
+        "call_expression" => return members_by_call(node, content),
+        _ => return Vec::new(),
+    };
+    let mut found = Vec::new();
+    let mut nodes: Vec<Node> = node.child_by_field_name(target).into_iter().collect();
+    while let Some(node) = nodes.pop() {
+        let node = unwrapped(node);
+        let name = match node.kind() {
+            "member_expression" => node
+                .child_by_field_name("property")
+                .map(|property| text(property, content)),
+            "subscript_expression" => node
+                .child_by_field_name("index")
+                .and_then(|index| member_name(index, content)),
+            "object_pattern" | "array_pattern" | "rest_pattern" => {
+                nodes.extend(parts(node));
+                continue;
+            }
+            "pair_pattern" => {
+                nodes.extend(node.child_by_field_name("value"));
+                continue;
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                nodes.extend(node.child_by_field_name("left"));
+                continue;
+            }
+            _ => continue,
+        };
+        if let Some(object) = node.child_by_field_name("object") {
+            found.push((unwrapped(object), name));
+        }
+    }
+    found
+}
+
+/// The name that a key or an index says, `None` when it is computed.
+fn member_name<'c>(key: Node, content: &'c str) -> Option<&'c str> {
+    match key.kind() {
+        "property_identifier" | "shorthand_property_identifier" | "number" => {
+            Some(text(key, content))
+        }
+        _ => string_of(key, content),
+    }
+}
+
+fn members_by_call<'t, 'c>(call: Node<'t>, content: &'c str) -> Vec<(Node<'t>, Option<&'c str>)> {
+    let (Some(function), Some(arguments)) = (
+        call.child_by_field_name("function"),
+        call.child_by_field_name("arguments"),
+    ) else {
+        return Vec::new();
+    };
+    let function = text(function, content);
+    if !function.starts_with("Object.") && !function.starts_with("Reflect.") {
+        return Vec::new();
+    }
+    let arguments = parts(arguments);
+    let Some((&object, rest)) = arguments.split_first() else {
+        return Vec::new();
+    };
+    let object = unwrapped(object);
+    match function {
+        "Object.defineProperty" | "Reflect.defineProperty" | "Reflect.set" => {
+            let name = rest.first().and_then(|name| member_name(*name, content));
+            vec![(object, name)]
+        }
+        "Object.setPrototypeOf" | "Reflect.setPrototypeOf" => vec![(object, None)],
+        "Object.assign" | "Object.defineProperties" => {
+            let mut found = Vec::new();
+            for source in rest {
+                let source = unwrapped(*source);
+                if source.kind() != "object" {
+                    return vec![(object, None)];
+                }
+                for property in parts(source) {
+                    let name = match property.kind() {
+                        "pair" => property.child_by_field_name("key"),
+                        "method_definition" => property.child_by_field_name("name"),
+                        "comment" => continue,
+                        _ => Some(property),
+                    };
+                    found.push((object, name.and_then(|name| member_name(name, content))));
+                }
+            }
+            found
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The path of `require('..')` and `import('..')`, also inside the helpers that
 /// compilers put around them.
 pub(crate) fn loaded<'c>(mut value: Node, content: &'c str) -> Option<&'c str> {
