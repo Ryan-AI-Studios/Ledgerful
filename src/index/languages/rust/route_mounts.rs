@@ -193,12 +193,13 @@ pub(super) struct Mounts<'t, 'a> {
     done: HashMap<Owner<'a>, Told>,
 }
 
-/// `outer` in front of `inner`; either can be empty.
+/// `outer` in front of `inner`; either can be empty. A router that is nested at
+/// `/`, as axum 0.7 allows, is where the outer one is.
 pub(crate) fn join(outer: &str, inner: &str) -> String {
     if outer.is_empty() {
         return inner.to_string();
     }
-    if inner.is_empty() {
+    if inner.is_empty() || inner == "/" {
         return outer.to_string();
     }
     format!(

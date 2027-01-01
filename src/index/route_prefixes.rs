@@ -611,6 +611,31 @@ mod tests {
     }
 
     #[test]
+    fn a_rust_router_nested_at_the_root_adds_nothing() {
+        let main =
+            "mod users;\nfn app() -> Router { Router::new().nest(\"/a\", users::router()) }\n";
+        for (users, prefix) in [
+            (
+                "pub fn router() -> Router { Router::new().nest(\"/\", inner()) }\n\
+                 fn inner() -> Router { Router::new().route(\"/\", get(list)) }\n",
+                "/a /",
+            ),
+            (
+                "pub fn router() -> Router {\n\
+                 Router::new().nest(\"/b\", Router::new().nest(\"/\", \
+                 Router::new().route(\"/\", get(list))))\n}\n",
+                "/a/b /",
+            ),
+        ] {
+            assert_eq!(
+                rust_prefixes(&[("src/users.rs", users), ("src/main.rs", main)]),
+                [prefix],
+                "{users}"
+            );
+        }
+    }
+
+    #[test]
     fn a_rust_mount_that_is_not_sure_changes_nothing() {
         let users = ("src/users.rs", USERS);
         let app = |body: &str| format!("mod users;\nfn app() -> Router {{ {body} }}\n");
