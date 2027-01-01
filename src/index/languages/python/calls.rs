@@ -533,7 +533,7 @@ fn constructed_mark(name: &str, scopes: &Scopes) -> Option<String> {
         true => format!("{MADE_EVIDENCE}{name}"),
         false => String::new(),
     };
-    Some(made + &base).filter(|mark| !mark.is_empty())
+    Some(format!("{made}{base}")).filter(|mark| !mark.is_empty())
 }
 
 /// The mark of `super().__init__` or `super(Kit, self).__init__` in a method of
