@@ -182,7 +182,7 @@ struct Objects<'c> {
     patched: HashSet<(&'c str, &'c str)>,
     /// What a script gives an object, `kit.go = ..` and `Object.assign(all.kit, ..)`:
     /// the object as written and the member, `None` for any (0911).
-    written: HashSet<(&'c str, Option<&'c str>)>,
+    members_given: HashSet<(&'c str, Option<&'c str>)>,
     /// A script's `Object.prototype.name = ..`.
     prototyped: HashSet<(&'c str, &'c str)>,
     /// Python's names under `global`, `nonlocal` or `del`, and a script's
@@ -1031,8 +1031,8 @@ impl<'c> Receivers<'c> {
         let objects = &scopes.objects;
         let last = name.unwrap_or(first);
         if objects.patched.contains(&(last, method))
-            || objects.written.contains(&(receiver, Some(method)))
-            || objects.written.contains(&(receiver, None))
+            || objects.members_given.contains(&(receiver, Some(method)))
+            || objects.members_given.contains(&(receiver, None))
             || objects.prototyped.contains(&(last, method))
             || name.is_some_and(|name| objects.patched.contains(&(first, name)))
         {
@@ -2257,7 +2257,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
         let mut inside = (block, function);
         for (object, member) in written_members(node, content) {
             let object = text(object, content);
-            walk.objects.written.insert((object, member));
+            walk.objects.members_given.insert((object, member));
         }
         let name = node.child_by_field_name("name");
         match node.kind() {
