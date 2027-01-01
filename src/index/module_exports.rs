@@ -77,6 +77,15 @@
 //! file, `from <module> <member>`, `through <module> <member> <name>` for
 //! `lib.Kit`, or `itself <module>` for `require`.
 //!
+//! A row [`GIVEN_FIELD`] with the name of a class, interface or object type
+//! alias of TypeScript has one line for each field whose written type is a
+//! class or interface (0912), see [`field_types`]: the field, a tab and
+//! `class <name>`, `from <module> <member>` or `shape <name>` (an object type,
+//! also one written in place, `Ctx.nested`). A type that extends something also
+//! has its other names, alone, and a line `^` for each base, `^ ?` for one that
+//! is not followed. A row [`GIVEN_FIELD_AS`] says the local name of a type that
+//! is given out under another, and in a file with `export *` under its own.
+//!
 //! A row [`GIVEN_MEMBER`] with `X.name` says what `X.name = Y` of a script
 //! gives the function or class `X` of the file (0846): the one line of `Y`, in
 //! the forms `def`, `class`, `from` and `mod`. Such a row also says that a
@@ -91,6 +100,7 @@
 //!   of `exports.name = ..` around it, each perhaps empty.
 
 pub(crate) mod constructors;
+mod field_types;
 mod namespaces;
 mod objects;
 pub(crate) mod offered;
@@ -118,6 +128,10 @@ pub(crate) const GIVEN_SEVERAL: &str = "#several:";
 pub(crate) const GIVEN_RETURN: &str = "#ret:";
 pub(crate) const GIVEN_BASES: &str = "#bases:";
 pub(crate) const GIVEN_VALUE: &str = "#val:";
+/// The fields of a type of a script with their classes (0912).
+pub(crate) const GIVEN_FIELD: &str = "#field:";
+/// Under which local name a script declares the type that it gives out so.
+pub(crate) const GIVEN_FIELD_AS: &str = "#fieldas:";
 /// What a written type can take from a script beside its values (0847).
 pub(crate) const GIVEN_TYPE: &str = "#type:";
 /// The kind of these rows.
@@ -180,6 +194,13 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
             exported_types(root, content)
                 .into_iter()
                 .map(|(exported, line)| row(format!("{GIVEN_TYPE}{exported}"), line)),
+        );
+    }
+    if !python {
+        rows.extend(
+            field_types::script_fields(root, content)
+                .into_iter()
+                .map(|(key, lines)| row(key, lines)),
         );
     }
     let returns = if python {

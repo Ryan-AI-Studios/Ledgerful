@@ -274,7 +274,7 @@ type Signatures = BTreeMap<String, Option<String>>;
 /// What a top level name of a script is as a type: `class\t<name>` for a class
 /// or interface of the file, `from\tmodule\tmember` for an import. `None`
 /// for any other declaration, such as a `type`, and for two of them.
-type Types<'c> = HashMap<&'c str, Option<String>>;
+pub(super) type Types<'c> = HashMap<&'c str, Option<String>>;
 
 /// `(name, line)` of each row of a script (0907): of the functions and the
 /// `const` arrows outside functions, and of the methods of the classes and
@@ -334,7 +334,7 @@ fn add_type<'c>(types: &mut Types<'c>, name: &'c str, line: Option<String>) {
     }
 }
 
-fn type_names<'c>(statement: Node, content: &'c str, types: &mut Types<'c>) {
+pub(super) fn type_names<'c>(statement: Node, content: &'c str, types: &mut Types<'c>) {
     let name = statement
         .child_by_field_name("name")
         .map(|name| text(name, content));

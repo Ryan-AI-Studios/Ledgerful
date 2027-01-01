@@ -17,9 +17,9 @@ use crate::index::call_graph::{
     made_mark, this_mark,
 };
 use crate::index::module_exports::{
-    CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_BASES, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE,
-    GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_RETURN, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
-    GIVEN_VALUE,
+    CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_BASES, GIVEN_CTOR, GIVEN_FIELD, GIVEN_FIELD_AS,
+    GIVEN_ITSELF, GIVEN_MADE, GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_RETURN, GIVEN_SEVERAL,
+    GIVEN_STAR, GIVEN_TYPE, GIVEN_VALUE,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -69,6 +69,17 @@ pub struct Made {
     /// The object has several bindings, and this is what each says (0905). All
     /// have to mean the same method. Nothing else is read then.
     pub(crate) all: Vec<Made>,
+    /// The object is what fields hold of an object of the class, interface or
+    /// type that `own` or `from` name (0912).
+    pub(crate) field: Option<Box<OfField>>,
+}
+
+/// Fields behind one another of a type of TypeScript (0912).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfField {
+    pub(crate) path: Vec<String>,
+    /// The names whose method of the call the calling file gives another value.
+    pub(crate) replaced: Vec<String>,
 }
 
 impl Made {
@@ -86,6 +97,7 @@ impl Made {
             otherwise: None,
             returned: None,
             all: Vec::new(),
+            field: None,
         }
     }
 }
@@ -115,6 +127,36 @@ pub struct Called {
     pub(crate) from: Vec<ModuleRef>,
     /// `from` are modules, as `lib` of `lib.make()`.
     pub(crate) through: bool,
+}
+
+/// The type that a field of a script is declared with (0912).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Type<'n> {
+    /// A class or interface that the file declares.
+    Local(&'n str),
+    /// An object type of the file: it has fields and no method.
+    Shape(&'n str),
+    /// What the file gives out under this name.
+    Given(&'n str),
+}
+
+/// What a file says of the type of a name or of a field (0912).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Typed<'n> {
+    Nothing,
+    One(i64, Type<'n>),
+    /// Declared, but not surely one class.
+    Doubt,
+}
+
+impl Typed<'_> {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, typed) | (typed, Self::Nothing) => typed,
+            (a, b) if a == b => a,
+            _ => Self::Doubt,
+        }
+    }
 }
 
 /// What a module says of a name.
@@ -623,6 +665,170 @@ impl<'s, 'a> Search<'s, 'a> {
             [one] => Answer::One(one),
             _ => Answer::Doubt,
         }
+    }
+
+    /// The file that declares the type that `file_id` gives out as `name`, with
+    /// its name there (0912). `asked` ends a cycle.
+    fn declared_type<'n>(
+        &self,
+        file_id: i64,
+        name: &'n str,
+        depth: usize,
+        asked: &mut HashSet<(i64, String)>,
+    ) -> Typed<'n>
+    where
+        'a: 'n,
+    {
+        if depth > MAX_DEPTH {
+            return Typed::Doubt;
+        }
+        if !asked.insert((file_id, name.to_string())) {
+            return Typed::Nothing;
+        }
+        let here = |local: &'n str| Typed::One(file_id, Type::Local(local));
+        if let Some(line) = self.row(file_id, &format!("{GIVEN_TYPE}{name}")) {
+            return match line.split('\t').collect::<Vec<_>>().as_slice() {
+                ["from", module, member] => match self.file_of(file_id, module) {
+                    Some(file) => self.declared_type(file, member, depth + 1, asked),
+                    None => Typed::Doubt,
+                },
+                _ => here(line),
+            };
+        }
+        if let Some(local) = self.row(file_id, &format!("{GIVEN_FIELD_AS}{name}")) {
+            return here(local);
+        }
+        let rows = self.row(file_id, &format!("{GIVEN_NAME}{name}"));
+        let mut passed = Typed::Nothing;
+        let mut class = None;
+        for row in rows.into_iter().flat_map(str::lines) {
+            match row.split('\t').collect::<Vec<_>>().as_slice() {
+                ["from", module, member] => {
+                    passed = passed.and(match self.file_of(file_id, module) {
+                        Some(file) => self.declared_type(file, member, depth + 1, asked),
+                        None => Typed::Doubt,
+                    });
+                }
+                ["class", owner] => class = Some(*owner),
+                _ => {}
+            }
+        }
+        if passed != Typed::Nothing {
+            return passed;
+        }
+        if let Some(owner) = class {
+            return here(owner);
+        }
+        let Some(stars) = self.row(file_id, GIVEN_STAR) else {
+            if name == "default" {
+                let line = self.row(file_id, GIVEN_ITSELF).unwrap_or_default();
+                return match line.split_once('\t') {
+                    Some(("class", owner)) => here(owner),
+                    _ => Typed::Nothing,
+                };
+            }
+            let row = self.row(file_id, &format!("{GIVEN_FIELD}{name}"));
+            return row.map_or(Typed::Nothing, |_| here(name));
+        };
+        // In a file with stars, what it declares itself has a row of its own.
+        for module in stars.lines() {
+            if let Some(file) = self.file_of(file_id, module) {
+                passed = passed.and(self.declared_type(file, name, depth + 1, asked));
+            }
+        }
+        passed
+    }
+
+    /// The type of the field `field` of the type `local` of the file `file_id`,
+    /// else of what that extends (0912).
+    fn field_type<'n>(
+        &self,
+        file_id: i64,
+        local: &'n str,
+        field: &str,
+        depth: usize,
+        asked: &mut HashSet<(i64, String)>,
+    ) -> Typed<'n>
+    where
+        'a: 'n,
+    {
+        if depth > MAX_ABOVE {
+            return Typed::Doubt;
+        }
+        if !asked.insert((file_id, local.to_string())) {
+            return Typed::Nothing;
+        }
+        let Some(row) = self.row(file_id, &format!("{GIVEN_FIELD}{local}")) else {
+            return Typed::Nothing;
+        };
+        let mut bases = Vec::new();
+        for line in row.lines() {
+            let parts: Vec<&'a str> = line.split('\t').collect();
+            match parts.as_slice() {
+                ["^", base @ ..] => bases.push(base.to_vec()),
+                [name, kind @ ..] if *name == field => {
+                    return match kind {
+                        ["class", class] => Typed::One(file_id, Type::Local(class)),
+                        ["shape", shape] => Typed::One(file_id, Type::Shape(shape)),
+                        ["from", module, member] => match self.file_of(file_id, module) {
+                            Some(file) => Typed::One(file, Type::Given(member)),
+                            None => Typed::Doubt,
+                        },
+                        _ => Typed::Doubt,
+                    };
+                }
+                _ => {}
+            }
+        }
+        let mut found = Typed::Nothing;
+        for base in bases {
+            let (file, name) = match base.as_slice() {
+                ["class" | "shape", name] => (file_id, *name),
+                ["from", module, member] => {
+                    let Some(file) = self.file_of(file_id, module) else {
+                        return Typed::Doubt;
+                    };
+                    match self.declared_type(file, member, 0, &mut HashSet::new()) {
+                        Typed::One(file, Type::Local(name)) => (file, name),
+                        // A base without a field of its own has no row.
+                        Typed::Nothing => continue,
+                        _ => return Typed::Doubt,
+                    }
+                }
+                _ => return Typed::Doubt,
+            };
+            found = found.and(self.field_type(file, name, field, depth + 1, asked));
+        }
+        found
+    }
+
+    /// The type that the fields `path` hold of an object of the type `typed` of
+    /// the file `file_id` (0912).
+    fn behind_fields<'n>(
+        &self,
+        file_id: i64,
+        typed: Type<'n>,
+        path: &[String],
+    ) -> Option<(i64, Type<'n>)>
+    where
+        'a: 'n,
+    {
+        let (mut file, mut typed) = (file_id, typed);
+        for field in path {
+            let (at, local) = match typed {
+                Type::Local(local) | Type::Shape(local) => (file, local),
+                Type::Given(name) => match self.declared_type(file, name, 0, &mut HashSet::new()) {
+                    Typed::One(at, Type::Local(local)) => (at, local),
+                    _ => return None,
+                },
+            };
+            let Typed::One(next, held) = self.field_type(at, local, field, 0, &mut HashSet::new())
+            else {
+                return None;
+            };
+            (file, typed) = (next, held);
+        }
+        Some((file, typed))
     }
 
     /// The class that the file `file_id` gives another one as `name` (0906).
@@ -1279,8 +1485,84 @@ fn resolve_returned<'a>(
     (!replaced).then_some(target)
 }
 
+/// The method of the class that the fields of `field` hold of an object of the
+/// type that `made` names (0912). Every type that the name can be has to mean
+/// the same one.
+fn resolve_field<'a>(
+    input: &ResolveInput<'a>,
+    made: &Made,
+    field: &OfField,
+) -> Option<&'a ResolveCandidate> {
+    let search = Search::of(input)?;
+    let caller = input.caller_file_id;
+    let mut roots = Vec::new();
+    if let Some(own) = made.own.as_deref() {
+        roots.push((caller, Type::Local(own)));
+    } else {
+        for of in &made.from {
+            let file = search.file_of(caller, &of.module)?;
+            let root = match of.member.as_deref() {
+                Some(member) => Type::Given(member),
+                None => {
+                    let line = search.row(file, GIVEN_ITSELF)?;
+                    let ("class", owner) = line.split_once('\t')? else {
+                        return None;
+                    };
+                    Type::Local(owner)
+                }
+            };
+            roots.push((file, root));
+        }
+    }
+    let mut found: Option<&ResolveCandidate> = None;
+    for (file, root) in roots {
+        let (file, held) = search.behind_fields(file, root, &field.path)?;
+        let target = method_of_type(input, file, held, &made.method)?;
+        if found.is_some_and(|other| other.symbol_id != target.symbol_id) {
+            return None;
+        }
+        found = Some(target);
+    }
+    let target = found?;
+    let owner = target.qualified_name.rsplit_once('.')?.0;
+    let replaced = field.replaced.iter().any(|name| name == owner);
+    (!replaced).then_some(target)
+}
+
+/// The method `method` of an object of the type `held` of the file `file_id`, as
+/// for a return type that names it.
+fn method_of_type<'a>(
+    input: &ResolveInput<'a>,
+    file_id: i64,
+    held: Type<'_>,
+    method: &str,
+) -> Option<&'a ResolveCandidate> {
+    let mut search = Search::of(input)?;
+    search.written = true;
+    search.object = true;
+    search.climbs = MAX_ABOVE;
+    let answer = match held {
+        Type::Local(class) => search.method_in(file_id, class, method),
+        Type::Given(name) => {
+            // Its own declaration goes before a star of the file.
+            match search.row(file_id, &format!("{GIVEN_FIELD_AS}{name}")) {
+                Some(local) => search.method_in(file_id, local, method),
+                None => search.method_given(file_id, name, method, 0),
+            }
+        }
+        Type::Shape(_) => Answer::Nothing,
+    };
+    match answer {
+        Answer::One(target) => Some(target),
+        _ => None,
+    }
+}
+
 /// The method of a class that the calling file says.
 fn resolve_one<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveCandidate> {
+    if let Some(field) = made.field.as_deref() {
+        return resolve_field(input, made, field);
+    }
     let python = match input.family(input.caller_file_id)? {
         Family::Python => true,
         Family::Script => false,
