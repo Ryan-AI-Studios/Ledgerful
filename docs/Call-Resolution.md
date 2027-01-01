@@ -623,8 +623,8 @@ variable, then the return type. A call that had a target before keeps it.
 
 **In doubt nothing is linked:**
 
-- the file of `f` declares it twice, also with `@overload`, or `f` is nested in a function or
-  in a nested class;
+- the file of `f` declares it twice, also with `@overload`, or gives the name another value
+  (`make = wrap(make)`), or `f` is nested in a function or in a nested class;
 - `f` is a generator, or has a decorator `property`, `cached_property`, `contextmanager` or
   `asynccontextmanager`, also with a module in front. **Limit:** every other decorator is taken
   to keep what is written;

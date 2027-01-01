@@ -65,12 +65,7 @@ pub(super) fn python_returns(root: Node, content: &str) -> Vec<(String, String)>
                         Place::Class(class) => classes.get(class),
                         _ => None,
                     };
-                    let key = match (place, class) {
-                        (Place::Module, _) => Some(name.to_string()),
-                        (_, Some(class)) => Some(format!("{}.{name}", class.name)),
-                        _ => None,
-                    };
-                    if let Some(key) = key {
+                    if let Some(key) = key_of(place, class, name) {
                         *declared.entry(key.clone()).or_default() += 1;
                         if let Some(one) = returned(node, content, class, key) {
                             inside.1 = Some(found.len());
@@ -101,7 +96,22 @@ pub(super) fn python_returns(root: Node, content: &str) -> Vec<(String, String)>
                     one.generator = true;
                 }
             }
-            "assignment" => variables.extend(type_variable(node, content)),
+            "assignment" => {
+                variables.extend(type_variable(node, content));
+                // `make = wrap(make)` gives the name another value.
+                if let Some(left) = node.child_by_field_name("left")
+                    && left.kind() == "identifier"
+                    && node.child_by_field_name("right").is_some()
+                {
+                    let class = match place {
+                        Place::Class(class) => classes.get(class),
+                        _ => None,
+                    };
+                    if let Some(key) = key_of(place, class, text(left, content)) {
+                        *declared.entry(key).or_default() += 1;
+                    }
+                }
+            }
             _ => {}
         }
         let mut cursor = node.walk();
@@ -123,6 +133,15 @@ pub(super) fn python_returns(root: Node, content: &str) -> Vec<(String, String)>
         rows.insert(one.key, line);
     }
     rows.into_iter().collect()
+}
+
+/// `make` or `Kit.create`, for what a call from elsewhere can name.
+fn key_of(place: Place, class: Option<&Class>, name: &str) -> Option<String> {
+    match (place, class) {
+        (Place::Module, _) => Some(name.to_string()),
+        (_, Some(class)) => Some(format!("{}.{name}", class.name)),
+        _ => None,
+    }
 }
 
 /// What the return type of the `def` `node` says, if it says a class.
@@ -303,6 +322,8 @@ class Kit:
             "def f() -> Kit:\n    x = yield\n",
             "def f() -> Kit:\n    pass\ndef f() -> Kit:\n    pass\n",
             "@overload\ndef f() -> Kit:\n    pass\ndef f(a):\n    pass\n",
+            "def f() -> Kit:\n    pass\nf = wrap(f)\n",
+            "class A:\n    def f(self) -> Kit:\n        pass\n    f = wrap(f)\n",
             "@property\ndef f() -> Kit:\n    pass\n",
             "@functools.cached_property\ndef f() -> Kit:\n    pass\n",
             "@contextmanager\ndef f() -> Kit:\n    pass\n",
