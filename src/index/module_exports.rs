@@ -61,6 +61,11 @@
 //! tab before it for an `async def` (0903), see [`returns`]. The name can have
 //! the module in front of the class, `models.Kit` (0904).
 //!
+//! TypeScript has such rows too (0907), with `await` before a `Promise<..>`.
+//! The rest says where the class comes from, as the file of the function need
+//! not export it: `this`, `class\t<name>` for a class or interface of the file,
+//! or `from\tmodule\tmember` for one that it imports, also as a type only.
+//!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
 //! A row [`GIVEN_MEMBER`] with `X.name` says what `X.name = Y` of a script
@@ -166,13 +171,16 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
                 .map(|(exported, line)| row(format!("{GIVEN_TYPE}{exported}"), line)),
         );
     }
-    if python {
-        rows.extend(
-            returns::python_returns(root, content)
-                .into_iter()
-                .map(|(name, line)| row(format!("{GIVEN_RETURN}{name}"), line)),
-        );
-    }
+    let returns = if python {
+        returns::python_returns(root, content)
+    } else {
+        returns::script_returns(root, content)
+    };
+    rows.extend(
+        returns
+            .into_iter()
+            .map(|(name, line)| row(format!("{GIVEN_RETURN}{name}"), line)),
+    );
     rows.extend(
         members
             .into_iter()

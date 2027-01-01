@@ -70,7 +70,27 @@ pub struct Made {
     pub(crate) all: Vec<Made>,
 }
 
-/// A call of Python, of whose return type a method is asked (0903).
+impl Made {
+    /// `method` of a class that the imports `from` can be, and nothing else.
+    pub(crate) fn of(method: &str, from: Vec<ModuleRef>) -> Self {
+        Self {
+            method: method.to_string(),
+            own: None,
+            above: None,
+            from,
+            typed: false,
+            within: None,
+            on_class: false,
+            only: false,
+            otherwise: None,
+            returned: None,
+            all: Vec::new(),
+        }
+    }
+}
+
+/// A call of Python or of TypeScript (0907), of whose return type a method is
+/// asked (0903).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Returned {
     /// An `async def` gives its type only with `await`.
@@ -183,13 +203,20 @@ fn submodule(module: &str, member: &str) -> String {
 impl<'s, 'a> Search<'s, 'a> {
     /// A search for a Python file; `None` for a caller in another language.
     fn python(input: &'s ResolveInput<'a>) -> Option<Self> {
-        if input.family(input.caller_file_id)? != Family::Python {
-            return None;
-        }
+        Self::of(input).filter(|search| search.python)
+    }
+
+    /// A search for a Python file or a script.
+    fn of(input: &'s ResolveInput<'a>) -> Option<Self> {
+        let python = match input.family(input.caller_file_id)? {
+            Family::Python => true,
+            Family::Script => false,
+            _ => return None,
+        };
         Some(Self {
             input,
             imports: input.imports?,
-            python: true,
+            python,
             asked: HashSet::new(),
             settled: false,
             lacks: false,
@@ -320,7 +347,12 @@ impl<'s, 'a> Search<'s, 'a> {
     fn function(&mut self, called: &Called) -> Answer<'a> {
         let caller = self.input.caller_file_id;
         if called.from.is_empty() {
-            return self.name(caller, &called.name, 0);
+            // A script need not export what it declares, so has no row for it.
+            return if self.python {
+                self.name(caller, &called.name, 0)
+            } else {
+                self.declared(caller, &called.name)
+            };
         }
         let mut answer = Answer::Nothing;
         for of in &called.from {
@@ -971,7 +1003,12 @@ fn resolve_returned<'a>(
     ordered: bool,
 ) -> Option<&'a ResolveCandidate> {
     // A search keeps what it has asked and climbed, so each step has its own.
-    let search = || Search::python(input);
+    let search = || Search::of(input);
+    let python = input.family(input.caller_file_id)? == Family::Python;
+    // The order of all bases is Python's.
+    if ordered && !python {
+        return None;
+    }
     // A call through a module comes before a method, as for a direct call.
     let mut function = match returned.function.as_ref() {
         Some(called) => search()?.function(called),
@@ -997,22 +1034,41 @@ fn resolve_returned<'a>(
         Some(class) => (true, class),
         None => (false, line),
     };
-    if awaited != returned.awaited {
+    // `await` of a script also takes what is no promise (0907).
+    let wrong = if python {
+        awaited != returned.awaited
+    } else {
+        awaited && !returned.awaited
+    };
+    if wrong {
         return None;
     }
     // Asked of the class that the call is made on, not of the one that
     // declares the function.
-    if class == "Self" {
+    if class == if python { "Self" } else { "this" } {
         return target_of(input, returned.object.as_deref()?);
     }
-    // `models.Kit`: the module by the names of the file of the function (0904).
-    let (file, class, through) = match class.rsplit_once('.') {
-        Some((module, class)) => {
-            let rows = search.row(function.file_id, &format!("{GIVEN_NAME}{module}"))?;
-            let file = search.one_module(function.file_id, module, rows, 0)?;
-            (file, class, true)
+    // `local` is a class or interface that the file of a script declares.
+    let (file, class, through, local) = if python {
+        // `models.Kit`: the module by the names of the file of the function
+        // (0904).
+        match class.rsplit_once('.') {
+            Some((module, class)) => {
+                let rows = search.row(function.file_id, &format!("{GIVEN_NAME}{module}"))?;
+                let file = search.one_module(function.file_id, module, rows, 0)?;
+                (file, class, true, false)
+            }
+            None => (function.file_id, class, false, false),
         }
-        None => (function.file_id, class, false),
+    } else {
+        match class.split('\t').collect::<Vec<_>>().as_slice() {
+            ["class", name] => (function.file_id, *name, false, true),
+            ["from", module, member] => {
+                let file = search.file_of(function.file_id, module)?;
+                (file, *member, false, false)
+            }
+            _ => return None,
+        }
     };
     let target = if ordered {
         // By the order of Python through all bases of that class (0906).
@@ -1026,7 +1082,12 @@ fn resolve_returned<'a>(
         search.written = true;
         search.object = true;
         search.climbs = MAX_ABOVE;
-        let Answer::One(target) = search.method_given(file, class, method, 0) else {
+        let answer = if local {
+            search.method_in(file, class, method)
+        } else {
+            search.method_given(file, class, method, 0)
+        };
+        let Answer::One(target) = answer else {
             return None;
         };
         target
@@ -1062,7 +1123,8 @@ fn resolve_one<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveC
         itself: true,
         called: false,
         written: made.typed,
-        object: true,
+        // A `static` method of a script is no name of its objects (0907).
+        object: python || !made.on_class,
         member: None,
         climbs: 0,
     };

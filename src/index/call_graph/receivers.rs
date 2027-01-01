@@ -23,7 +23,7 @@ use tree_sitter::{Language, Node, Parser};
 
 mod fields;
 
-pub(crate) use fields::python_type;
+pub(crate) use fields::{python_type, script_type_of};
 
 /// So many return types are followed behind one object (0903). It also ends
 /// `x = x.next()`, where the call is asked of the binding itself.
@@ -153,6 +153,13 @@ struct Objects<'c> {
     /// the call starts and ends.
     receivers: HashMap<(usize, usize), fields::Receiver<'c>>,
     types: fields::TypeNames<'c>,
+    /// The spans of `calls` that are `new X()` of a script (0907).
+    constructions: HashSet<(usize, usize)>,
+    /// The names of the classes of a script, by where they start (0907).
+    script_names: HashMap<usize, &'c str>,
+    /// The written type of a script variable that is given a construction, by
+    /// its scope and declaration (0907).
+    written: HashMap<(usize, usize), (&'c str, usize)>,
 }
 
 impl<'c> Objects<'c> {
@@ -379,7 +386,10 @@ impl<'c> Receivers<'c> {
         let kept_elsewhere = !python && ["this.", "!.", "?."].iter().any(|of| text.contains(of));
         // Python keeps `Kit().run()` as `run`, and every dotted name can be a
         // call on a class (0850).
-        let may = variable.is_some() || self_field.is_some() || kept_elsewhere || python;
+        // `make().run()` of a script (0907).
+        let on_expression = call.evidence.ends_with(EXPRESSION_EVIDENCE);
+        let may =
+            variable.is_some() || self_field.is_some() || kept_elsewhere || python || on_expression;
         // The grammar does not read a line break after `new`. Looked for once, as
         // a long file has many calls.
         let constructs = || {
@@ -387,12 +397,7 @@ impl<'c> Receivers<'c> {
                 .constructs
                 .get_or_init(|| self.content.contains("new ") || self.content.contains("new\t"))
         };
-        let typed_script = || {
-            [".ts", ".tsx", ".mts", ".cts"]
-                .iter()
-                .any(|end| self.path.ends_with(end))
-        };
-        if !may || !has_method(method) || (!python && !typed_script() && !constructs()) {
+        if !may || !has_method(method) || (!python && !self.typed_script() && !constructs()) {
             return None;
         }
         let scopes = self
@@ -407,13 +412,15 @@ impl<'c> Receivers<'c> {
                 self.on_field(scopes, class, name, method)
             }
             Some(fields::Receiver::Name(name)) => self.on_variable(scopes, name, at, method),
+            // `this.name()` has rules of its own (0816).
+            Some(fields::Receiver::Own(_)) => None,
             None => match (self_field, variable) {
                 (Some(field), _) => self.on_self_field(scopes, at, field, method),
                 // A name that surely holds an object is not taken for a class.
                 (None, Some(variable)) if !python || scopes.variables(variable, at).is_some() => {
                     self.on_variable(scopes, variable, at, method)
                 }
-                (None, None) if python && bare => {
+                (None, None) if bare => {
                     let &object = scopes.objects.calls.get(&span)?;
                     self.on_object(scopes, object, method, 0)
                 }
@@ -423,6 +430,13 @@ impl<'c> Receivers<'c> {
         };
         // Where not all was asked, what is left is no answer.
         made.filter(|_| self.asks.get().is_some())
+    }
+
+    /// Whether the file is TypeScript, which checks what is written.
+    fn typed_script(&self) -> bool {
+        [".ts", ".tsx", ".mts", ".cts"]
+            .iter()
+            .any(|end| self.path.ends_with(end))
     }
 
     /// The call of `method` on the object that the variable `name` holds at `at`.
@@ -534,6 +548,13 @@ impl<'c> Receivers<'c> {
         method: &str,
         steps: usize,
     ) -> Option<Made> {
+        // Only `new` makes an object of a script (0907).
+        if !scopes.python {
+            if scopes.objects.constructions.contains(&object.span) {
+                return self.on_construction(scopes, object, method);
+            }
+            return self.on_returned(scopes, object, method, steps);
+        }
         let named = fields::identifier(object.callee) || fields::dotted(object.callee);
         let made = (!object.awaited && named).then_some(object.span.0);
         let made = made.and_then(|at| {
@@ -541,6 +562,63 @@ impl<'c> Receivers<'c> {
             self.method_on(scopes, object.callee, found, at, method)
         });
         or_else(made, self.on_returned(scopes, object, method, steps))
+    }
+
+    /// The call of `method` on `new Kit()` or `new ns.Kit()` of a script that
+    /// stands in a row of calls (0907).
+    fn on_construction(&self, scopes: &Scopes<'c>, object: Call<'c>, method: &str) -> Option<Made> {
+        let at = object.span.0;
+        let Some((module, class)) = object.callee.split_once('.') else {
+            let found = scopes.class_at(object.callee, at)?;
+            return self.method_on(scopes, object.callee, found, at, method);
+        };
+        if class.contains('.') || scopes.objects.patched.contains(&(class, method)) {
+            return None;
+        }
+        let from = scopes.find(module, at);
+        (!from.is_empty()).then(|| Made {
+            within: Some(class.to_string()),
+            ..Made::of(method, from)
+        })
+    }
+
+    /// The object or class in front of a call of a script, as [`Self::on_receiver`]
+    /// (0907): what the walk noted of the object, else a variable or a class.
+    fn on_script_receiver(
+        &self,
+        scopes: &Scopes<'c>,
+        call: Call<'c>,
+        path: &str,
+        method: &str,
+        steps: usize,
+    ) -> Option<Made> {
+        let at = call.span.0;
+        match scopes.objects.receivers.get(&call.span).copied() {
+            Some(fields::Receiver::Field { class, name }) => {
+                self.on_field(scopes, class, name, method)
+            }
+            Some(fields::Receiver::Name(name)) => self.on_held(scopes, name, at, method, steps),
+            Some(fields::Receiver::Own(class)) => {
+                let name = *scopes.objects.script_names.get(&class)?;
+                self.method_on(scopes, name, (Some(class), Vec::new()), at, method)
+            }
+            None if path.contains('.') => None,
+            None if scopes.variables(path, at).is_some() => {
+                self.on_held(scopes, path, at, method, steps)
+            }
+            // `Kit.create()`: a method of the class itself.
+            None => {
+                let (declared_at, from) = scopes.class_at(path, at)?;
+                if scopes.objects.patched.contains(&(path, method)) {
+                    return None;
+                }
+                Some(Made {
+                    own: declared_at.map(|_| path.to_string()),
+                    on_class: true,
+                    ..Made::of(method, from)
+                })
+            }
+        }
     }
 
     /// The call of `method` on what `call` returns (0903): how the calling file
@@ -552,7 +630,8 @@ impl<'c> Receivers<'c> {
         method: &str,
         steps: usize,
     ) -> Option<Made> {
-        if steps >= MAX_STEPS {
+        // A script has no return type outside TypeScript (0907).
+        if steps >= MAX_STEPS || (!scopes.python && !self.typed_script()) {
             return None;
         }
         let at = call.span.0;
@@ -632,6 +711,9 @@ impl<'c> Receivers<'c> {
         // `Kit().create()` and `a().b().c()`.
         if let Some(&object) = scopes.objects.calls.get(&call.span) {
             return self.on_object(scopes, object, method, steps);
+        }
+        if !scopes.python {
+            return self.on_script_receiver(scopes, call, path, method, steps);
         }
         if let Some(field) = path.strip_prefix("self.").filter(|f| !f.contains('.')) {
             return self.on_self_field(scopes, at, field, method);
@@ -932,8 +1014,10 @@ impl<'c> Scopes<'c> {
             } else if let Some((&key, bound)) = scope.names.get_key_value(name) {
                 let made = self.objects.variables.get(&(i, key))?.as_slice();
                 let last = made.last()?;
-                // TypeScript checks what is assigned to a typed parameter.
-                let checked = !self.python && last.source == Source::Parameter;
+                // TypeScript checks what is assigned to a typed parameter or
+                // variable (0907).
+                let checked =
+                    !self.python && matches!(last.source, Source::Parameter | Source::Typed);
                 let again = !self.python && self.reassigned.contains(name);
                 if !checked && (self.objects.dropped.contains(name) || again) {
                     return None;
@@ -1399,6 +1483,21 @@ impl<'c> Walk<'c> {
         for made in self.objects.variables.values_mut() {
             made.sort_unstable_by_key(|one| one.at);
         }
+        // `let kit: Base = new Kit()` that is assigned again is a `Base` (0907).
+        for (&(scope, name), made) in &mut self.objects.variables {
+            if !self.reassigned.contains(name) {
+                continue;
+            }
+            for one in made {
+                if one.source == Source::Made
+                    && let Some(&(class, at)) = self.objects.written.get(&(scope, one.at))
+                {
+                    one.source = Source::Typed;
+                    one.class = class;
+                    one.made_at = at;
+                }
+            }
+        }
         // A later `name = None` takes the module away.
         for ((scope, name), at) in cleared {
             if let Some(name) = self.scopes[scope].names.get_mut(name)
@@ -1752,6 +1851,100 @@ fn call_on_call(walk: &mut Walk<'_>, node: Node) {
     }
 }
 
+/// What stands inside brackets, `await`, `!`, `satisfies` and `(kit = ..)` of a
+/// script, and whether there was an `await`. An `as` cast is not looked through (0907).
+fn behind_script(mut value: Node<'_>) -> Option<(Node<'_>, bool)> {
+    let mut awaited = false;
+    while matches!(
+        value.kind(),
+        "parenthesized_expression"
+            | "await_expression"
+            | "non_null_expression"
+            | "satisfies_expression"
+            | "assignment_expression"
+    ) {
+        awaited |= value.kind() == "await_expression";
+        value = match value.kind() {
+            // `(kit = make())` is what `make` gives.
+            "assignment_expression" => value.child_by_field_name("right")?,
+            _ => *parts(value).first()?,
+        };
+    }
+    Some((value, awaited))
+}
+
+/// The call that `value` of a script is, as [`call_of`] (0907). Its callee is
+/// made of names only, such as `this.db.open`, or it is a method of a call or a
+/// construction. `require` and `import` load a module.
+fn call_of_script<'c>(value: Node, content: &'c str) -> Option<Call<'c>> {
+    let (value, awaited) = behind_script(value)?;
+    if value.kind() != "call_expression" {
+        return None;
+    }
+    let function = value.child_by_field_name("function")?;
+    let on_call = function.kind() == "member_expression"
+        && function
+            .child_by_field_name("object")
+            .and_then(behind_script)
+            .is_some_and(|(object, _)| {
+                matches!(object.kind(), "call_expression" | "new_expression")
+            });
+    // The text of a long row is not looked at.
+    if !on_call && !matches!(function.kind(), "identifier" | "member_expression") {
+        return None;
+    }
+    let callee = text(function, content);
+    let named = || {
+        callee.split('.').all(|part| {
+            let part = part.trim();
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))
+        })
+    };
+    (on_call || (named() && !matches!(callee, "require" | "import"))).then_some(Call {
+        callee,
+        span: (value.start_byte(), value.end_byte()),
+        awaited,
+    })
+}
+
+/// `make().name()` and `new Kit().name()` of a script, by the outer call (0907).
+fn call_on_call_script(walk: &mut Walk<'_>, node: Node) {
+    let content = walk.content;
+    let Some(callee) = node.child_by_field_name("function") else {
+        return;
+    };
+    if callee.kind() != "member_expression" {
+        return;
+    }
+    let Some((object, awaited)) = callee.child_by_field_name("object").and_then(behind_script)
+    else {
+        return;
+    };
+    let span = (object.start_byte(), object.end_byte());
+    let call = match object.kind() {
+        "call_expression" => call_of_script(object, content),
+        "new_expression" => {
+            let Some(class) = object.child_by_field_name("constructor") else {
+                return;
+            };
+            walk.objects.constructions.insert(span);
+            Some(Call {
+                callee: text(class, content),
+                span,
+                awaited,
+            })
+        }
+        _ => None,
+    };
+    if let Some(call) = call {
+        let outer = (node.start_byte(), node.end_byte());
+        walk.objects.calls.insert(outer, Call { awaited, ..call });
+    }
+}
+
 /// The `name.attribute`, or `a.b.attribute`, that an assignment target of Python
 /// gives a value (0845, 0850).
 fn patched_python(walk: &mut Walk<'_>, target: Node) {
@@ -1923,6 +2116,7 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
                     patched_script(walk, argument);
                 }
             }
+            "call_expression" => call_on_call_script(walk, node),
             _ => {}
         }
         fields::script_node(walk, node, this, block);
@@ -1978,6 +2172,22 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                         source: Source::Made,
                         or_type: None,
                         call: None,
+                    };
+                    walk.objects.keep(scope, text(name, content), made);
+                }
+                // `const kit = make()` is what `make` returns (0907).
+                if name.kind() == "identifier"
+                    && declarator.child_by_field_name("type").is_none()
+                    && let Some(call) = value.and_then(|value| call_of_script(value, content))
+                {
+                    let made = Construction {
+                        class: "",
+                        at,
+                        made_at: at,
+                        after: 0,
+                        source: Source::Returned,
+                        or_type: None,
+                        call: Some(call),
                     };
                     walk.objects.keep(scope, text(name, content), made);
                 }

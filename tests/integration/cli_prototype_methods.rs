@@ -53,8 +53,7 @@ const FILES: [(&str, &str); 5] = [
     ),
 ];
 
-const LINKS: [&str; 12] = [
-    "app.js:chained -> lib/list.js:List.only:4",
+const LINKS: [&str; 11] = [
     "app.js:go -> app.js:go:5",
     "app.js:made -> lib/list.js:List.of:5",
     "app.js:made -> lib/list.js:List.only:4",

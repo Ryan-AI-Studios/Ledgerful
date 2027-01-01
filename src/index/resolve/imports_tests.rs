@@ -574,7 +574,9 @@ fn a_call_of_an_expression_goes_to_a_method_or_the_module_loaded_there() {
         ("require('./fmt').info('a');", "UNRESOLVED"),
         ("require('node:path').join('a');", "UNRESOLVED"),
         ("require(name).join();", "UNRESOLVED"),
-        ("page.locator('a').count();", "src/fmt.js:Page.count"),
+        ("pages[0].count();", "src/fmt.js:Page.count"),
+        // The name alone says nothing of what a call gives (0907).
+        ("page.locator('a').count();", "UNRESOLVED"),
         ("page.locator('a').form();", "UNRESOLVED"),
     ] {
         let path = Path::new("src/page.js");

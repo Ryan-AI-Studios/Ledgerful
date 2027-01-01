@@ -1284,7 +1284,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// that have no target by the name alone (0908), and with the methods that Python
 /// calls outside functions and the functions that a decorator can keep (0909).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "28";
+const SCRIPT_FACTS: &str = "29";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

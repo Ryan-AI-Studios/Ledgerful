@@ -1,5 +1,6 @@
-//! The return types that a Python file writes for its functions and methods
-//! (0903), for the `#ret:` rows of [`super::rows`].
+//! The return types that a Python file (0903) or a TypeScript file (0907)
+//! writes for its functions and methods, for the `#ret:` rows of
+//! [`super::rows`].
 //!
 //! A function outside functions, or a method of a class outside functions and
 //! classes, has one when the file declares it once and its return type has a
@@ -7,7 +8,8 @@
 //! something else have none.
 
 use super::{parts, text};
-use crate::index::call_graph::python_type;
+use crate::index::call_facts::{string_of, unwrapped};
+use crate::index::call_graph::{python_type, script_type_of};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -265,9 +267,330 @@ fn type_variable<'c>(node: Node, content: &'c str) -> Option<&'c str> {
     (left.kind() == "identifier" && called == "TypeVar").then(|| text(left, content))
 }
 
+/// What the signatures of one name of a script say: the line of the row, or
+/// `None` once one of them says nothing or another class.
+type Signatures = BTreeMap<String, Option<String>>;
+
+/// What a top level name of a script is as a type: `class\t<name>` for a class
+/// or interface of the file, `from\tmodule\tmember` for an import. `None`
+/// for any other declaration, such as a `type`, and for two of them.
+type Types<'c> = HashMap<&'c str, Option<String>>;
+
+/// `(name, line)` of each row of a script (0907): of the functions and the
+/// `const` arrows outside functions, and of the methods of the classes and
+/// interfaces there. Each signature of a name has to say the same class, as
+/// with overloads.
+pub(super) fn script_returns(root: Node, content: &str) -> Vec<(String, String)> {
+    if !content.contains(':') {
+        return Vec::new();
+    }
+    let statements: Vec<Node> = parts(root)
+        .into_iter()
+        .filter_map(|statement| match statement.kind() {
+            "export_statement" => statement.child_by_field_name("declaration"),
+            _ => Some(statement),
+        })
+        // `declare function make(): Kit`
+        .filter_map(|statement| match statement.kind() {
+            "ambient_declaration" => parts(statement).first().copied(),
+            _ => Some(statement),
+        })
+        .collect();
+    let mut types = Types::new();
+    for &statement in &statements {
+        type_names(statement, content, &mut types);
+    }
+    let mut found = Signatures::new();
+    for &statement in &statements {
+        signatures(statement, content, &types, &mut found);
+    }
+    // `make = other` gives the name another value.
+    if found.values().any(Option::is_some) {
+        let mut nodes = vec![root];
+        while let Some(node) = nodes.pop() {
+            if node.kind() == "assignment_expression"
+                && let Some(left) = node.child_by_field_name("left")
+                && left.kind() == "identifier"
+            {
+                found.remove(text(left, content));
+            }
+            let mut cursor = node.walk();
+            nodes.extend(node.named_children(&mut cursor));
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(name, line)| Some((name, line?)))
+        .collect()
+}
+
+fn add_type<'c>(types: &mut Types<'c>, name: &'c str, line: Option<String>) {
+    match types.get_mut(name) {
+        Some(old) if *old != line => *old = None,
+        Some(_) => {}
+        None => {
+            types.insert(name, line);
+        }
+    }
+}
+
+fn type_names<'c>(statement: Node, content: &'c str, types: &mut Types<'c>) {
+    let name = statement
+        .child_by_field_name("name")
+        .map(|name| text(name, content));
+    match statement.kind() {
+        "class_declaration" | "abstract_class_declaration" | "interface_declaration" => {
+            if let Some(name) = name {
+                add_type(types, name, Some(format!("class\t{name}")));
+            }
+        }
+        "type_alias_declaration" | "enum_declaration" => {
+            if let Some(name) = name {
+                add_type(types, name, None);
+            }
+        }
+        "import_statement" => {
+            let source = statement
+                .child_by_field_name("source")
+                .and_then(|source| string_of(source, content));
+            let Some(module) = source else {
+                return;
+            };
+            let clauses = parts(statement).into_iter();
+            for clause in clauses.filter(|clause| clause.kind() == "import_clause") {
+                for part in parts(clause) {
+                    if part.kind() == "identifier" {
+                        let line = format!("from\t{module}\tdefault");
+                        add_type(types, text(part, content), Some(line));
+                    }
+                    if part.kind() != "named_imports" {
+                        continue;
+                    }
+                    for specifier in parts(part) {
+                        if let Some(name) = specifier.child_by_field_name("name") {
+                            let bound = specifier.child_by_field_name("alias").unwrap_or(name);
+                            let line = format!("from\t{module}\t{}", text(name, content));
+                            add_type(types, text(bound, content), Some(line));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Another signature of `name` says `line`.
+fn add_signature(found: &mut Signatures, name: String, line: Option<String>) {
+    match found.get_mut(&name) {
+        Some(old) if *old != line => *old = None,
+        Some(_) => {}
+        None => {
+            found.insert(name, line);
+        }
+    }
+}
+
+fn signatures(statement: Node, content: &str, types: &Types, found: &mut Signatures) {
+    let name = statement.child_by_field_name("name");
+    match statement.kind() {
+        "function_declaration" | "function_signature" => {
+            if let Some(name) = name {
+                let line = script_returned(statement, content, types, None);
+                add_signature(found, text(name, content).to_string(), line);
+            }
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            for declarator in parts(statement) {
+                let (Some(name), Some(value)) = (
+                    declarator.child_by_field_name("name"),
+                    declarator.child_by_field_name("value"),
+                ) else {
+                    continue;
+                };
+                if name.kind() != "identifier" {
+                    continue;
+                }
+                let value = unwrapped(value);
+                let line = matches!(value.kind(), "arrow_function" | "function_expression")
+                    .then(|| script_returned(value, content, types, None))
+                    .flatten();
+                add_signature(found, text(name, content).to_string(), line);
+            }
+        }
+        "class_declaration" | "abstract_class_declaration" | "interface_declaration" => {
+            let (Some(name), Some(body)) = (name, statement.child_by_field_name("body")) else {
+                return;
+            };
+            let owner = text(name, content);
+            for member in parts(body) {
+                let Some(name) = member.child_by_field_name("name") else {
+                    continue;
+                };
+                let line = match member.kind() {
+                    "method_definition" | "method_signature" | "abstract_method_signature" => {
+                        // `a.size()` of a `get size()` calls what it returns.
+                        let mut cursor = member.walk();
+                        let accessor = member
+                            .children(&mut cursor)
+                            .any(|child| matches!(child.kind(), "get" | "set"));
+                        (!accessor)
+                            .then(|| script_returned(member, content, types, Some(statement)))
+                            .flatten()
+                    }
+                    "public_field_definition" => {
+                        let value = member.child_by_field_name("value").map(unwrapped);
+                        let value = value.filter(|value| {
+                            matches!(value.kind(), "arrow_function" | "function_expression")
+                        });
+                        // A field without a function is no signature.
+                        let Some(value) = value else {
+                            continue;
+                        };
+                        script_returned(value, content, types, Some(statement))
+                    }
+                    _ => continue,
+                };
+                let key = format!("{owner}.{}", text(name, content));
+                add_signature(found, key, line);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The line of the row for the return type of the function `node`, of a method
+/// of `class`. Nothing for a type parameter and for a form that names no one
+/// class.
+fn script_returned(
+    node: Node,
+    content: &str,
+    types: &Types,
+    class: Option<Node>,
+) -> Option<String> {
+    let annotation = node
+        .child_by_field_name("return_type")
+        .filter(|annotation| annotation.kind() == "type_annotation")?;
+    let mut written = *parts(annotation).first()?;
+    let mut awaited = "";
+    // A `Promise` that the file declares or imports is a class as any other.
+    if written.kind() == "generic_type"
+        && !types.contains_key("Promise")
+        && let Some(name) = written.child_by_field_name("name")
+        && text(name, content) == "Promise"
+    {
+        let arguments = parts(written.child_by_field_name("type_arguments")?);
+        let [argument] = arguments.as_slice() else {
+            return None;
+        };
+        written = *argument;
+        awaited = "await\t";
+    }
+    let mut named = text(written, content)
+        .split('|')
+        .map(str::trim)
+        .filter(|part| !matches!(*part, "" | "null" | "undefined"));
+    if (named.next(), named.next()) == (Some("this"), None) {
+        return class.map(|_| format!("{awaited}this"));
+    }
+    let (name, _) = script_type_of(written, content)?;
+    // A type parameter says nothing, also when a class has its name.
+    let hidden = [Some(node), class].into_iter().flatten().any(|of| {
+        of.child_by_field_name("type_parameters")
+            .into_iter()
+            .flat_map(parts)
+            .filter_map(|parameter| parameter.child_by_field_name("name"))
+            .any(|parameter| text(parameter, content) == name)
+    });
+    if hidden {
+        return None;
+    }
+    let line = types.get(name)?.as_deref()?;
+    Some(format!("{awaited}{line}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows of the TypeScript `content`, as `name=line`.
+    fn script_rows(content: &str) -> Vec<String> {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .expect("the grammar");
+        let tree = crate::index::syntax_tree::parse(&mut parser, content).expect("a tree");
+        script_returns(tree.root_node(), content)
+            .into_iter()
+            .map(|(name, line)| format!("{name}={}", line.replace('\t', " ")))
+            .collect()
+    }
+
+    #[test]
+    fn a_function_and_a_method_of_a_script_give_the_class_of_their_return_type() {
+        let content = "\
+import type { Kit } from './kit';
+import Other, { Third as Last } from './other';
+class Local {}
+export function make(): Kit { return x; }
+export const arrow = (a: string): Local | null => x;
+const late = async (): Promise<Other<string> | undefined> => x;
+export declare function ambient(): Last;
+export function over(a: string): Kit;
+export function over(a: number): Kit;
+export function over(a: any): Kit { return x; }
+export class Box {
+    open(): this { return this; }
+    load = (): Kit => x;
+    static create(): Box { return x; }
+    later(): Promise<this> { return x; }
+}
+export interface Api {
+    call(): Local;
+}
+";
+        assert_eq!(
+            script_rows(content),
+            [
+                "Api.call=class Local",
+                "Box.create=class Box",
+                "Box.later=await this",
+                "Box.load=from ./kit Kit",
+                "Box.open=this",
+                "ambient=from ./other Third",
+                "arrow=class Local",
+                "late=await from ./other default",
+                "make=from ./kit Kit",
+                "over=from ./kit Kit",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_return_type_of_a_script_that_is_not_sure_gives_no_row() {
+        for content in [
+            "function f() {}",
+            "function f(): void {}",
+            "function f(): this {}",
+            "function f(): Unknown {}",
+            "class A {} class B {} function f(): A | B {}",
+            "import * as ns from './a'; function f(): ns.Kit {}",
+            "type Kit = Other; function f(): Kit {}",
+            "class T {} function f<T>(): T {}",
+            "class T {} class A<T> { f(): T {} }",
+            "class T {} const f = <T,>(): T => x;",
+            "class A {} class B {} function f(a: A): A; function f(a: B): B; function f(a: any): any {}",
+            "class A {} function f(a: A): A; function f(a: any) {}",
+            "class A {} function f(): A {} f = other;",
+            "class A {} class K { get f(): A { return x; } }",
+            "class A {} function g() { function f(): A {} }",
+            "class A {} function f(): Promise<Promise<A>> {}",
+            "class A {} function f(): A[] {}",
+            "class A {} function f(x: unknown): x is A {}",
+        ] {
+            assert!(script_rows(content).is_empty(), "{content}");
+        }
+    }
 
     /// The rows of `content`, as `name=type`.
     fn rows(content: &str) -> Vec<String> {

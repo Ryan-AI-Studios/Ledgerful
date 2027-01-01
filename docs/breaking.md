@@ -18,6 +18,17 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### TypeScript return types and typed variables say the class (0907)
+
+In TypeScript, a method called on what a function returns is now linked to the class or interface that the written return type names, through rows of calls and `this`, and a variable with a written type is that type also when it is assigned again. In TypeScript and JavaScript, a method called on a construction, a call or a literal is no longer linked to the only method of the project with the name.
+
+- **Links can go away.** The old link was a guess by the name, and was wrong where the object came from elsewhere, such as `new Foreign().run()` or `new this.ctor()`. A true link is gone too where the code does not say the class: a function without a written return type, which includes every function of JavaScript, and behind the fifth call of a longer row. Such a method can have fewer callers, and smaller `riskReasons`, blast radius and chosen tests.
+- A changed method can name more callers where a return type or a variable type now says its class.
+- `dead-code` does not list a method that only such a link kept in use while the call stands in the code, as the call has no known target.
+- The next `ledgerful index --incremental` reads the script and Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "Written types in TypeScript".
+
 ### A Python method called on a call or a literal goes by its class only (0908)
 
 In Python, a row of calls such as `Search().rank(1).where(2)` or `self.querybuilder().from_(t)` is now followed call by call, through constructions and written return types. A method called on a call, a construction or a literal is no longer linked to the only method of the project with the name.

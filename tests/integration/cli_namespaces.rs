@@ -249,7 +249,7 @@ fn a_name_that_a_class_holds_is_no_other_method__slow() {
             "import { Fit, Kit } from './kit';\n\
              export function prototype() {\n  new Kit().run();\n}\n\
              export function field() {\n  new Fit().run();\n}\n\
-             export function unknown(make: any) {\n  make().run();\n}\n",
+             export function unknown(make: any) {\n  make[0].run();\n}\n",
         ),
     ]);
     assert_eq!(links(&root), ["src/app.ts:unknown -> src/base.ts:Base.run"]);
