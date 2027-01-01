@@ -302,8 +302,9 @@ fn python_methods_of_imported_bases__slow() {
             "alone.py:Alone.go -> pkg/root.py:Root.run",
             "app.py:Own.go -> pkg/root.py:Root.run",
             "app.py:Own.up -> pkg/root.py:Root.run",
-            // `Mixed().only()` is not linked: no class above `Mixed` has `only`
-            // (0908).
+            // `class Mixed(Top, Other)`: by the order of Python (0906), not by the
+            // name alone (0908).
+            "app.py:beside -> pkg/other.py:Other.only",
             "app.py:boxed -> pkg/root.py:Root.run",
             "app.py:first_base -> pkg/root.py:Root.run",
             "app.py:held -> pkg/bases.py:Middle.stop",
