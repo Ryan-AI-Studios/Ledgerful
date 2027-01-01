@@ -79,6 +79,7 @@ fn call(text: &str, functions: &[&str], place: &str, name: &str) -> String {
             class_from: &[],
             hidden: Hidden::default(),
             made: None,
+            object: None,
         }),
     });
     match result.callee_symbol_id {

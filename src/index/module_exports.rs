@@ -68,6 +68,15 @@
 //!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
+//! A row [`GIVEN_VALUE`] with a name says of which class the object is that a
+//! Python file holds under it, or that a script exports under it (0911), see
+//! [`objects`]. It has up to one line `new` (a construction of a script),
+//! `call` or `await` (also a construction of Python), one line `type` (the
+//! written type), and one line `holds` with the methods that the file gives
+//! another value. A class or function is `class <name>` or `def <name>` of the
+//! file, `from <module> <member>`, `through <module> <member> <name>` for
+//! `lib.Kit`, or `itself <module>` for `require`.
+//!
 //! A row [`GIVEN_MEMBER`] with `X.name` says what `X.name = Y` of a script
 //! gives the function or class `X` of the file (0846): the one line of `Y`, in
 //! the forms `def`, `class`, `from` and `mod`. Such a row also says that a
@@ -83,6 +92,7 @@
 
 pub(crate) mod constructors;
 mod namespaces;
+mod objects;
 pub(crate) mod offered;
 mod returns;
 
@@ -107,6 +117,7 @@ pub(crate) const GIVEN_ABOVE: &str = "#above:";
 pub(crate) const GIVEN_SEVERAL: &str = "#several:";
 pub(crate) const GIVEN_RETURN: &str = "#ret:";
 pub(crate) const GIVEN_BASES: &str = "#bases:";
+pub(crate) const GIVEN_VALUE: &str = "#val:";
 /// What a written type can take from a script beside its values (0847).
 pub(crate) const GIVEN_TYPE: &str = "#type:";
 /// The kind of these rows.
@@ -180,6 +191,16 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         returns
             .into_iter()
             .map(|(name, line)| row(format!("{GIVEN_RETURN}{name}"), line)),
+    );
+    let values = if python {
+        objects::python_objects(root, content)
+    } else {
+        objects::script_objects(root, content)
+    };
+    rows.extend(
+        values
+            .into_iter()
+            .map(|(name, lines)| row(format!("{GIVEN_VALUE}{name}"), lines)),
     );
     rows.extend(
         members

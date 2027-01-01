@@ -96,6 +96,9 @@ pub struct Reach<'a> {
     pub hidden: Hidden,
     /// The object that the method is called on, when its class is named (0845).
     pub made: Option<&'a Made>,
+    /// What `X` of `X.name()` in a script can be when it is an object that a
+    /// module holds (0911). Python has this in `made`.
+    pub object: Option<&'a Made>,
 }
 
 /// What the name `X` of `X.name()` or `new X().name()` in a script surely is
@@ -128,6 +131,7 @@ impl<'a> Reach<'a> {
             class_from: &[],
             hidden: Hidden::default(),
             made: None,
+            object: None,
         }
     }
 

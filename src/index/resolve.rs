@@ -40,8 +40,9 @@ pub(crate) use imports::{join as join_path, manifest_digest, python_bases, scrip
 pub(crate) use java::{JAVA_FACTS, JAVA_FACTS_KEY, resolve_java};
 pub use module_calls::{Called, Made, ModuleRef, Returned};
 pub(crate) use module_calls::{
-    python_class_bases, resolve_constructed, resolve_constructor, resolve_given, resolve_made,
-    resolve_member, resolve_module_call, resolve_order, resolve_super,
+    python_class_bases, resolve_constructed, resolve_constructor, resolve_given,
+    resolve_imported_object, resolve_made, resolve_member, resolve_module_call, resolve_order,
+    resolve_super,
 };
 mod reach;
 pub use reach::{Around, Hidden, Reach, RustFacts};

@@ -9,10 +9,10 @@ use crate::index::resolve::{
     Around, Family, FileFacts, ImportIndex, Imports, Reach, ResolveCandidate, ResolveInput,
     ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
     is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
-    resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_java, resolve_loaded,
-    resolve_made, resolve_member, resolve_module_call, resolve_on_object, resolve_order,
-    resolve_own_name, resolve_required, resolve_script_method, resolve_tag, resolve_this,
-    resolve_value, rust_method_call, unlinked_call,
+    resolve_constructor, resolve_given, resolve_go, resolve_imported_object, resolve_itself,
+    resolve_java, resolve_loaded, resolve_made, resolve_member, resolve_module_call,
+    resolve_on_object, resolve_order, resolve_own_name, resolve_required, resolve_script_method,
+    resolve_tag, resolve_this, resolve_value, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -172,6 +172,8 @@ impl CallContext {
             reach.hidden.declared =
                 receivers.declares(call_edge, |row| caller_bindings.contains_key(row));
             reach.made = made.as_ref();
+            let object = receivers.object(call_edge);
+            reach.object = object.as_ref();
             if sight.hides(&call_edge.callee_name, call_edge.at, || {
                 written.get_or_init(|| written_symbols(path, content))
             }) {
@@ -521,6 +523,8 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
         .or_else(|| resolve_member(&input, call))
         // `self.name()` by the order of Python through all classes above (0906).
         .or_else(|| resolve_order(&input, order_mark(&call.evidence)?.1))
+        // `logger.info()` of an object that another module makes (0911).
+        .or_else(|| resolve_imported_object(&input, call))
         .unwrap_or(found)
 }
 

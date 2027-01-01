@@ -8,7 +8,9 @@ use super::types::{
     CallEdge, CallKind, EXPRESSION_EVIDENCE, ITSELF_EVIDENCE, InitMark, LOADED_CALL, OWN_EVIDENCE,
     ThisMark, VALUE_EVIDENCE, constructed, init_mark, made_mark, order_mark, this_mark,
 };
-use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
+use crate::index::call_facts::{
+    loaded, pattern_names, string_of, taken_property, unwrapped, written_members,
+};
 use crate::index::languages::python::{
     SelfClasses, capture_names, parameter_names, read_self_classes, target_names,
 };
@@ -138,6 +140,10 @@ struct Objects<'c> {
     calls: HashMap<(usize, usize), Call<'c>>,
     /// `object.name = ..` anywhere in the file.
     patched: HashSet<(&'c str, &'c str)>,
+    /// What a script gives an object, `kit.go = ..` and `Object.assign(all.kit, ..)`,
+    /// and Python by `setattr(kit, "go", ..)`: the object as written and the
+    /// member, `None` for any (0911).
+    members_given: HashSet<(&'c str, Option<&'c str>)>,
     /// A script's `Object.prototype.name = ..`.
     prototyped: HashSet<(&'c str, &'c str)>,
     /// Python's names under `global`, `nonlocal` or `del`, and a script's
@@ -163,6 +169,21 @@ struct Objects<'c> {
 }
 
 impl<'c> Objects<'c> {
+    /// Whether the file gives the object `path`, or a part of it, the member
+    /// `method` in one of the ways of `members_given` (0911).
+    fn gives(&self, path: &str, method: &str) -> bool {
+        let mut asked = Some((path, method));
+        while let Some((object, member)) = asked {
+            if self.members_given.contains(&(object, Some(member)))
+                || self.members_given.contains(&(object, None))
+            {
+                return true;
+            }
+            asked = object.rsplit_once('.');
+        }
+        false
+    }
+
     /// Note that a binding of `name` in `scope` says a class. A second word of
     /// the same binding replaces the first.
     fn keep(&mut self, scope: usize, name: &'c str, made: Construction<'c>) {
@@ -487,6 +508,7 @@ impl<'c> Receivers<'c> {
             otherwise: None,
             returned: None,
             all,
+            given: false,
         })
     }
 
@@ -695,6 +717,7 @@ impl<'c> Receivers<'c> {
                 replaced,
             })),
             all: Vec::new(),
+            given: false,
         })
     }
 
@@ -767,6 +790,7 @@ impl<'c> Receivers<'c> {
             otherwise: None,
             returned: None,
             all: Vec::new(),
+            given: false,
         };
         if let Some(declared_at) = declared_at {
             self.above(&mut made, scopes, class, (declared_at, made_at))?;
@@ -877,6 +901,57 @@ impl<'c> Receivers<'c> {
             .map_or_else(nothing, |scopes| {
                 (scopes.find(receiver, at), scopes.hidden(receiver, at))
             })
+    }
+
+    /// What `X` of `X.name()` in a script can be when it is an object that a
+    /// module holds (0911): an imported name, `logger.info()`, or a name behind
+    /// a module, `all.logger.info()`. `None` for Python, whose `made` says it,
+    /// and where the file gives the method or the name another value.
+    pub(crate) fn object(&self, call: &CallEdge) -> Option<Made> {
+        let evidence = call.evidence.as_str();
+        if call.call_kind != CallKind::MethodCall
+            || !evidence.starts_with("method_call:")
+            || this_mark(evidence).is_some()
+            || init_mark(evidence).is_some()
+            || constructed(evidence).is_some()
+            || file_family(self.path) != Some(Family::Script)
+            || !*self
+                .imports
+                .get_or_init(|| imports_something(self.path, self.content))
+        {
+            return None;
+        }
+        let at = call.at?;
+        let (receiver, method) = call.callee_name.rsplit_once('.')?;
+        let (first, name) = match receiver.split_once('.') {
+            Some((first, name)) => (first, Some(name)),
+            None => (receiver, None),
+        };
+        if name.is_some_and(|name| name.contains('.')) {
+            return None;
+        }
+        let scopes = self
+            .read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()?;
+        let objects = &scopes.objects;
+        let last = name.unwrap_or(first);
+        if objects.patched.contains(&(last, method))
+            || objects.gives(receiver, method)
+            || objects.prototyped.contains(&(last, method))
+            || name.is_some_and(|name| objects.patched.contains(&(first, name)))
+        {
+            return None;
+        }
+        let mut from = scopes.find(first, at);
+        // A name behind a module needs the module as a whole; without one, a
+        // module as a whole is no object.
+        from.retain(|of| of.member.is_none() == name.is_some());
+        (!from.is_empty()).then(|| Made {
+            within: name.map(str::to_string),
+            on_class: true,
+            ..Made::of(method, from)
+        })
     }
 
     /// Whether `X` of `X.name` in a script surely means the function, class or
@@ -1619,7 +1694,10 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     patched_python(walk, left);
                 }
             }
-            "call" => call_on_call(walk, node),
+            "call" => {
+                call_on_call(walk, node);
+                set_python(walk, node);
+            }
             "delete_statement" => {
                 for target in parts(node) {
                     let mut names = Vec::new();
@@ -1945,6 +2023,23 @@ fn call_on_call_script(walk: &mut Walk<'_>, node: Node) {
     }
 }
 
+/// `setattr(kit, "go", ..)` of Python, as [`written_members`] for a script (0911).
+fn set_python(walk: &mut Walk<'_>, call: Node) {
+    let content = walk.content;
+    let function = call.child_by_field_name("function");
+    if !function.is_some_and(|function| text(function, content) == "setattr") {
+        return;
+    }
+    let arguments = call.child_by_field_name("arguments").map(parts);
+    if let Some([object, name, ..]) = arguments.as_deref() {
+        // `f"go"` and a computed name can be any.
+        let name = string_of(*name, content)
+            .filter(|name| name.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        let object = text(*object, content);
+        walk.objects.members_given.insert((object, name));
+    }
+}
+
 /// The `name.attribute`, or `a.b.attribute`, that an assignment target of Python
 /// gives a value (0845, 0850).
 fn patched_python(walk: &mut Walk<'_>, target: Node) {
@@ -2023,6 +2118,10 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
     while let Some((node, block, function, this)) = nodes.pop() {
         let at = node.start_byte();
         let mut inside = (block, function);
+        for (object, member) in written_members(node, content) {
+            let object = text(object, content);
+            walk.objects.members_given.insert((object, member));
+        }
         let name = node.child_by_field_name("name");
         match node.kind() {
             "function_declaration"

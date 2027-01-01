@@ -19,6 +19,7 @@ use crate::index::call_graph::{
 use crate::index::module_exports::{
     CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_BASES, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE,
     GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_RETURN, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
+    GIVEN_VALUE,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -68,6 +69,9 @@ pub struct Made {
     /// The object has several bindings, and this is what each says (0905). All
     /// have to mean the same method. Nothing else is read then.
     pub(crate) all: Vec<Made>,
+    /// The calling file gives the receiver the method by `setattr`, which only
+    /// the rule for an object of another module asks (0911).
+    pub(crate) given: bool,
 }
 
 impl Made {
@@ -85,6 +89,7 @@ impl Made {
             otherwise: None,
             returned: None,
             all: Vec::new(),
+            given: false,
         }
     }
 }
@@ -189,6 +194,11 @@ struct Search<'s, 'a> {
     /// How many classes above one may still be asked for the method that it
     /// lacks (0898). 0: only the class itself is asked.
     climbs: usize,
+    /// The name can be an object that its module holds (0911): a value of it
+    /// is then read by its `#val:` row. Only for the name that a call is on.
+    instance: bool,
+    /// An object was read, so the answer is from its class.
+    valued: bool,
 }
 
 /// The module `member` below the Python module `module`.
@@ -228,6 +238,8 @@ impl<'s, 'a> Search<'s, 'a> {
             object: false,
             member: None,
             climbs: 0,
+            instance: false,
+            valued: false,
         })
     }
 
@@ -464,6 +476,7 @@ impl<'s, 'a> Search<'s, 'a> {
                     Some(file) => self.method_of_itself(file, method),
                     None => self.outside(),
                 },
+                ["other"] if self.instance => self.object_value(file_id, name, method),
                 _ => Answer::Doubt,
             };
             answer = answer.and(next);
@@ -854,6 +867,202 @@ impl<'s, 'a> Search<'s, 'a> {
         self.method_of_itself(file_id, "constructor")
     }
 
+    /// The class that the return type of `function` names, as written, and
+    /// whether it is an `async` function.
+    fn return_row(&self, function: &ResolveCandidate) -> Option<(&'a str, bool)> {
+        let key = if function.qualified_name.is_empty() {
+            &function.symbol_name
+        } else {
+            &function.qualified_name
+        };
+        let line = self.row(function.file_id, &format!("{GIVEN_RETURN}{key}"))?;
+        Some(match line.strip_prefix("await\t") {
+            Some(class) => (class, true),
+            None => (line, false),
+        })
+    }
+
+    /// What `class` of [`Self::return_row`] is in the file of `function`: the
+    /// file and the name, whether it is behind a module, and whether it is a
+    /// class or interface that the file of a script declares.
+    fn class_named(
+        &mut self,
+        function: &ResolveCandidate,
+        class: &'a str,
+    ) -> Option<(i64, &'a str, bool, bool)> {
+        if self.python {
+            // `models.Kit`: the module by the names of the file of the function
+            // (0904).
+            return match class.rsplit_once('.') {
+                Some((module, class)) => {
+                    let rows = self.row(function.file_id, &format!("{GIVEN_NAME}{module}"))?;
+                    let file = self.one_module(function.file_id, module, rows, 0)?;
+                    Some((file, class, true, false))
+                }
+                None => Some((function.file_id, class, false, false)),
+            };
+        }
+        match class.split('\t').collect::<Vec<_>>().as_slice() {
+            ["class", name] => Some((function.file_id, *name, false, true)),
+            ["from", module, member] => {
+                let file = self.file_of(function.file_id, module)?;
+                Some((file, *member, false, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// The method `method` of the object that the file `file_id` holds as
+    /// `name` (0911): that of the class that makes it, else of its written type,
+    /// else of the return type of the function that gives it, as for a variable
+    /// of the calling file (0903). `Doubt` when nothing says a class.
+    fn object_value(&mut self, file_id: i64, name: &str, method: &str) -> Answer<'a> {
+        let Some(row) = self.row(file_id, &format!("{GIVEN_VALUE}{name}")) else {
+            return Answer::Doubt;
+        };
+        let mut made = None;
+        let mut typed = None;
+        for line in row.lines() {
+            match line.split_once('\t') {
+                Some(("holds", names)) if names.split('\t').any(|held| held == method) => {
+                    return Answer::Doubt;
+                }
+                Some(("holds", _)) => {}
+                Some(("type", origin)) => typed = Some(origin),
+                Some((kind, origin)) => made = Some((kind, origin)),
+                None => {}
+            }
+        }
+        self.valued = true;
+        // The class of the object is asked, not a further object.
+        let instance = std::mem::replace(&mut self.instance, false);
+        let object = std::mem::replace(&mut self.object, true);
+        let climbs = std::mem::replace(&mut self.climbs, MAX_ABOVE);
+        let asked = std::mem::take(&mut self.asked);
+        let answer = self.value_method(file_id, made, typed, method);
+        self.instance = instance;
+        self.object = object;
+        self.climbs = climbs;
+        self.asked = asked;
+        match answer {
+            Answer::Nothing => Answer::Doubt,
+            found => found,
+        }
+    }
+
+    /// The same, from the lines of the row: how it is made and its written type.
+    fn value_method(
+        &mut self,
+        file_id: i64,
+        made: Option<(&str, &str)>,
+        typed: Option<&str>,
+        method: &str,
+    ) -> Answer<'a> {
+        // A call of Python makes an object or asks a function.
+        let function = made
+            .filter(|(kind, _)| *kind != "new")
+            .and_then(|(_, origin)| self.origin_function(file_id, origin));
+        if let Some((kind, origin)) = made
+            && function.is_none()
+            && (kind == "new" || (self.python && kind == "call"))
+        {
+            let found = self.origin_method(file_id, origin, method);
+            if !matches!(found, Answer::Nothing) {
+                return found;
+            }
+        }
+        if let Some(origin) = typed {
+            self.written = true;
+            self.asked.clear();
+            let found = self.origin_method(file_id, origin, method);
+            self.written = false;
+            if !matches!(found, Answer::Nothing) {
+                return found;
+            }
+        }
+        let Some((function, (kind, _))) = function.zip(made) else {
+            return Answer::Nothing;
+        };
+        let Some((class, awaited)) = self.return_row(function) else {
+            return Answer::Nothing;
+        };
+        // `await` of a script also takes what is no promise (0907).
+        let wrong = if self.python {
+            awaited != (kind == "await")
+        } else {
+            awaited && kind != "await"
+        };
+        if wrong {
+            return Answer::Nothing;
+        }
+        let Some((file, class, _, local)) = self.class_named(function, class) else {
+            return Answer::Nothing;
+        };
+        self.written = true;
+        self.asked.clear();
+        let found = if local {
+            self.method_in(file, class, method)
+        } else {
+            self.method_given(file, class, method, 0)
+        };
+        self.written = false;
+        found
+    }
+
+    /// The function that the file `file_id` names by `origin` of a `#val:` row;
+    /// `None` for a class and in doubt.
+    fn origin_function(&mut self, file_id: i64, origin: &str) -> Option<&'a ResolveCandidate> {
+        self.asked.clear();
+        let answer = match origin.split('\t').collect::<Vec<_>>().as_slice() {
+            ["def", name] => self.declared(file_id, name),
+            ["from", module, member] => {
+                let file = self.file_of(file_id, module)?;
+                self.name(file, member, 0)
+            }
+            ["through", module, member, name] => {
+                let file = self.origin_module(file_id, module, member)?;
+                self.name(file, name, 0)
+            }
+            _ => return None,
+        };
+        match answer {
+            Answer::One(function) => Some(function),
+            _ => None,
+        }
+    }
+
+    /// The method of the class that the file `file_id` names by `origin`.
+    fn origin_method(&mut self, file_id: i64, origin: &str, method: &str) -> Answer<'a> {
+        self.asked.clear();
+        match origin.split('\t').collect::<Vec<_>>().as_slice() {
+            ["class", name] => self.method_in(file_id, name, method),
+            ["from", module, member] => match self.file_of(file_id, module) {
+                Some(file) => self.method_given(file, member, method, 0),
+                None => Answer::Nothing,
+            },
+            ["through", module, member, name] => {
+                match self.origin_module(file_id, module, member) {
+                    Some(file) => self.method_given(file, name, method, 0),
+                    None => Answer::Nothing,
+                }
+            }
+            ["itself", module] => match self.file_of(file_id, module) {
+                Some(file) => self.method_of_itself(file, method),
+                None => Answer::Nothing,
+            },
+            _ => Answer::Nothing,
+        }
+    }
+
+    /// The module `module`, or what it has as `member`.
+    fn origin_module(&self, file_id: i64, module: &str, member: &str) -> Option<i64> {
+        let of = ModuleRef {
+            module: module.to_string(),
+            member: (!member.is_empty()).then(|| member.to_string()),
+        };
+        self.module(file_id, &of, 0)
+    }
+
     /// The function `name` that the file `file_id` declares.
     fn declared(&self, file_id: i64, name: &str) -> Answer<'a> {
         let mut own = functions(self.input, name);
@@ -1023,17 +1232,8 @@ fn resolve_returned<'a>(
     let Answer::One(function) = function else {
         return None;
     };
-    let key = if function.qualified_name.is_empty() {
-        &function.symbol_name
-    } else {
-        &function.qualified_name
-    };
     let mut search = search()?;
-    let line = search.row(function.file_id, &format!("{GIVEN_RETURN}{key}"))?;
-    let (awaited, class) = match line.strip_prefix("await\t") {
-        Some(class) => (true, class),
-        None => (false, line),
-    };
+    let (class, awaited) = search.return_row(function)?;
     // `await` of a script also takes what is no promise (0907).
     let wrong = if python {
         awaited != returned.awaited
@@ -1048,28 +1248,7 @@ fn resolve_returned<'a>(
     if class == if python { "Self" } else { "this" } {
         return target_of(input, returned.object.as_deref()?);
     }
-    // `local` is a class or interface that the file of a script declares.
-    let (file, class, through, local) = if python {
-        // `models.Kit`: the module by the names of the file of the function
-        // (0904).
-        match class.rsplit_once('.') {
-            Some((module, class)) => {
-                let rows = search.row(function.file_id, &format!("{GIVEN_NAME}{module}"))?;
-                let file = search.one_module(function.file_id, module, rows, 0)?;
-                (file, class, true, false)
-            }
-            None => (function.file_id, class, false, false),
-        }
-    } else {
-        match class.split('\t').collect::<Vec<_>>().as_slice() {
-            ["class", name] => (function.file_id, *name, false, true),
-            ["from", module, member] => {
-                let file = search.file_of(function.file_id, module)?;
-                (file, *member, false, false)
-            }
-            _ => return None,
-        }
-    };
+    let (file, class, through, local) = search.class_named(function, class)?;
     let target = if ordered {
         // By the order of Python through all bases of that class (0906).
         let Found::One(Node::Class(at, name)) =
@@ -1127,6 +1306,8 @@ fn resolve_one<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveC
         object: python || !made.on_class,
         member: None,
         climbs: 0,
+        instance: false,
+        valued: false,
     };
     let caller = input.caller_file_id;
     let mut answer = Answer::Nothing;
@@ -1207,6 +1388,8 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
         object: false,
         member: None,
         climbs: 0,
+        instance: false,
+        valued: false,
     };
     let caller = input.caller_file_id;
     let mut answer = Answer::Nothing;
@@ -1262,6 +1445,8 @@ pub(crate) fn resolve_module_call(
         object: false,
         member: None,
         climbs: 0,
+        instance: false,
+        valued: false,
     };
     let mut answer = Answer::Nothing;
     // Several places, as with `try: import fast as m`: one function at most.
@@ -1311,6 +1496,8 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         object: false,
         member: None,
         climbs: 0,
+        instance: false,
+        valued: false,
     };
     let mut answer = Answer::Nothing;
     for of in given {
@@ -1328,6 +1515,51 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
     }
     match answer {
         Answer::One(target) => Some(resolved(target)),
+        _ => None,
+    }
+}
+
+/// The method of the class of an object that another module holds (0911):
+/// `logger.info()` of `from log import logger`, also `log.logger.info()`. Asked
+/// only where no other rule links the call. `None` unless that is one sure
+/// method.
+pub(crate) fn resolve_imported_object(
+    input: &ResolveInput<'_>,
+    call: &CallEdge,
+) -> Option<ResolveResult> {
+    if call.call_kind != CallKind::MethodCall || !call.evidence.starts_with("method_call:") {
+        return None;
+    }
+    let mut search = Search::of(input)?;
+    let reach = input.reach?;
+    // Python keeps what the receiver can be as for a class (0850).
+    let made = if search.python {
+        reach.made.filter(|made| {
+            made.on_class
+                && !made.given
+                && made.own.is_none()
+                && made.returned.is_none()
+                && made.all.is_empty()
+        })?
+    } else {
+        reach.object?
+    };
+    let caller = input.caller_file_id;
+    let mut answer = Answer::Nothing;
+    for of in &made.from {
+        search.asked.clear();
+        search.instance = true;
+        let found = match made.within.as_deref() {
+            Some(name) => match search.module(caller, of, 0) {
+                Some(file) => search.method_given(file, name, &made.method, 0),
+                None => Answer::Nothing,
+            },
+            None => search.method_of(caller, of, &made.method),
+        };
+        answer = answer.and(found);
+    }
+    match answer {
+        Answer::One(target) if search.valued => Some(resolved(target)),
         _ => None,
     }
 }
@@ -1362,6 +1594,8 @@ pub(crate) fn resolve_super(
         object: false,
         member: None,
         climbs: 0,
+        instance: false,
+        valued: false,
     };
     let mut answer = Answer::Nothing;
     let several = search.row(input.caller_file_id, &format!("{GIVEN_SEVERAL}{base}"));
@@ -1400,6 +1634,8 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         object: false,
         member: None,
         climbs: 0,
+        instance: false,
+        valued: false,
     };
     for of in reach.receiver {
         search.asked.clear();
@@ -1438,6 +1674,8 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
                 object: true,
                 member: None,
                 climbs: MAX_ABOVE,
+                instance: false,
+                valued: false,
             };
             match search.method_above(input.caller_file_id, owner, input.callee_name) {
                 Answer::One(target) => Some(resolved(target)),
@@ -1528,6 +1766,8 @@ pub(crate) fn resolve_constructor(
         object: false,
         member: None,
         climbs: 0,
+        instance: false,
+        valued: false,
     };
     let mut answer = Answer::Nothing;
     for of in classes {

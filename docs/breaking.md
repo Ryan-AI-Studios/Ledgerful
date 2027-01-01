@@ -18,6 +18,22 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Calls on an imported object are linked (0911)
+
+A method called on an object that another module of the project makes once, as
+`from log import logger` then `logger.info(..)`, is now linked to the method of its class, in
+Python, TypeScript and JavaScript.
+
+- A changed method can have more callers, and so larger `riskReasons`, blast radius and more
+  chosen tests. `dead-code` can take such a method as used.
+- A link that was there before stays as it was.
+- The next `ledgerful index --incremental` reads the script and Python files again and builds
+  the call graph anew. A call graph built by an older release reads as `incomplete` until it is
+  built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method called on an imported
+object".
+
 ### TypeScript return types and typed variables say the class (0907)
 
 In TypeScript, a method called on what a function returns is now linked to the class or interface that the written return type names, through rows of calls and `this`, and a variable with a written type is that type also when it is assigned again. In TypeScript and JavaScript, a method called on a construction, a call or a literal is no longer linked to the only method of the project with the name.

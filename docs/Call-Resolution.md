@@ -748,6 +748,46 @@ types of JavaScript, and a field that is given what a function returns.
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
+### A method called on an imported object (0911)
+
+An application often makes a logger, a database or a client once and imports it:
+`logger = Logger()` in `log.py`, then `from log import logger` and `logger.info(..)`. Such a
+call goes to the method of the object's class in Python, TypeScript and JavaScript.
+
+**The module** has to bind the name once, at its top level, and never again in the file:
+
+- to a construction, `Kit()` in Python and `new Kit()` in a script, of a class that it declares
+  or imports, also behind a module as `lib.Kit()`;
+- to a written type, `typed: Kit = ..` or `const typed: Kit = ..`, as a variable of the same
+  file (0847);
+- to a call of a function with a written return type (0903, 0907) that it declares or imports.
+
+The construction says the class first, then the written type, then the return type.
+
+**The name** is followed like that of a function or a class: under another name, through a
+module (`log.logger`, `pk.log.logger`, `all.logger`), given on by other modules
+(`export { logger } from`, `from .log import logger` in `__init__.py`, `export *`),
+`export default new Kit()`, `export { kit as default }`, and in CommonJS
+`module.exports = { kit }` and `exports.kit = ..`.
+
+**Nothing is linked** when the name is bound again anywhere in that file, in an `if`, `try`,
+`for` or another block, under `global`, `del` or, in a script, by any assignment to it; when
+that file or the calling file gives the method or the name another value
+(`logger.info = print`, `setattr(logger, "info", print)`, `logger['info'] = ..`,
+`Object.assign(logger, { info })`, or `Object.assign(logger, other)`, which can give any); when
+the class is from outside the project; or when a parameter, a local or another binding has the
+name at the call. A call that has a target by another rule keeps it.
+
+**Limits.** Not followed: a write from a third file (`log.logger = other`), a module that is
+one object (`module.exports = new Kit()` taken with `require`), a function that is a method
+(`Kit.create()`) as the maker, a field of an imported object (`app.db.run()`), and an object
+that a function makes. What replaces a method for one test only, as `monkeypatch.setattr`,
+`mock.patch` and `jest.spyOn`, does not hide the method.
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more,
+and builds the call graph anew, so another class in the module renews the links of the files
+that import it. `watch` does not read those callers again.
+
 ### Unused code in Python (0909)
 
 Python runs much that no link shows. `dead-code` takes the following as **unknown**: not
