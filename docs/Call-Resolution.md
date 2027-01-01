@@ -671,7 +671,8 @@ method on what another call gives. Each call of the row is asked for its class, 
 The last method is that of the class that the row leads to, also from a class above it (0898,
 0906). Up to five method calls in a row are followed. Brackets, `await`
 and `(s := make())` can stand around a part, and a variable that holds a row,
-`s = Search().rank(1)`, is as one that holds a call. Behind the fifth call nothing is linked.
+`s = Search().rank(1)`, is as one that holds a call. A
+call with more than five others in front of it has no target.
 
 **Only by its class.** A method called on a call, on a construction or on a literal (a string,
 f-string, number, list, dict, set, tuple or comprehension, also in brackets) has no target when
@@ -683,7 +684,8 @@ is no longer meant for it. Before, `Query().where(1)` of a package from outside 
 one or one declared in a function, and a row that starts at `super()`.
 
 Every other object keeps the rules above: a name, `self.x`, an index (`rows[0].run()`), a
-conditional such as `(a or b).run()`, and `super().run()` itself.
+conditional such as `(a or b).run()`, an operator on a name such as `(-x).run()`, and
+`super().run()` itself.
 
 **Unused code.** A method that only such a guess linked is not listed by `dead-code` as long
 as the call stands in the code, as it is a [call without a known
@@ -708,7 +710,8 @@ of `run` of the class or interface that the return type of `make` names. `make` 
 - a method on a class, `Kit.create()`.
 
 Up to five such calls in a row are followed, as in `this.min(1).max(2).run()`, and an `await`,
-`!`, `satisfies` or `(s = make())` can stand around a part. Behind the fifth call nothing is linked.
+`!`, `satisfies` or `(s = make())` can stand around a part. A call
+with more than five others in front of it has no target.
 `?.` or `!` inside what is called, as in `a?.make().run()`,
 is not followed.
 
