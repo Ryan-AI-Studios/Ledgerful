@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in Python, a class that the code names through its module is now followed, as `obj = schemaobj.SchemaObjects(ctx)` then `obj.table()`, and a written type such as `c: chromadb.Collection` or `-> models.Kit`. A changed method can name more callers. The next `ledgerful index --incremental` reads the Python files again. Details in `docs/breaking.md` (0904).
+
 **Breaking:** in Python, a method called on a variable that holds what a function returns is now linked by the written return type of the function, as `coll = client.create_collection("a")` then `coll.add(..)`. A changed method can name more callers. The next `ledgerful index --incremental` reads the Python files again. Details in `docs/breaking.md` (0903).
 
 **Breaking:** in Python, a call of a class is now linked to its `__new__` when it has no `__init__`, and to a written `__init__` of a `dataclass` or a class with another decorator that keeps its methods. A call of an enum is no longer linked to its constructor. A changed constructor can name more callers, or fewer. The next `ledgerful index --incremental` reads the Python files again. Details in `docs/breaking.md` (0902).

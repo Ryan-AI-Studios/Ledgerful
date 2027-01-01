@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A Python class named through its module is followed (0904)
+
+In Python, `kit = lib.Kit()` then `kit.run()`, `lib.Kit().run()`, and a written type such as `lib.Kit` (also in quotes, `| None`, `Optional[..]`, `lib.Kit[T]`, and as a return type) now have `Kit.run` as their target when `lib` is a module that the file imports. Before, these had none.
+
+- A changed method can name more callers. `riskReasons`, the blast radius and the chosen tests can grow.
+- A call that had a target can have another one in two cases, both by the rules of a plain name. `kit: Base = lib.Kit()` now goes to `Kit.run`, not to `Base.run`. `kit: lib.Base = source.get()` now goes to `Base.run` of the written type, not to the class of the return type of `get`.
+- The next `ledgerful index --incremental` reads the Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A class behind its module".
+
 ### What a Python function returns is followed (0903)
 
 In Python, `coll = client.create_collection("a")` then `coll.add(..)` now has `Collection.add` as its target when `create_collection` is written `-> Collection`. Before, it had none. This holds for functions and methods of the project, also with `await`, `Self` and up to five calls in a row.

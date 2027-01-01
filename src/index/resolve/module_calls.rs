@@ -698,20 +698,30 @@ fn resolve_returned<'a>(
     if class == "Self" {
         return target_of(input, returned.object.as_deref()?);
     }
+    // `models.Kit`: the module by the names of the file of the function (0904).
+    let (file, class, through) = match class.rsplit_once('.') {
+        Some((module, class)) => {
+            let rows = search.row(function.file_id, &format!("{GIVEN_NAME}{module}"))?;
+            let file = search.one_module(function.file_id, module, rows, 0)?;
+            (file, class, true)
+        }
+        None => (function.file_id, class, false),
+    };
     search.written = true;
     search.object = true;
     search.climbs = MAX_ABOVE;
-    let Answer::One(target) = search.method_given(function.file_id, class, method, 0) else {
+    let Answer::One(target) = search.method_given(file, class, method, 0) else {
         return None;
     };
     let owner = target
         .qualified_name
         .rsplit_once('.')
         .map(|(owner, _)| owner);
-    let replaced = returned
-        .replaced
-        .iter()
-        .any(|name| name == class || Some(name.as_str()) == owner);
+    // The calling file can write such a class as `lib.Kit` too.
+    let replaced = returned.replaced.iter().any(|name| {
+        let last = name.rsplit('.').next().filter(|_| through);
+        name == class || last == Some(class) || Some(name.as_str()) == owner
+    });
     (!replaced).then_some(target)
 }
 

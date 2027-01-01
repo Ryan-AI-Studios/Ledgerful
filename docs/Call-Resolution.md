@@ -423,10 +423,11 @@ by them:
   that closes `self.name()` as a whole, as with `__getattribute__`
   ([below](#selfname-clsname-and-supername-in-python-0823));
 - a `Kit` that is a parameter or a local, or a Python class whose name the module binds again;
-- `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and in TypeScript and JavaScript
-  factories, unless the variable
-  [has a written type](#a-method-called-on-a-field-or-a-typed-name-0847). In Python a
-  function gives its class by [its return type](#a-method-called-on-what-a-function-returns-in-python-0903);
+- `new ns.Kit()`, `await new Kit()`, and in TypeScript and JavaScript factories, unless the
+  variable [has a written type](#a-method-called-on-a-field-or-a-typed-name-0847). In Python a
+  function gives its class by [its return type](#a-method-called-on-what-a-function-returns-in-python-0903),
+  and `kit = lib.Kit()` is the class
+  [behind its module](#a-class-behind-its-module-in-python-0904);
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
 
@@ -495,13 +496,14 @@ A construction (`new Kit()`, `Kit()`) says the class itself. In Python a call of
 starts with a lowercase letter is tried as a construction first, and the type is used when it
 gives no method.
 
-**Forms of a type.** A plain class name. In Python also as a string, `Kit | None`,
+**Forms of a type.** A plain class name, and in Python
+[one behind its module](#a-class-behind-its-module-in-python-0904), `lib.Kit`. In Python also as a string, `Kit | None`,
 `None | Kit` and `Optional[Kit]`
 (also `typing.Optional[Kit]`), with the name in quotes or not. In TypeScript also `Kit | null`
 and `Kit | undefined`. A class with arguments is that class: `Repo[User]` in Python and
 `Repo<User>` in TypeScript (0898). `list[Kit]` and `Partial<Kit>` are therefore a `list` and a
 `Partial`, not a `Kit`. Every other form gives nothing, such as `Kit | Other`,
-`typeof Kit` or a qualified name. A type parameter of the name hides the class, and so does a
+`typeof Kit` or, in TypeScript and JavaScript, a qualified name. A type parameter of the name hides the class, and so does a
 TypeScript `type` or `interface` of the name that is declared inside a block.
 
 **Where the name is looked up.** Where the type is written, or the object made. An import
@@ -610,7 +612,8 @@ to `f(..)` or `await f(..)`, and `f` is surely one function or method of the pro
 The object can itself come from such a call, up to five steps in a row.
 
 **The type** is the written return type of `f`, in the forms of
-[a written type](#a-method-called-on-a-field-or-a-typed-name-0847): a plain name, in quotes or
+[a written type](#a-method-called-on-a-field-or-a-typed-name-0847): a plain name or
+`models.Kit` ([behind its module](#a-class-behind-its-module-in-python-0904)), in quotes or
 not, `| None`, `Optional[..]` and `Kit[T]`. It means what it means in the file of `f`: a class
 that this file declares or imports, also under `if TYPE_CHECKING:`. `Self` (also `typing.Self`)
 is the class of the object or class that the method was called on, so `Below.load()` of an
@@ -618,8 +621,8 @@ inherited `load` gives `Below`.
 
 An `async def` gives its type only with `await`, and a plain `def` only without.
 
-**The order.** A construction `Kit()` says the class first, then the written type of the
-variable, then the return type. A call that had a target before keeps it.
+**The order.** A construction `Kit()` or `lib.Kit()` says the class first, then the written
+type of the variable, then the return type.
 
 **In doubt nothing is linked:**
 
@@ -629,7 +632,7 @@ variable, then the return type. A call that had a target before keeps it.
   `asynccontextmanager`, also with a module in front. **Limit:** every other decorator is taken
   to keep what is written;
 - the return type is a type parameter or a `TypeVar`, a name that the class body of the method
-  declares, a qualified name such as `models.Kit`, or any other form;
+  declares, a name with two or more dots such as `a.b.Kit`, or any other form;
 - `f` is a parameter or a local at the call, or the variable is bound in a way that the rules
   of [a variable](#a-method-called-on-a-variable-0845) take as unsure;
 - the calling file assigns the method on the variable (`coll.add = ..`) or on the name of
@@ -637,6 +640,51 @@ variable, then the return type. A call that had a target before keeps it.
 
 Not linked: `with f() as x`, `f().run()` in one expression, a loop over what a function returns,
 a field (`self.db = make()`), a function without a return type, and TypeScript and JavaScript.
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A class behind its module, in Python (0904)
+
+`obj = schemaobj.SchemaObjects(ctx)` then `obj.table()` is a call of `SchemaObjects.table`, when
+`schemaobj` is a module of the project. The rules are those of a plain name, and `lib.Kit`
+stands where `Kit` stands:
+
+- a variable `kit = lib.Kit(..)`, by the rules of
+  [a method called on a variable](#a-method-called-on-a-variable-0845), and `lib.Kit(..).run()`;
+- a written type on a parameter, a variable or a field, and as a return type: `lib.Kit`,
+  `"lib.Kit"`, `lib.Kit | None`, `Optional[lib.Kit]` and `lib.Kit[T]`;
+- a field that is given such an object, `self.db = lib.Kit()`.
+
+The method can be [from a class above](#a-method-from-a-class-above-an-imported-one-0898).
+
+**The module** is one that the file imports: `import lib`, `import a.b` (for `a.b.Kit`),
+`import a.b as lib` or `from a import lib`, also under `if TYPE_CHECKING:` for a written type.
+A package gives what its `__init__.py` passes on. A return type is read by the names of the
+file of the function, and there with one dot only: `models.Kit`, not `a.b.Kit`.
+
+**A function of a module**, `x = lib.make()`, looks the same as `x = lib.Kit()`. When the
+module has no class of the name, the function's
+[return type](#a-method-called-on-what-a-function-returns-in-python-0903) is asked.
+
+**The type of a variable and of a field.** For `kit: Base = lib.Kit()` the construction comes
+first, as with a plain name, so `kit.run()` is `Kit.run`. A field keeps its written type:
+`self.db: Base = lib.Kit()` is `Base`, as the module can be from outside the project
+(`self.lock: Lock = threading.Lock()`).
+
+**In doubt nothing is linked:**
+
+- `lib` is a parameter, a local, a class or an object, or the file also binds it to something
+  else, or has it under `global`, `nonlocal` or `del`;
+- `Outer.Inner`, and `from a import lib` where `a` has a class or a value `lib`;
+- a module from outside the project, such as `np.ndarray` or `typing.Any`;
+- the file assigns `lib.Kit`, `lib.Kit.run`, `Kit.run`, or `run` on the variable. As for
+  [`lib.Kit.run()`](#a-method-called-on-a-class-in-python-0850), any assignment of a name `Kit`
+  on an object other than `self` and `cls` counts;
+- `await lib.Kit()`.
+
+Not linked: a base class written with a dot, `x = lib.make().run()` in one expression, and
+TypeScript and JavaScript.
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
@@ -1968,7 +2016,8 @@ The following remain out of reach of a name+path heuristic:
 - Trait / interface dispatch that needs type inference on the receiver
 - The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845),
   [a class that Python code names](#a-method-called-on-a-class-in-python-0850),
-  [the written type of a field or name](#a-method-called-on-a-field-or-a-typed-name-0847)
+  [the written type of a field or name](#a-method-called-on-a-field-or-a-typed-name-0847),
+  [a Python class behind its module](#a-class-behind-its-module-in-python-0904)
   and [the return type of a Python function](#a-method-called-on-what-a-function-returns-in-python-0903):
   no inferred types
 - Multi-package root mapping for names of several parts (Cargo workspace

@@ -53,7 +53,8 @@
 //!
 //! A row [`GIVEN_RETURN`] with `make` or `Kit.create` holds the class that the
 //! return type of this function or method of Python names, with `await` and a
-//! tab before it for an `async def` (0903), see [`returns`].
+//! tab before it for an `async def` (0903), see [`returns`]. The name can have
+//! the module in front of the class, `models.Kit` (0904).
 //!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
