@@ -102,6 +102,9 @@ const MODELS: &str = "from dataclasses import dataclass\n\
      \x20   def __new__(cls):\n\
      \x20       return object.__new__(cls)\n\
      \n\
+     class Given:\n\
+     \x20   __new__ = make_one\n\
+     \n\
      class Meta(metaclass=type):\n\
      \x20   size = 1\n\
      \n\
@@ -121,7 +124,7 @@ const OTHERS: &str = "class Order:\n    pass\n\nclass Bad:\n    pass\n\nclass Lo
 const APP: &str = "import shop.models as models\n\
      from shop import Order as Renamed\n\
      from shop.models import (\n\
-     \x20   Above, Bad, Built, Loose, Meta, New, Order, Twice, Wrapped\n\
+     \x20   Above, Bad, Built, Given, Loose, Meta, New, Order, Twice, Wrapped\n\
      )\n\
      \n\
      FIRST = Order(1)\n\
@@ -155,7 +158,7 @@ const APP: &str = "import shop.models as models\n\
      \x20   return Built()\n\
      \n\
      def refused():\n\
-     \x20   return [Above(), New(), Meta(), Wrapped(), Twice()]\n\
+     \x20   return [Above(), New(), Given(), Meta(), Wrapped(), Twice()]\n\
      \n\
      def parameter(Order):\n\
      \x20   return Order(3)\n\
