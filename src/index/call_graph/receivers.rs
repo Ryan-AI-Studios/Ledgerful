@@ -1188,9 +1188,16 @@ fn or_else(first: Option<Made>, then: Option<Made>) -> Option<Made> {
 /// What stands inside brackets and `await`, and whether there was an `await`.
 fn behind(mut value: Node<'_>) -> Option<(Node<'_>, bool)> {
     let mut awaited = false;
-    while matches!(value.kind(), "parenthesized_expression" | "await") {
+    while matches!(
+        value.kind(),
+        "parenthesized_expression" | "await" | "named_expression"
+    ) {
         awaited |= value.kind() == "await";
-        value = *parts(value).first()?;
+        value = match value.kind() {
+            // `(kit := make())` is what `make` gives (0908).
+            "named_expression" => value.child_by_field_name("value")?,
+            _ => *parts(value).first()?,
+        };
     }
     Some((value, awaited))
 }

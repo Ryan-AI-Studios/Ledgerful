@@ -157,6 +157,10 @@ def brackets():
     (Search().rank(1)).where(2)
 
 
+def named():
+    (s := make()).where(1)
+
+
 def lines():
     (Search()
         .rank(1)
@@ -249,6 +253,7 @@ def literals():
     {1: 2}.where(1)
     {1}.where(1)
     (1,).where(1)
+    (-1).where(1)
     [x for x in ()].where(1)
     (x for x in ()).where(1)
 
@@ -259,6 +264,8 @@ def unknown_classes(kit):
     Search[int]().where(1)
     kit.__class__().where(1)
     (yield kit).where(1)
+    if (found := pypika.make(kit)).where(1):
+        (made := untyped()).where(1)
 "#;
 
 /// Objects that are no call and no literal keep the rule of the name.
@@ -292,6 +299,7 @@ const LINKS: &[&str] = &[
     "held_row -> lib.py:Search.where",
     "lines -> lib.py:Search.rank",
     "lines -> lib.py:Search.where",
+    "named -> lib.py:Search.where",
     "returned -> lib.py:Search.rank",
     "returned -> lib.py:Search.where",
     "returned_through_module -> lib.py:Search.where",
