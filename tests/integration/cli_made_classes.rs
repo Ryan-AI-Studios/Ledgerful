@@ -233,8 +233,7 @@ fn a_call_on_an_object_of_python_is_never_a_plain_function__slow() {
     assert_eq!(
         links(&root),
         [
-            // The only method of the name, as before.
-            "app.py:method -> app.py:Value.only",
+            // Nothing says what `make()` gives, so `only` is not linked (0908).
             "app.py:own -> app.py:Value",
             "app.py:plain -> app.py:size",
             "app.py:plain -> lib.py:brought",

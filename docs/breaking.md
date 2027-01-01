@@ -18,6 +18,17 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A Python method called on a call or a literal goes by its class only (0908)
+
+In Python, a row of calls such as `Search().rank(1).where(2)` or `self.querybuilder().from_(t)` is now followed call by call, through constructions and written return types. A method called on a call, a construction or a literal is no longer linked to the only method of the project with the name.
+
+- **Links can go away.** The old link was a guess by the name, and was wrong where the object came from outside the project, such as `Query().where(1)` of a package. A true link is gone too where the code does not say the class: a function without a return type, `cls()`, `type(self)()`, a decorated class, a row that starts at `super()`. Such a method can have fewer callers, and smaller `riskReasons`, blast radius and chosen tests.
+- `dead-code` can list a Python method that only such a link kept in use.
+- A row that is followed can add callers, and replaces `AMBIGUOUS` or `UNRESOLVED` rows.
+- The next `ledgerful index --incremental` reads the script and Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A row of calls in Python".
+
 ### Python classes with several bases ask all of them in Python's order (0906)
 
 In Python, `self.name()` and `cls.name()` in a method, and a call on an object of a class or on the class, now find a method through all bases in the order that Python computes (C3), also imported ones and those above them, and through a base written as `lib.Base`. Before, only the first of several bases was asked, and a base with a dot not at all.

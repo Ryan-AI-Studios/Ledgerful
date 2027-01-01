@@ -5,8 +5,8 @@
 //! local, a class or a later assignment, is no module.
 
 use super::types::{
-    CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, LOADED_CALL, OWN_EVIDENCE, ThisMark,
-    VALUE_EVIDENCE, constructed, init_mark, made_mark, order_mark, this_mark,
+    CallEdge, CallKind, EXPRESSION_EVIDENCE, ITSELF_EVIDENCE, InitMark, LOADED_CALL, OWN_EVIDENCE,
+    ThisMark, VALUE_EVIDENCE, constructed, init_mark, made_mark, order_mark, this_mark,
 };
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{
@@ -96,10 +96,12 @@ enum Source {
     Returned,
 }
 
-/// A call of Python whose value a variable is given (0903).
+/// A call of Python whose value a variable is given (0903), or that is the
+/// object of another call (0908).
 #[derive(Debug, Clone, Copy)]
 struct Call<'c> {
-    /// `make`, `lib.make`, `self.db.open` or `Kit().create`.
+    /// `make`, `lib.make`, `self.db.open` or `Kit().create`: the text of what
+    /// is called.
     callee: &'c str,
     /// Where the call starts and ends.
     span: (usize, usize),
@@ -130,9 +132,10 @@ struct Construction<'c> {
 struct Objects<'c> {
     /// By scope and variable, all that say a class, in their order (0905).
     variables: HashMap<(usize, &'c str), Vec<Construction<'c>>>,
-    /// `Class(..).name(..)` of Python, by where the outer call starts and ends:
-    /// the class, also as `lib.Class`, and where the object is made.
-    calls: HashMap<(usize, usize), (&'c str, usize)>,
+    /// `x().name(..)` of Python, by where the outer call starts and ends: the
+    /// call that is the object, such as `Class(..)`. A row of calls is followed
+    /// through these (0908).
+    calls: HashMap<(usize, usize), Call<'c>>,
     /// `object.name = ..` anywhere in the file.
     patched: HashSet<(&'c str, &'c str)>,
     /// A script's `Object.prototype.name = ..`.
@@ -343,8 +346,10 @@ impl<'c> Receivers<'c> {
         has_method: impl FnOnce(&str) -> bool,
     ) -> Option<Made> {
         let text = call.evidence.strip_prefix("method_call:")?;
-        // The text of the call ends before a mark of `self.name()` (0906).
+        // The text of the call ends before a mark of `self.name()` (0906) or of
+        // a call on an expression (0908).
         let text = order_mark(text).map_or(text, |(text, _)| text);
+        let text = text.strip_suffix(EXPRESSION_EVIDENCE).unwrap_or(text);
         if this_mark(&call.evidence).is_some()
             || init_mark(&call.evidence).is_some()
             || constructed(&call.evidence).is_some()
@@ -409,9 +414,8 @@ impl<'c> Receivers<'c> {
                     self.on_variable(scopes, variable, at, method)
                 }
                 (None, None) if python && bare => {
-                    let &(class, made_at) = scopes.objects.calls.get(&span)?;
-                    let found = scopes.class_at(class, made_at)?;
-                    self.method_on(scopes, class, found, made_at, method)
+                    let &object = scopes.objects.calls.get(&span)?;
+                    self.on_object(scopes, object, method, 0)
                 }
                 (None, _) if python => self.on_class(scopes, callee, at, method),
                 (None, _) => None,
@@ -521,6 +525,24 @@ impl<'c> Receivers<'c> {
         self.method_on(scopes, call.callee, found, at, method)
     }
 
+    /// The call of `method` on what the call `object` gives, which stands in
+    /// front of it: the class that it makes, else its return type (0908).
+    fn on_object(
+        &self,
+        scopes: &Scopes<'c>,
+        object: Call<'c>,
+        method: &str,
+        steps: usize,
+    ) -> Option<Made> {
+        let named = fields::identifier(object.callee) || fields::dotted(object.callee);
+        let made = (!object.awaited && named).then_some(object.span.0);
+        let made = made.and_then(|at| {
+            let found = scopes.class_at(object.callee, at)?;
+            self.method_on(scopes, object.callee, found, at, method)
+        });
+        or_else(made, self.on_returned(scopes, object, method, steps))
+    }
+
     /// The call of `method` on what `call` returns (0903): how the calling file
     /// names the function. Its return type is read where it is declared.
     fn on_returned(
@@ -534,11 +556,16 @@ impl<'c> Receivers<'c> {
             return None;
         }
         let at = call.span.0;
+        // A line break can stand before or after the dot.
         let (path, name) = match call.callee.rsplit_once('.') {
-            Some((path, name)) => (Some(path), name),
+            Some((path, name)) => (Some(path.trim_end()), name.trim_start()),
             None => (None, call.callee),
         };
+        // `a().b` is no module and no function, only a method of what `a()`
+        // gives (0908). Its long text is not looked up either.
+        let on_call = scopes.objects.calls.contains_key(&call.span);
         let function = match path {
+            _ if on_call => None,
             None => scopes.function_at(name, at).map(|from| (from, false)),
             // `lib.make()` of a module.
             Some(path) => {
@@ -602,10 +629,9 @@ impl<'c> Receivers<'c> {
         steps: usize,
     ) -> Option<Made> {
         let at = call.span.0;
-        // `Kit().create()`.
-        if let Some(&(class, made_at)) = scopes.objects.calls.get(&call.span) {
-            let found = scopes.class_at(class, made_at)?;
-            return self.method_on(scopes, class, found, made_at, method);
+        // `Kit().create()` and `a().b().c()`.
+        if let Some(&object) = scopes.objects.calls.get(&call.span) {
+            return self.on_object(scopes, object, method, steps);
         }
         if let Some(field) = path.strip_prefix("self.").filter(|f| !f.contains('.')) {
             return self.on_self_field(scopes, at, field, method);
@@ -1159,14 +1185,21 @@ fn or_else(first: Option<Made>, then: Option<Made>) -> Option<Made> {
     Some(first)
 }
 
-/// The call that the value of an assignment of Python is, also with `await`
-/// (0903). Its callee is made of names only, or it is `Kit().create`.
-fn call_of<'c>(mut value: Node, content: &'c str) -> Option<Call<'c>> {
+/// What stands inside brackets and `await`, and whether there was an `await`.
+fn behind(mut value: Node<'_>) -> Option<(Node<'_>, bool)> {
     let mut awaited = false;
     while matches!(value.kind(), "parenthesized_expression" | "await") {
         awaited |= value.kind() == "await";
         value = *parts(value).first()?;
     }
+    Some((value, awaited))
+}
+
+/// The call that the value of an assignment of Python is, also with `await`
+/// (0903). Its callee is made of names only, or it is a method of a call, as
+/// `Kit().create` and `a().b().c` (0908).
+fn call_of<'c>(value: Node, content: &'c str) -> Option<Call<'c>> {
+    let (value, awaited) = behind(value)?;
     if value.kind() != "call" {
         return None;
     }
@@ -1175,30 +1208,16 @@ fn call_of<'c>(mut value: Node, content: &'c str) -> Option<Call<'c>> {
     let names = callee
         .split('.')
         .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
-    let constructed = function.kind() == "attribute"
+    let on_call = function.kind() == "attribute"
         && function
             .child_by_field_name("object")
-            .is_some_and(|object| {
-                object.kind() == "call"
-                    && object
-                        .child_by_field_name("function")
-                        .is_some_and(|class| class_name(class, content).is_some())
-            });
-    ((names && callee != "super") || constructed).then_some(Call {
+            .and_then(behind)
+            .is_some_and(|(object, _)| object.kind() == "call");
+    ((names && callee != "super") || on_call).then_some(Call {
         callee,
         span: (value.start_byte(), value.end_byte()),
         awaited,
     })
-}
-
-/// `Kit` or `lib.Kit` as what a call of Python calls.
-fn class_name<'c>(function: Node, content: &'c str) -> Option<&'c str> {
-    let name = text(function, content);
-    match function.kind() {
-        "identifier" => Some(name),
-        "attribute" => fields::dotted(name).then_some(name),
-        _ => None,
-    }
 }
 
 fn text<'c>(node: Node, content: &'c str) -> &'c str {
@@ -1494,7 +1513,7 @@ fn walk_python(walk: &mut Walk<'_>, root: Node) {
                     patched_python(walk, left);
                 }
             }
-            "call" => constructed_call(walk, node),
+            "call" => call_on_call(walk, node),
             "delete_statement" => {
                 for target in parts(node) {
                     let mut names = Vec::new();
@@ -1695,9 +1714,10 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
     walk.objects.keep(scope, text(left, content), made);
 }
 
-/// `Class(..).name(..)`, also with the object in brackets (0845) and with the
-/// module in front of the class (0904).
-fn constructed_call(walk: &mut Walk<'_>, node: Node) {
+/// `x(..).name(..)`, also with the object in brackets or behind `await`:
+/// `Class(..)` (0845), with the module in front of the class (0904), and any
+/// other call (0908). Not `super()`.
+fn call_on_call(walk: &mut Walk<'_>, node: Node) {
     let content = walk.content;
     let Some(callee) = node.child_by_field_name("function") else {
         return;
@@ -1705,22 +1725,22 @@ fn constructed_call(walk: &mut Walk<'_>, node: Node) {
     if callee.kind() != "attribute" {
         return;
     }
-    let Some(mut object) = callee.child_by_field_name("object") else {
+    let Some((object, awaited)) = callee.child_by_field_name("object").and_then(behind) else {
         return;
     };
-    while object.kind() == "parenthesized_expression"
-        && let Some(inner) = parts(object).first().copied()
-    {
-        object = inner;
-    }
+    // `handlers[0]()` and `type(x)()` say no name to follow.
     if object.kind() == "call"
         && let Some(function) = object.child_by_field_name("function")
-        && let Some(class) = class_name(function, content)
-        && class != "super"
+        && matches!(function.kind(), "identifier" | "attribute")
+        && text(function, content) != "super"
     {
         walk.objects.calls.insert(
             (node.start_byte(), node.end_byte()),
-            (class, object.start_byte()),
+            Call {
+                callee: text(function, content),
+                span: (object.start_byte(), object.end_byte()),
+                awaited,
+            },
         );
     }
 }
@@ -2139,6 +2159,38 @@ mod tests {
         // Their order says nothing.
         modules.sort_unstable();
         modules
+    }
+
+    /// For each call of `run` of `content`, in the order of the file, whether
+    /// something says the class of its object, by the evidence of the extractor.
+    fn known(content: &str) -> Vec<bool> {
+        let receivers = Receivers::new("a.py", content);
+        let mut calls = crate::index::languages::extract_calls(Path::new("a.py"), content, &[])
+            .unwrap_or_default();
+        calls.retain(|call| call.callee_name == "run");
+        calls.sort_by_key(|call| (call.at, call.evidence.len()));
+        calls
+            .iter()
+            .map(|call| receivers.made(call, |_| true).is_some())
+            .collect()
+    }
+
+    #[test]
+    fn a_row_of_calls_of_python_is_followed_five_steps() {
+        // Without the limit each part would ask all before it twice.
+        let content = format!("from kit import Kit\nKit(){}\n", ".run()".repeat(100));
+        let known = known(&content);
+        assert_eq!(known.len(), 100);
+        assert_eq!(known.iter().filter(|known| **known).count(), 6);
+        assert!(known[..6].iter().all(|known| *known), "{known:?}");
+    }
+
+    #[test]
+    fn a_row_of_calls_on_an_unknown_name_says_no_class() {
+        let content = format!("def f(q):\n    q{}\n", ".run()".repeat(100));
+        let known = known(&content);
+        // The first is a call on the name `q`, which has no class either.
+        assert_eq!(known, vec![false; 99]);
     }
 
     #[test]

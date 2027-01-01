@@ -427,6 +427,8 @@ fn python_calls_on_a_class_behind_a_module_are_linked__slow() {
     let mut expected = to(
         "shop/models.py:Kit.run",
         &[
+            // By the return type of `make` (0908).
+            "a_function_in_place",
             "InBody.use",
             "Made.use",
             "Taken.use",

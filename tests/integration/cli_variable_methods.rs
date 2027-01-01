@@ -594,11 +594,11 @@ def chained():
     );
 }
 
-/// The class is not sure, so `Odd().run()` keeps the answer by the name alone
-/// and the variable has none.
+/// The class is not sure, so neither `Odd().run()` (0908) nor the variable
+/// has a target.
 #[test]
 #[allow(non_snake_case)]
-fn a_python_construction_of_an_unsure_class_keeps_its_answer__slow() {
+fn a_python_construction_of_an_unsure_class_has_no_target__slow() {
     let app = r#"@register
 class Odd:
     def run(self):
@@ -614,7 +614,7 @@ def held():
     item.run()
 "#;
     let (_tmp, root) = project(&[("app.py", app)]);
-    assert_eq!(links(&root), ["app.py:chained -> app.py:Odd.run"]);
+    assert_eq!(links(&root), Vec::<String>::new());
 }
 
 #[test]

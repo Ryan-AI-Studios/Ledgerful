@@ -33,9 +33,9 @@ use super::receivers::Receivers;
 use super::sight::Sight;
 use super::state;
 use super::types::{
-    ABOVE_EVIDENCE, CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
-    ResolutionStatus, VALUE_EVIDENCE, constructed, init_mark, order_mark, stored_evidence,
-    this_mark,
+    ABOVE_EVIDENCE, CallEdge, CallGraphStats, CallKind, EXPRESSION_EVIDENCE, ITSELF_EVIDENCE,
+    LOADED_CALL, OWN_EVIDENCE, ResolutionStatus, VALUE_EVIDENCE, constructed, init_mark,
+    order_mark, stored_evidence, this_mark,
 };
 
 /// The columns of a `project_symbols` row that the edges of its file need.
@@ -527,7 +527,7 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
 /// The target of a call. A construction that has none as it is written goes to
 /// the constructor of its class (0822). `super(..)` and `super().__init__()`
 /// with a mark go only there. `self.name()` and `super().name()` of Python go
-/// only where their mark says (0823).
+/// only where their mark says (0823), and `x().name()` only by the class (0908).
 fn resolve_by_evidence(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
     let constructor = || resolve_constructor(&input, &call.evidence);
     if init_mark(&call.evidence).is_some()
@@ -535,7 +535,9 @@ fn resolve_by_evidence(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResul
     {
         return constructor().unwrap_or_else(|| unlinked_call(&call.callee_name));
     }
-    if call.evidence.ends_with(ABOVE_EVIDENCE) {
+    // Nor is a call on a call or a literal of Python (0908): `made` has been
+    // asked for its class before.
+    if call.evidence.ends_with(ABOVE_EVIDENCE) || call.evidence.ends_with(EXPRESSION_EVIDENCE) {
         return unlinked_call(&call.callee_name);
     }
     // `self.Kit()` without a method is no construction of an imported `Kit`.
