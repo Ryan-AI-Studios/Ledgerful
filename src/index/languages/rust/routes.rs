@@ -1,4 +1,5 @@
 use super::route_mounts::Mounts;
+use crate::index::route_prefixes::AXUM_MARKS;
 use crate::index::routes::{ExtractedRoute, FileRoutes};
 use crate::index::symbols::Symbol;
 use crate::index::syntax_tree::Surroundings;
@@ -52,7 +53,7 @@ pub fn extract_file_routes(content: &str, _symbols: &[Symbol]) -> Result<FileRou
                 if route.framework == "Axum" {
                     route.is_dynamic |= prefix
                         .as_deref()
-                        .is_some_and(|prefix| prefix.contains([':', '*', '{']));
+                        .is_some_and(|prefix| prefix.contains(AXUM_MARKS));
                     route.router = router.map(str::to_string);
                 }
                 route.mount_prefix = prefix;
@@ -662,7 +663,7 @@ fn extract_axum_route<'t>(
                 framework: row.framework.to_string(),
                 route_source: route_source.to_string(),
                 mount_prefix: None,
-                is_dynamic: path.contains([':', '*', '{']),
+                is_dynamic: path.contains(AXUM_MARKS),
                 route_confidence: 0.9,
                 evidence: format!("{}({}){}", row.label, path, row.suffix),
                 auth_requirements: auth_reqs,
@@ -1430,6 +1431,34 @@ mod routes_unwrap_tests {
                  Router::new().nest(\"/a\", handlers::router())\n }\n}\n"
             ),
             ["- self::handlers::router ?"]
+        );
+    }
+
+    #[test]
+    fn a_mount_only_for_tests_counts_for_nothing() {
+        for only in [
+            "#[cfg(test)]\nfn test_app() -> Router { Router::new().nest(\"/t\", handlers::router()) }",
+            "/// Docs.\n#[cfg( test )]\n#[allow(dead_code)]\n// Why.\nfn t() -> Router { Router::new().merge(handlers::router()) }",
+            "#[cfg(test)]\nimpl App { fn t() -> Router { Router::new().nest(\"/t\", handlers::router()) } }",
+            "#[cfg(test)]\nmod t { fn t() -> Router { Router::new().nest(\"/t\", crate::handlers::router()) } }",
+            "fn other() {\n    #[cfg(test)]\n    let _t: Router = Router::new().nest(\"/t\", handlers::router());\n}",
+        ] {
+            let content = format!(
+                "mod handlers;\nfn app() -> Router {{ Router::new().nest(\"/a\", handlers::router()) }}\n{only}\n"
+            );
+            assert_eq!(
+                mounts(&content),
+                ["app self::handlers::router /a"],
+                "{only}"
+            );
+        }
+        // Code without the tests is the program.
+        assert_eq!(
+            mounts(
+                "mod handlers;\n#[cfg(not(test))]\nfn app() -> Router {\n\
+                 Router::new().nest(\"/a\", handlers::router())\n}\n"
+            ),
+            ["app self::handlers::router /a"]
         );
     }
 

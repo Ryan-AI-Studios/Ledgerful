@@ -216,6 +216,10 @@ struct Route {
     is_dynamic: bool,
 }
 
+/// What a path of Axum with a dynamic part has: `{id}`, and `:id` and `*rest` of
+/// older versions.
+pub(crate) const AXUM_MARKS: [char; 3] = [':', '*', '{'];
+
 /// Writes `mount_prefix` and `is_dynamic` of the routes of the frameworks that
 /// have mounts across files, where they differ. Call it inside the transaction
 /// that wrote or deleted routes or mounts.
@@ -262,6 +266,7 @@ pub(crate) fn compose(conn: &Connection) -> Result<()> {
         let marks: &[char] = match route.framework.as_str() {
             "flask" => &['<'],
             "fastapi" => &['{'],
+            "Axum" => &AXUM_MARKS,
             _ => &[':', '*'],
         };
         let style = match route.framework.as_str() {

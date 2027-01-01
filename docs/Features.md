@@ -131,12 +131,13 @@ Within one file the mount prefix is set as follows: a router in a `let` variable
 
 A mount of a router of another file is followed (0896), as in `.nest("/x", api::router())`:
 
-- **The router** is what a free function at the top of its file returns, when nothing in that file calls the function and it is no test. Without these, its routes show only the prefix of their own file.
+- **The router** is what a free function at the top of its file returns, when no plain call in that file names the function and it is no test. Without these, its routes show only the prefix of their own file.
 - **The call** is a path from `crate`, `self` or `super`, a path that starts with a `mod` of the file (not one with `#[path]`), or a name that a `use` of such a path brings in, also with `as`. The arguments of the call do not matter. The value reaches `nest` or `merge`, or a function returns it whose return type names `Router`.
 - **The module** of the path must be one indexed file, by the layout that Cargo uses. Mounts through several files add up.
-- A route gets no prefix from other files when two mounts give different prefixes (`merge` gives an empty one), when a place before the router is no string or goes through a call that may change the router (`wrap(api::router())`), when the mount stands in a method, or when the mounts form a circle. It then keeps the prefix of its own file. A mount in test code counts for nothing.
+- A route gets no prefix from other files when two mounts give different prefixes (`merge` gives an empty one), when a place before the router is no string or goes through a call that may change the router (`wrap(api::router())`), when it is mounted with `nest_service`, when the mount stands in a method or in a function of an inline module, or when the mounts form a circle. It then keeps the prefix of its own file. A mount in test code counts for nothing: in a test file, in a test function, and below a `#[cfg(test)]`.
+- A mount in a function at the top of a file counts also when nothing calls that function or a feature leaves it out. So a router that only such a function mounts shows a prefix that the program does not serve.
 
-A mount is not seen through the name of a crate (`my_app::api::router()` from `main.rs`), a glob import, a re-export, a path inside an inline module other than one from `crate`, a method or a macro. When a router is mounted in one of these ways and also in a way that is read, the route shows the one that is read.
+A mount is not seen through the name of a crate (`my_app::api::router()` from `main.rs`), a glob import, a re-export, a path inside an inline module, a method or a macro. When a router is mounted in one of these ways and also in a way that is read, the route shows the one that is read.
 
 Other forms are not read, and their routes are missing or have no prefix. Examples: `merge` of method routers, a method router in a variable, a path in a constant or `format!`, a renamed import (`get as g`), `MethodFilter` expressions, `CONNECT`, a router from `let (a, b) = ..`, and macros that register routes.
 
