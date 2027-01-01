@@ -1,5 +1,5 @@
 use crate::index::call_facts::{pattern_names, string_of, unwrapped};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
 /// Whether a node of this kind is a function, with a body of its own.
@@ -525,6 +525,112 @@ pub(crate) fn script_methods<'c>(root: Node, content: &'c str) -> ScriptMethods<
     }
     found.own = found.own_names.values().map(|(own, _)| *own).collect();
     found
+}
+
+/// What a script writes to `X.prototype` outside functions, classes and
+/// namespaces, by `X`: the names (0900). `None` when any name can be among
+/// them, as after `X.prototype = ..` or `Object.assign(X.prototype, ..)`.
+pub(crate) type PrototypeWrites<'c> = BTreeMap<&'c str, Option<BTreeSet<&'c str>>>;
+
+pub(crate) fn prototype_writes<'c>(root: Node, content: &'c str) -> PrototypeWrites<'c> {
+    let mut found = PrototypeWrites::new();
+    if !content.contains("prototype") {
+        return found;
+    }
+    // `const p = X.prototype`, and the writes to a plain name, which can be one.
+    let mut aliases: HashMap<&'c str, &'c str> = HashMap::new();
+    let mut by_name: Vec<(&'c str, Option<&'c str>)> = Vec::new();
+    let mut nodes = vec![root];
+    while let Some(node) = nodes.pop() {
+        let kind = node.kind();
+        if is_function(kind) || matches!(kind, "class_body" | "internal_module" | "module") {
+            continue;
+        }
+        match kind {
+            "variable_declarator" => {
+                if let Some(name) = node.child_by_field_name("name")
+                    && let Some(value) = node.child_by_field_name("value")
+                    && let Some(owner) = prototype_of(value, content)
+                {
+                    aliases.insert(text_of(name, content), owner);
+                }
+            }
+            "assignment_expression" | "augmented_assignment_expression" => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    let left = unwrapped(left);
+                    let name = match left.kind() {
+                        "member_expression" => field_text(left, "property", content),
+                        "subscript_expression" => left
+                            .child_by_field_name("index")
+                            .and_then(|index| string_of(index, content)),
+                        _ => None,
+                    };
+                    let object = left
+                        .child_by_field_name("object")
+                        .filter(|_| {
+                            matches!(left.kind(), "member_expression" | "subscript_expression")
+                        })
+                        .map(unwrapped);
+                    if let Some(object) = object {
+                        if let Some(owner) = prototype_of(object, content) {
+                            prototype_write(&mut found, owner, name);
+                        } else if object.kind() == "identifier" {
+                            let object = text_of(object, content);
+                            if name == Some("prototype") {
+                                prototype_write(&mut found, object, None);
+                            } else {
+                                by_name.push((object, name));
+                            }
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                let called = field_text(node, "function", content).unwrap_or_default();
+                let arguments = node
+                    .child_by_field_name("arguments")
+                    .filter(|_| {
+                        matches!(
+                            called,
+                            "Object.assign" | "Object.defineProperty" | "Object.defineProperties"
+                        )
+                    })
+                    .map(named_parts)
+                    .unwrap_or_default();
+                if let Some(&first) = arguments.first() {
+                    let name = arguments
+                        .get(1)
+                        .filter(|_| called == "Object.defineProperty")
+                        .and_then(|&name| string_of(name, content));
+                    let first = unwrapped(first);
+                    if let Some(owner) = prototype_of(first, content) {
+                        prototype_write(&mut found, owner, name);
+                    } else if first.kind() == "identifier" {
+                        by_name.push((text_of(first, content), name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        nodes.extend(named_parts(node));
+    }
+    for (object, name) in by_name {
+        if let Some(&owner) = aliases.get(object) {
+            prototype_write(&mut found, owner, name);
+        }
+    }
+    found
+}
+
+fn prototype_write<'c>(found: &mut PrototypeWrites<'c>, owner: &'c str, name: Option<&'c str>) {
+    let names = found.entry(owner).or_insert_with(|| Some(BTreeSet::new()));
+    match (name, names) {
+        (Some(name), Some(names)) => {
+            names.insert(name);
+        }
+        (None, names) => *names = None,
+        (Some(_), None) => {}
+    }
 }
 
 /// `X.name = Y` of a script (0846): `X` a function or a class of the file, and

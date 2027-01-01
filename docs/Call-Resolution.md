@@ -364,6 +364,8 @@ Without such a name, and in Python without a sure class and method of `Kit().nam
 below), the only method of the project with the name is meant: `expression.name()` goes to
 the only method `name`, `X.name()` to the only `X.name`. A Python
 [call on a class](#a-method-called-on-a-class-in-python-0850) that is sure goes to that class.
+`new Kit().name()` goes to no other method when `Kit` extends a class and has a field `name` or
+writes `name` to its prototype (0900).
 Not when `name` is one that arrays,
 strings, maps, promises or other built-ins have too, such as `push`, `get`, `join` or `then`
 (the list is in `src/index/std_methods.rs`): `parts.map(..).join()` is no call of a method
@@ -427,7 +429,9 @@ by them:
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
 
-Not seen: `setattr`, `Object.assign`, `Object.defineProperty`, `Kit.prototype['run'] = ..`,
+Not seen: `setattr`, `Object.assign`, `Object.defineProperty`, `Kit.prototype['run'] = ..`
+(for a method that the class itself has; for one from above see
+[A method from a class above an imported one](#a-method-from-a-class-above-an-imported-one-0898)),
 a Python `type Kit = ..` alias, a `__new__` that returns another object, a prototype method
 of an imported class that another file replaces, or that the calling file replaces through
 an alias, and a Python class whose own file binds its name again by `:=` or `except .. as`,
@@ -607,7 +611,21 @@ The search ends without a link at
   `constructor(private run: F)`;
 - a base from outside the project, one behind `from a import *`, one written with a dot
   (`lib.Base`) or as a call (`mix(A)`), and a class name that its file binds twice;
-- a private name (`__run`, `#run`).
+- a private name (`__run`, `#run`);
+- a script class whose prototype the file writes the name to (0900).
+
+**A name written on the prototype** (0900). In TypeScript and JavaScript, outside any function,
+class body and namespace, `Kit.prototype.run = other`, `(Kit.prototype as any).run = other`,
+`Kit.prototype['run'] = ..`, the same through `const p = Kit.prototype`, and
+`Object.defineProperty(Kit.prototype, 'run', ..)` take the name `run` for `Kit`, as a field
+does: the classes above `Kit` are not asked for it. `Kit.prototype = ..`,
+`Object.assign(Kit.prototype, ..)`, `Object.defineProperties(Kit.prototype, ..)` and a
+`Kit.prototype[key] = ..` with a name that the text does not give do so for every name. Which
+names these are is not known, so a call can still go to the only method of the name in the
+project. This
+holds for `new Kit().run()` in any file and for `this.run()` in the class. A `Kit.run` that the
+index has, as after `Kit.prototype.run = function () {}`, keeps its calls. Only the file that
+declares the class is read for this.
 
 A constructor is not looked up this way, and neither are an `interface` that extends another one
 and `Kit.create()` of a script.
@@ -644,6 +662,31 @@ with a class, `const Header = class {}`. In the file of `Card` itself a call of
 `Card.Header` stays unlinked when any function of that file declares or assigns the name
 `Card` again; other files keep their link.
 
+### A function of a namespace (0900)
+
+In TypeScript `errors.make()` is a call of the function that the namespace `errors` exports as
+`make`: `export function make` or `export const make = () => ..`. `errors` can be a namespace
+of the calling file, or one that it imports, also through files that pass it on. No symbol is
+made for `errors.make`: `make` has more callers.
+
+**Never a guess.** All of this has to hold:
+
+- `namespace errors` is written once in its file, directly in it;
+- that file declares no class, function, enum or variable `errors`, imports no value of that
+  name and assigns nothing to it;
+- the namespace declares `make` once, and the file declares no other function `make`, as the
+  index has one entry for all functions of one name in a file;
+- the file assigns nothing to `errors.make`, the namespace assigns nothing to `make`, and
+  there is no `Object.assign(errors, ..)`, `Object.defineProperty(errors, ..)` or
+  `errors[key] = ..` with a name that the text does not give.
+
+Not read: a nested namespace and `namespace a.b`, `declare namespace`, `export import`,
+`export let` and `export var`, and a namespace that is merged with a class, function or enum.
+
+In the file of the namespace, `errors.make()` is linked when no other rule gives it a target and
+the name `errors` there means the namespace. A handed-over `list.map(errors.make)` is linked
+only in a file that imports `errors`.
+
 ### `this.name()` and `super.name()` (0816)
 
 In TypeScript and JavaScript `this.name(..)` and `this.#name(..)` go to the method `name` of
@@ -656,7 +699,10 @@ holds a function is a method here. A getter, a setter, overloads, and a static a
 method of one name share one entry in the index, and the link goes to that.
 
 When the class has no such method, the class that it `extends` is asked, and so on for at most
-five classes. `super.name()` starts there. This works for a plain name after `extends` that
+five classes. `super.name()` starts there. A script name that the file writes to the prototype
+of the class stops `this.name()` there, see
+[A method from a class above an imported one](#a-method-from-a-class-above-an-imported-one-0898).
+This works for a plain name after `extends` that
 
 - the file declares as a class, or
 - an import or a `require` gives, followed as [a method of a class](#a-method-of-a-class-0818).
@@ -1166,7 +1212,9 @@ when the name in front is that module where it stands. These bind a module:
   `pkg.lib.work()`; `from pkg import lib` and `from . import lib as rel` when `lib` is a
   module;
 - scripts: `import * as ns from './m'`, `import ns = require('./m')` and
-  `const ns = require('./m')`.
+  `const ns = require('./m')`; and a name that a file gives out with
+  `export * as ns from './m'` (0900), so `import { ns } from './barrel'` is that module.
+  `export type * as ns` gives nothing.
 
 The function can be declared in the module or taken by it from elsewhere: a Python
 `from` import, `f = m.f` or star import, `export .. from`, `export * from`,
@@ -1192,8 +1240,8 @@ that starts with `@/`, `~/` or `#/`.
 Not followed, so the call stays as without this section:
 
 - a class through a module (`lib.K()`), and methods of values (`k.meth()`);
-- `import ns from './m'`, `import { ns } from './m'`, `require('./m').sub` as a module,
-  and packages;
+- `import ns from './m'` and `import { ns } from './m'` when `m` does not give that name as a
+  module, `require('./m').sub` as a module, and packages;
 - `__all__`, `__getattr__`, `sys.path` changes and what is bound at run time;
 - a function that a module assigns inside a function;
 - a `tsconfig` alias of another form.

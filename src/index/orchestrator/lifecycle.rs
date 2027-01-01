@@ -1279,7 +1279,7 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// the mounts of routers of other files (0889), and with the classes above each
 /// class (0898).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "20";
+const SCRIPT_FACTS: &str = "21";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

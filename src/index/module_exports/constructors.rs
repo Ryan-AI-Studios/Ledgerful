@@ -10,7 +10,7 @@ use crate::index::call_facts::pattern_names;
 use crate::index::languages::python::{
     as_names, capture_names, imported_names, parameter_names, target_names,
 };
-use crate::index::languages::typescript::{function_value, script_methods};
+use crate::index::languages::typescript::{function_value, prototype_writes, script_methods};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -320,7 +320,8 @@ struct Members<'c> {
 pub(super) struct Based<'c> {
     pub(super) name: &'c str,
     pub(super) base: &'c str,
-    /// The names that the class declares for itself or its objects.
+    /// The names that the class declares for itself or its objects, and those
+    /// written to its prototype (0900).
     pub(super) holds: BTreeSet<&'c str>,
 }
 
@@ -331,6 +332,7 @@ pub(super) fn script_bases<'c>(root: Node, content: &'c str) -> Vec<Based<'c>> {
     if !content.contains("extends") {
         return found;
     }
+    let mut written = prototype_writes(root, content);
     for statement in parts(root) {
         let class = match statement.kind() {
             "export_statement" => statement.child_by_field_name("declaration"),
@@ -358,7 +360,12 @@ pub(super) fn script_bases<'c>(root: Node, content: &'c str) -> Vec<Based<'c>> {
         ) else {
             continue;
         };
-        let mut holds = BTreeSet::new();
+        // With any name on the prototype, nothing above the class is sure.
+        let mut holds = match written.remove(text(name, content)) {
+            Some(Some(names)) => names,
+            Some(None) => continue,
+            None => BTreeSet::new(),
+        };
         for member in parts(body) {
             if let Some(name) = member.child_by_field_name("name") {
                 holds.insert(text(name, content).trim_matches(['"', '\'']));

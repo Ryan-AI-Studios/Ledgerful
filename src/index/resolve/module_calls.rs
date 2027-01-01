@@ -9,6 +9,7 @@
 use super::imports::{Imports, function_of_module, functions};
 use super::{
     Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
+    unresolved,
 };
 use crate::index::call_graph::{
     CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, OWN_EVIDENCE, VALUE_EVIDENCE, init_mark,
@@ -93,6 +94,9 @@ struct Search<'s, 'a> {
     /// Whether a class was found that surely does not declare the method itself:
     /// one above it can have it (0850).
     lacks: bool,
+    /// Whether a class gives the name itself another value, so that no other
+    /// method of the name is meant (0900).
+    held: bool,
     /// The method is a constructor: only a class that surely declares it has it
     /// (0822).
     constructs: bool,
@@ -221,8 +225,8 @@ impl<'a> Search<'_, 'a> {
                     taken = taken.and(answer);
                 }
                 ["same", other] => taken = taken.and(self.name(file_id, other, depth + 1)),
-                // A module is no function.
-                ["mod", _] => {}
+                // A module or a namespace is no function.
+                ["mod" | "space", _] => {}
                 _ => own = Answer::Doubt,
             }
         }
@@ -309,6 +313,13 @@ impl<'a> Search<'_, 'a> {
             let parts: Vec<&str> = row.split('\t').collect();
             let next = match parts.as_slice() {
                 ["def" | "class", owner] => self.method_in(file_id, owner, method),
+                // A namespace gives the functions that it exports (0900). It
+                // is no class and no object.
+                ["space", owner] if !self.constructs && !self.object => {
+                    let constructs = self.member == Some(true);
+                    self.member_in(file_id, owner, method, constructs)
+                }
+                ["space", _] => Answer::Nothing,
                 ["from", module, member] => match self.file_of(file_id, module) {
                     Some(file) => self.method_given(file, member, method, depth + 1),
                     None => self.outside(),
@@ -377,7 +388,10 @@ impl<'a> Search<'_, 'a> {
         for line in row.lines() {
             let parts: Vec<&str> = line.split('\t').collect();
             let answer = match parts.as_slice() {
-                ["holds", names @ ..] if names.contains(&method) => Answer::Doubt,
+                ["holds", names @ ..] if names.contains(&method) => {
+                    self.held = true;
+                    Answer::Doubt
+                }
                 ["holds", ..] => Answer::Nothing,
                 // The lines of Python name all classes of the file in their order.
                 ["class", name] if self.python => self.method_of_class(file_id, name, method),
@@ -562,6 +576,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         asked: HashSet::new(),
         settled: false,
         lacks: false,
+        held: false,
         constructs: false,
         itself: true,
         written: made.typed,
@@ -604,7 +619,8 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
 
 /// The target of `X.name()`, `<X.name />`, `new X.name()` or a value use of
 /// `X.name` in a script that no other rule links, where `X.name = Y` is written
-/// for the function or class `X`: `Y` (0846). `X` is that of an import, or
+/// for the function or class `X`: `Y` (0846), or where the namespace `X`
+/// exports the function `name` (0900). `X` is that of an import, or
 /// except for a value use that of the calling file. `None` in doubt.
 pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Option<ResolveResult> {
     let reach = input.reach?;
@@ -639,6 +655,7 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
         asked: HashSet::new(),
         settled: false,
         lacks: false,
+        held: false,
         constructs: false,
         itself: true,
         written: false,
@@ -692,6 +709,7 @@ pub(crate) fn resolve_module_call(
         asked: HashSet::new(),
         settled: false,
         lacks: false,
+        held: false,
         constructs: false,
         itself: true,
         written: false,
@@ -718,7 +736,7 @@ pub(crate) fn resolve_module_call(
     }
     match answer {
         Answer::One(target) => Some(resolved(target)),
-        _ => None,
+        _ => search.held.then(|| unresolved(input.callee_name)),
     }
 }
 
@@ -739,6 +757,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         asked: HashSet::new(),
         settled: false,
         lacks: false,
+        held: false,
         constructs: false,
         itself: true,
         written: false,
@@ -788,6 +807,7 @@ pub(crate) fn resolve_super(
         asked: HashSet::new(),
         settled: false,
         lacks: false,
+        held: false,
         constructs: false,
         itself: true,
         written: false,
@@ -824,6 +844,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         asked: HashSet::new(),
         settled: false,
         lacks: false,
+        held: false,
         constructs: false,
         itself: true,
         written: false,
@@ -839,7 +860,8 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
 }
 
 /// `new Owner(..).name()` in a script, where the file declares `Owner` (0818):
-/// its method, or that of a class above it (0898). `None` when there is none,
+/// its method, or that of a class above it (0898), and no function when a class
+/// on the way gives the name another value (0900). `None` when there is none,
 /// and when a parameter, a local or an import has the name `Owner` there.
 pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Option<ResolveResult> {
     if input.reach.is_some_and(|reach| reach.hidden.class) {
@@ -859,6 +881,7 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
                 asked: HashSet::new(),
                 settled: false,
                 lacks: false,
+                held: false,
                 constructs: false,
                 itself: true,
                 written: false,
@@ -868,7 +891,7 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
             };
             match search.method_above(input.caller_file_id, owner, input.callee_name) {
                 Answer::One(target) => Some(resolved(target)),
-                _ => None,
+                _ => search.held.then(|| unresolved(input.callee_name)),
             }
         }
         [one] => Some(resolved(one)),
@@ -947,6 +970,7 @@ pub(crate) fn resolve_constructor(
         asked: HashSet::new(),
         settled: false,
         lacks: false,
+        held: false,
         constructs: true,
         itself: mark.is_none(),
         written: false,

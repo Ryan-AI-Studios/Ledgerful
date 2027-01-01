@@ -538,9 +538,9 @@ impl<'c> Receivers<'c> {
             })
     }
 
-    /// Whether `X` of `X.name` in a script surely means the function or class
-    /// `X` that the file declares (0846). `has` says whether the file has a row
-    /// of that name, so that no other file is read for this.
+    /// Whether `X` of `X.name` in a script surely means the function, class or
+    /// namespace `X` that the file declares (0846, 0900). `has` says whether
+    /// the file has a row of that name, so that no other file is read for this.
     pub(crate) fn declares(&self, call: &CallEdge, has: impl FnOnce(&str) -> bool) -> bool {
         let Some((name, _)) = call.callee_name.split_once('.') else {
             return false;
