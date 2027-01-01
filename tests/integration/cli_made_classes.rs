@@ -244,7 +244,7 @@ const TS_APP: &str = "import Top, { Built, Kit, Kit as Box, Shape, Under } from 
      export function near() {\n  return new Near();\n}\n\
      export function child() {\n  return new Child();\n}\n\
      export function refused() {\n  return new Shape();\n}\n\
-     export function parameter(Kit: any, Own: any) {\n  return [new Kit(), new Own()];\n}\n";
+     export function parameter(Kit: any) {\n  return new Kit();\n}\n";
 
 const TS_LINKS: [&str; 9] = [
     "src/app.ts => src/kit.ts:Kit",

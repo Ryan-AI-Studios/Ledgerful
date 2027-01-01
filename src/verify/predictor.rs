@@ -1,6 +1,6 @@
 use crate::impact::enrichment::blast::{Seed, resolve_seeds};
 use crate::impact::enrichment::coupling::{apply_temporal_presentation, short_history_note};
-use crate::impact::packet::{ImpactPacket, primary_changes};
+use crate::impact::packet::{ImpactPacket, SymbolChange, primary_changes};
 use crate::impact::temporal::TouchedPaths;
 use crate::index::unnamed_tests;
 use crate::state::layout::Layout;
@@ -417,9 +417,33 @@ impl OutcomePredictor {
         )?;
         let mut holders = conn.prepare("SELECT id FROM project_symbols WHERE symbol_name = ?1")?;
 
+        // A class of which only functions changed: who makes an object of it is not
+        // touched, and the callers of those functions are found for themselves (0899).
+        let mut is_class =
+            conn.prepare("SELECT symbol_kind = 'Class' FROM project_symbols WHERE id = ?1")?;
+        let mut left_alone = HashSet::new();
+        for seed in seeds {
+            if seed.change == Some(SymbolChange::Unchanged)
+                && is_class.query_row([seed.symbol_id], |row| row.get(0))?
+            {
+                left_alone.insert(seed.symbol_id);
+            }
+        }
+        let names_left_alone: HashSet<&str> = names
+            .iter()
+            .copied()
+            .filter(|&name| {
+                let mut named = seeds.iter().filter(|seed| seed.name == name).peekable();
+                named.peek().is_some() && named.all(|seed| left_alone.contains(&seed.symbol_id))
+            })
+            .collect();
+
         let mut callers = Vec::new();
         let mut seen: HashSet<(String, String, String)> = HashSet::new();
         for seed in seeds {
+            if left_alone.contains(&seed.symbol_id) {
+                continue;
+            }
             for row in resolved.query_map([seed.symbol_id], caller)?.flatten() {
                 seen.insert((row.0.clone(), row.1.clone(), seed.name.clone()));
                 callers.push((PathBuf::from(row.0), row.1, seed.name.clone()));
@@ -431,7 +455,10 @@ impl OutcomePredictor {
         // only logged: it is there in almost every change.
         let changed_ids: HashSet<i64> = seeds.iter().map(|seed| seed.symbol_id).collect();
         let mut shared = Vec::new();
-        for &name in names {
+        for &name in names
+            .iter()
+            .filter(|&&name| !names_left_alone.contains(name))
+        {
             let rows: Vec<(String, String)> =
                 name_only.query_map([name], caller)?.flatten().collect();
             if rows.is_empty() {
@@ -502,7 +529,9 @@ impl OutcomePredictor {
 mod tests {
     use super::*;
     use crate::config::model::Config;
-    use crate::impact::packet::{ChangedFile, TemporalCoupling};
+    use crate::impact::packet::{
+        ChangedFile, FileBasis, PreviousContent, SymbolComparison, TemporalCoupling, symbol_id,
+    };
     use crate::index::symbols::{Symbol, SymbolKind};
     use crate::state::storage::connection::in_memory_storage;
     use std::path::PathBuf;
@@ -734,6 +763,42 @@ mod tests {
         let packet = packet_with_symbol("new", Some("DirGuard.new"));
         let (callers, tests, warnings) = index_data(&storage, &packet);
         assert_eq!(callers, ["src/use_a.rs"]);
+        assert_eq!(tests, ["tests/a.rs"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Who makes an object is asked only when the own part of the class changed
+    /// (0899).
+    #[test]
+    fn an_edit_of_a_method_does_not_ask_who_makes_the_class() {
+        let storage = same_name_twice("Kit", "Kit");
+        let conn = storage.get_connection();
+        conn.execute(
+            "UPDATE project_symbols SET symbol_kind = 'Class' WHERE symbol_name = 'Kit'",
+            [],
+        )
+        .unwrap();
+        let mut packet = packet_with_symbol("Kit", Some("Kit"));
+        packet.changes[0].symbols.as_mut().unwrap()[0].kind = SymbolKind::Class;
+        assert_eq!(index_data(&storage, &packet).0, ["src/use_a.rs"]);
+
+        let id = symbol_id(&packet.changes[0].symbols.as_ref().unwrap()[0]);
+        let mut comparison = SymbolComparison::default();
+        comparison
+            .symbol_changes
+            .insert(id.clone(), SymbolChange::Modified);
+        comparison.only_members_changed.insert(id);
+        packet.change_basis.files = Some(BTreeMap::from([(
+            packet.changes[0].path.clone(),
+            FileBasis {
+                previous: PreviousContent::Unknown,
+                other_on_disk: false,
+                previous_symbols: None,
+                comparison,
+            },
+        )]));
+        let (callers, tests, warnings) = index_data(&storage, &packet);
+        assert!(callers.is_empty(), "{callers:?}");
         assert_eq!(tests, ["tests/a.rs"]);
         assert!(warnings.is_empty(), "{warnings:?}");
     }

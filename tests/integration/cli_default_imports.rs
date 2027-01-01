@@ -118,7 +118,7 @@ const FILES: [(&str, &str); 27] = [
     ),
 ];
 
-const LINKS: [&str; 21] = [
+const LINKS: [&str; 22] = [
     "app.jsx:anonymous -> lib/anon.js:lib.anon.default:1",
     "app.jsx:arrow -> lib/arrow.js:lib.arrow.default:1",
     "app.jsx:declared -> lib/named.js:f:1",
@@ -139,6 +139,7 @@ const LINKS: [&str; 21] = [
     "app.jsx:taken -> lib/other.js:load:1",
     "app.jsx:valued -> lib/anon.js:lib.anon.default:1",
     "app.jsx:wholeLocal -> lib/whole.js:lib.whole.whole:1",
+    "no.jsx:classed -> lib/class.js:K:1",
     "same.js:wrapper -> lib/wrapped.js:Button:1",
 ];
 
