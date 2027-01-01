@@ -303,16 +303,15 @@ pub(crate) fn find(
         for (call, index) in listed {
             // Told once: who makes an object of a removed class is not told as a
             // caller of its constructor too.
-            let index = match classes.get(&index) {
-                Some(&class)
-                    if targets
-                        .get(index)
-                        .is_some_and(|of| makes_object(&call, &of.name)) =>
-                {
-                    class
-                }
-                _ => index,
-            };
+            let index = classes
+                .get(&index)
+                .copied()
+                .filter(|&class| {
+                    targets.get(class).is_some_and(|class| {
+                        makes_object(&call, &written_as(&bindings, call.file_id, &class.name))
+                    })
+                })
+                .unwrap_or(index);
             let Some(target) = targets.get(index) else {
                 continue;
             };
@@ -529,12 +528,13 @@ fn constructors_of(targets: &[Target]) -> HashMap<usize, usize> {
         .collect()
 }
 
-/// Whether a call of the constructor makes an object. `super(..)` and
-/// `Base.__init__(self)` set up one that is there.
-fn makes_object(call: &Call, constructor: &str) -> bool {
-    let head = call.evidence.split(['(', '#']).next().unwrap_or_default();
-    let head = head.trim_end();
-    !head.ends_with("super") && !head.ends_with(constructor)
+/// Whether a call of the constructor makes an object of the class that goes by
+/// `names`. `super(..)` and `Base.__init__(self)` set up one that is there, and a
+/// class below that has the constructor from it has a name of its own.
+fn makes_object(call: &Call, names: &[&str]) -> bool {
+    let head = call.evidence.split(['(', '#', '<']).next();
+    let made = head.and_then(|head| head.trim_end().rsplit([':', '.', ' ']).next());
+    made.is_some_and(|made| names.contains(&made))
 }
 
 /// The names (or qualified names) of removed functions that no other symbol of
@@ -1504,19 +1504,24 @@ mod tests {
             evidence: evidence.to_string(),
             ..call(1, "", "DIRECT")
         };
-        for (constructor, evidence) in [
-            ("__init__", "call_expr:Order()"),
-            ("__init__", "method_call:m.Order()"),
-            ("constructor", "new_expr:new m.Order()"),
+        let names = ["Order", "Renamed"];
+        for evidence in [
+            "call_expr:Order()",
+            "call_expr:Renamed()",
+            "method_call:m.Order()",
+            "new_expr:new m.Order()",
+            "new_expr:new Order<string>()",
         ] {
-            assert!(makes_object(&bound(evidence), constructor), "{evidence}");
+            assert!(makes_object(&bound(evidence), &names), "{evidence}");
         }
-        for (constructor, evidence) in [
-            ("__init__", "method_call:super().__init__()"),
-            ("__init__", "method_call:Order.__init__(self)"),
-            ("constructor", "dynamic:super"),
+        for evidence in [
+            "method_call:super().__init__()",
+            "method_call:Order.__init__(self)",
+            "dynamic:super",
+            "call_expr:SmallOrder()",
+            "new_expr:new m.Small()",
         ] {
-            assert!(!makes_object(&bound(evidence), constructor), "{evidence}");
+            assert!(!makes_object(&bound(evidence), &names), "{evidence}");
         }
     }
 

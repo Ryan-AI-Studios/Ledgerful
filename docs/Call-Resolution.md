@@ -917,8 +917,9 @@ object of it are told, as the callers of a removed function are (0901): `Order()
 Order`). Their edges in the blast radius have evidence that starts with `target_removed:`. An
 index from before the edit has them linked to the class or its constructor, and a newer one
 has the name as written, which counts only when it says which class is meant. A class whose
-constructor went with it is told once, by the name of the class; `super(..)` and
-`Base.__init__(self)` still name the constructor. A file that still has the name, from an
+constructor went with it is told once, by the name of the class; `super(..)`,
+`Base.__init__(self)` and an object of a class below that had its constructor from it still name
+the constructor. A file that still has the name, from an
 import, a variable or a function of the same name, has removed no class for its users. A
 file can also be told with `Imports a name that is gone`.
 
