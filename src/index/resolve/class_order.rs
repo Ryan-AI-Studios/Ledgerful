@@ -172,7 +172,7 @@ mod tests {
     fn order(hierarchy: &[(&str, &str)], start: &str) -> Option<String> {
         let mut bases = |_: i64, name: &str| {
             let (_, above) = hierarchy.iter().find(|(class, _)| *class == name)?;
-            let node = |base: &str| match base.chars().all(char::is_lowercase) {
+            let node = |base: &str| match base.starts_with(char::is_lowercase) {
                 true => Node::Outside(base.to_string()),
                 false => class(base),
             };

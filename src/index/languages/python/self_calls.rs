@@ -1066,8 +1066,11 @@ mod tests {
                 "-",
             ),
             ("def g():\n class A(B, C):\n  def f(self): self.x()\n", "-"),
-            (&format!("{mixed}{call}class A:\n pass\n"), "-"),
         ]);
+        // Two classes of the name: only what the file says, without the order.
+        let twice = format!("{mixed}{call}class A:\n pass\n");
+        let evidence = extract_calls(Path::new("a.py"), &twice, &[]).unwrap();
+        assert_eq!(evidence[0].evidence, "method_call:self.x() #super:B");
         let mark = marks(&format!("{mixed}{call}"));
         assert_eq!(mark, ["super:B"]);
         let evidence = extract_calls(Path::new("a.py"), &format!("{mixed}{call}"), &[]).unwrap();
