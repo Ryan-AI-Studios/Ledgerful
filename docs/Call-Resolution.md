@@ -919,9 +919,10 @@ index from before the edit has them linked to the class or its constructor, and 
 has the name as written, which counts only when it says which class is meant. A class whose
 constructor went with it is told once, by the name of the class; `super(..)`,
 `Base.__init__(self)` and an object of a class below that had its constructor from it still name
-the constructor. A file that still has the name, from an
-import, a variable or a function of the same name, has removed no class for its users. A
-file can also be told with `Imports a name that is gone`.
+the constructor. So does everybody who makes an object of a moved class that has one, with an
+index from before the edit. A file that still has the name, from an import, a variable or a
+function of the same name, has removed no class for its users. A file can also be told with
+`Imports a name that is gone`.
 
 A call on an expression in Python, such as `Value().size()` or `make().size()`, never goes to a
 plain function `size`, also when that is the only function of the name or an imported one.
