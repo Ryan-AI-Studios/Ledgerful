@@ -9,6 +9,7 @@
 use super::imports::{Imports, function_of_module, functions};
 use super::{
     Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
+    unresolved,
 };
 use crate::index::call_graph::{
     CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, OWN_EVIDENCE, VALUE_EVIDENCE, init_mark,
