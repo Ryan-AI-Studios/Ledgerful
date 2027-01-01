@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in Python, TypeScript and JavaScript, when a class is removed or moved, the functions that still make an object of it are now named, also through its module, as in `models.Order()` or `new m.Order()`. A removed class with a constructor is told once, as `make makes Order`, not as `make calls __init__`. `riskReasons` and the blast radius can name more callers. Details in `docs/breaking.md` (0901).
+
 **Breaking:** in TypeScript and JavaScript, calls through `export * as util from` and to the exported functions of a namespace, such as `errors.make()`, are now linked. A name written to the prototype of a class is no longer linked to a method of a class above it. A changed function can name more callers, or fewer. The next `ledgerful index --incremental` reads the scripts again. Details in `docs/breaking.md` (0900).
 
 **Breaking:** in Python, TypeScript and JavaScript, a call that makes an object of a class without a constructor, such as a dataclass or an exception, is now linked to the class. A changed field then names who makes one (`make makes Order`). A call target can be a class. The next `ledgerful index --incremental` reads these files again. Details in `docs/breaking.md` (0899).

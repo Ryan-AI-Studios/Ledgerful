@@ -1173,10 +1173,11 @@ impl EditedSymbols {
                         Some(SymbolChange::Modified | SymbolChange::Added)
                     )
             });
-            let gone = impact
-                .symbol_comparison(change)
-                .into_iter()
-                .flat_map(|c| c.removed_callables.iter().chain(&c.moved_callables));
+            let gone = impact.symbol_comparison(change).into_iter().flat_map(|c| {
+                let callables = c.removed_callables.iter().chain(&c.moved_callables);
+                // A call that still makes an object leads to the class.
+                callables.chain(&c.removed_classes).chain(&c.moved_classes)
+            });
             let names: Vec<&String> = now.chain(gone).map(|symbol| &symbol.name).collect();
             // The index can still know a renamed file by its old path.
             for path in std::iter::once(&change.path).chain(&change.old_path) {

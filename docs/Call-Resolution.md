@@ -901,12 +901,25 @@ Limits:
   above and that is found, the link goes there, and a changed field of the class below names
   nobody. So it is for a field of a class that declares a constructor.
 - An imported class that gets its constructor from a class above is linked itself.
-- When the class is removed, the files that import it by name are told, as before. Code that
-  reaches it through its module (`models.Order()`) is not.
+- When the class is removed, see below for who is told. A class inside another class or a
+  namespace is not looked for, and nor is code outside any function. A class of the calling
+  file that had its constructor from a class above was linked there, so an index from before
+  the edit does not have it.
 - Not linked: a class with `__new__` and no `__init__`, with a written `metaclass=` or with
   another decorator, a class with a namesake in its file, and a `declare class`. `super(..)`
   and `super().__init__()` never lead to a class.
 - Code that only names the class, as in a type or `isinstance`, makes no object.
+
+When a class is removed or moved to another changed file, the functions that still make an
+object of it are told, as the callers of a removed function are (0901): `Order()`,
+`models.Order()`, `new Order()` and `new m.Order()` (`Structurally coupled: by_module makes
+Order`). Their edges in the blast radius have evidence that starts with `target_removed:`. An
+index from before the edit has them linked to the class or its constructor, and a newer one
+has the name as written, which counts only when it says which class is meant. A class whose
+constructor went with it is told once, by the name of the class; `super(..)` and
+`Base.__init__(self)` still name the constructor. A file that still has the name, from an
+import, a variable or a function of the same name, has removed no class for its users. A
+file can also be told with `Imports a name that is gone`.
 
 A call on an expression in Python, such as `Value().size()` or `make().size()`, never goes to a
 plain function `size`, also when that is the only function of the name or an imported one.

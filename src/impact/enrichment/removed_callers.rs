@@ -1,4 +1,5 @@
-//! Calls that still name a function that the change removed (0767).
+//! Calls that still name a function that the change removed (0767), and calls
+//! that still make an object of a removed class (0901).
 //!
 //! An index from before the edit still has the function and the calls bound to
 //! it. A newer one has only the calls, with the name as written, so such a call
@@ -26,7 +27,8 @@ use std::path::Path;
 /// Put in front of the evidence of a call whose target is gone.
 pub(crate) const REMOVED_EVIDENCE: &str = "target_removed:";
 
-/// The removed functions of one change and the calls that still name them.
+/// The removed functions and classes of one change and the calls that still
+/// name them.
 #[derive(Debug, Default)]
 pub(crate) struct RemovedCallers {
     /// One id below zero for each removed function: no index row has one.
@@ -41,7 +43,7 @@ pub(crate) struct RemovedCallers {
     pub(crate) imports: BTreeSet<(String, String)>,
 }
 
-/// A removed function.
+/// A removed function or class.
 struct Target {
     /// Where the previous version was, and where the file is now.
     path: String,
@@ -49,6 +51,8 @@ struct Target {
     name: String,
     qualified: Option<String>,
     method: bool,
+    /// A class, which a call makes an object of.
+    class: bool,
     /// It existed only in tests.
     test: bool,
     /// Another changed file gained one like it: only a call whose path or
@@ -168,7 +172,8 @@ pub(crate) fn find(
                 "SELECT ps.id FROM project_symbols ps
                  JOIN project_files pf ON ps.file_id = pf.id
                  WHERE pf.file_path = ?1 AND ps.symbol_name = ?2 AND ps.qualified_name = ?3
-                   AND ps.symbol_kind IN ('Function', 'Method')
+                   AND CASE WHEN ?5 THEN ps.symbol_kind = 'Class'
+                       ELSE ps.symbol_kind IN ('Function', 'Method') END
                    AND {} = ?4",
                 in_tests("ps")
             ))
@@ -177,7 +182,13 @@ pub(crate) fn find(
             for path in [&target.path, &target.new_path] {
                 let rows = stmt
                     .query_map(
-                        params![path, target.name, target.qualified_or_name(), target.test],
+                        params![
+                            path,
+                            target.name,
+                            target.qualified_or_name(),
+                            target.test,
+                            target.class
+                        ],
                         |row| row.get::<_, i64>(0),
                     )
                     .into_diagnostic()?;
@@ -229,9 +240,10 @@ pub(crate) fn find(
         }
     }
 
-    // Only a function without a row is looked for among the other calls. A
-    // bound method call of a chain needs the imports too.
-    let finder_runs = targets.iter().any(|t| !t.held);
+    // Only a function without a row is looked for among the other calls, and
+    // every class: not every call that makes one is linked to it (0899). A bound
+    // method call of a chain needs the imports too.
+    let finder_runs = targets.iter().any(|t| !t.held || t.class);
     let mut bindings = None;
     if finder_runs
         || listed
@@ -287,7 +299,20 @@ pub(crate) fn find(
             None => load_all_file_bindings(conn)?,
         };
         let mut current = CurrentSources::new(project_root, packet);
+        let classes = constructors_of(&targets);
         for (call, index) in listed {
+            // Told once: who makes an object of a removed class is not told as a
+            // caller of its constructor too.
+            let index = match classes.get(&index) {
+                Some(&class)
+                    if targets
+                        .get(index)
+                        .is_some_and(|of| makes_object(&call, &of.name)) =>
+                {
+                    class
+                }
+                _ => index,
+            };
             let Some(target) = targets.get(index) else {
                 continue;
             };
@@ -370,7 +395,7 @@ fn removed_imports(
     let mut found = BTreeSet::new();
     let gone: Vec<&Target> = targets
         .iter()
-        .filter(|target| !target.method && target.family == Some(Family::Script))
+        .filter(|target| !target.method && !target.class && target.family == Some(Family::Script))
         .collect();
     if gone.is_empty() {
         return Ok(found);
@@ -447,21 +472,32 @@ fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
             || new_path.clone(),
             |old| normalize_path(&old.to_string_lossy()),
         );
+        let family = file_family(&path);
         let removed = comparison.removed_callables.iter().map(|sym| (sym, false));
         let moved = comparison.moved_callables.iter().map(|sym| (sym, true));
-        for (sym, moved) in removed.chain(moved) {
+        // Only Python and scripts link who makes an object to a class, and only
+        // one that stands in no other class.
+        let linked = matches!(family, Some(Family::Python | Family::Script));
+        let removed_classes = comparison.removed_classes.iter().map(|sym| (sym, false));
+        let moved_classes = comparison.moved_classes.iter().map(|sym| (sym, true));
+        let classes = removed_classes.chain(moved_classes).filter(|(sym, _)| {
+            linked && sym.qualified_name.as_ref().is_none_or(|q| *q == sym.name)
+        });
+        for (sym, moved) in removed.chain(moved).chain(classes) {
             let qualified = sym.qualified_name.clone().filter(|qn| *qn != sym.name);
+            let class = sym.kind == SymbolKind::Class;
             let method = sym.kind == SymbolKind::Method
                 || qualified.as_ref().is_some_and(|qn| qn.contains('.'));
             targets.insert(
-                (path.clone(), qualified.clone(), sym.name.clone()),
+                (path.clone(), qualified.clone(), sym.name.clone(), class),
                 Target {
-                    family: file_family(&path),
+                    family,
                     path: path.clone(),
                     new_path: new_path.clone(),
                     name: sym.name.clone(),
                     qualified,
                     method,
+                    class,
                     test: sym.is_in_tests(),
                     moved,
                     held: false,
@@ -471,6 +507,34 @@ fn removed_functions(packet: &ImpactPacket) -> Vec<Target> {
         }
     }
     targets.into_values().collect()
+}
+
+/// The position of the class target of each removed constructor, by its own.
+fn constructors_of(targets: &[Target]) -> HashMap<usize, usize> {
+    targets
+        .iter()
+        .enumerate()
+        .filter_map(|(at, ctor)| {
+            let name = match ctor.family? {
+                Family::Python => "__init__",
+                Family::Script => "constructor",
+                Family::Rust | Family::Go | Family::C | Family::Java => return None,
+            };
+            let (owner, _) = ctor.qualified.as_deref()?.rsplit_once('.')?;
+            let class = targets
+                .iter()
+                .position(|t| t.class && t.name == owner && t.path == ctor.path)?;
+            (ctor.name == name).then_some((at, class))
+        })
+        .collect()
+}
+
+/// Whether a call of the constructor makes an object. `super(..)` and
+/// `Base.__init__(self)` set up one that is there.
+fn makes_object(call: &Call, constructor: &str) -> bool {
+    let head = call.evidence.split(['(', '#']).next().unwrap_or_default();
+    let head = head.trim_end();
+    !head.ends_with("super") && !head.ends_with(constructor)
 }
 
 /// The names (or qualified names) of removed functions that no other symbol of
@@ -992,8 +1056,8 @@ impl Finder<'_> {
         }
     }
 
-    /// The removed, not moved, functions of this name and language that `keep`
-    /// accepts.
+    /// The removed, not moved, functions and classes of this name and language
+    /// that `keep` accepts.
     fn named(&self, family: Family, name: &str, keep: impl Fn(&Target) -> bool) -> Vec<usize> {
         self.left(family, name, |t| !t.moved && keep(t))
     }
@@ -1008,12 +1072,12 @@ impl Finder<'_> {
             .filter(|&index| {
                 self.targets
                     .get(index)
-                    .is_some_and(|t| t.family == Some(family) && !t.held && keep(t))
+                    .is_some_and(|t| t.family == Some(family) && (!t.held || t.class) && keep(t))
             })
             .collect()
     }
 
-    /// The free functions `name` that one of `files` lost.
+    /// The free functions and the classes `name` that one of `files` lost.
     fn in_files(&self, family: Family, name: &str, files: &[i64]) -> Vec<usize> {
         self.left(family, name, |t| {
             !t.method && t.files.iter().any(|id| files.contains(id))
@@ -1086,6 +1150,8 @@ impl Finder<'_> {
         }
 
         let method_call = call.kind == "METHOD_CALL";
+        // A script stores `new Kit()` as a method call.
+        let made = call.evidence.starts_with("new_expr:");
         // A plain Go call stays in its folder, or takes a dot import (0863).
         if family == Family::Go && !method_call {
             if !self.by_name.contains_key(name) {
@@ -1147,7 +1213,9 @@ impl Finder<'_> {
             Family::Rust => !t.method && (glob || t.files.contains(&call.file_id)),
             // As in Rust: a parameter or a local can have the name.
             Family::Script | Family::Python => {
-                !t.method && !method_call && (glob || t.files.contains(&call.file_id))
+                !t.method
+                    && (!method_call || (t.class && made))
+                    && (glob || t.files.contains(&call.file_id))
             }
             Family::Go => {
                 t.method
@@ -1307,6 +1375,7 @@ mod tests {
             name: name.to_string(),
             qualified: qualified.map(str::to_string),
             method: qualified.is_some(),
+            class: false,
             test: false,
             moved: false,
             held: false,
@@ -1378,6 +1447,77 @@ mod tests {
         assert_eq!(unique.target_of(&call(2, "len", "METHOD_CALL")), None);
         let namesake = finder(&targets, &[]);
         assert_eq!(namesake.target_of(&call(1, "helper", "DIRECT")), None);
+    }
+
+    #[test]
+    fn who_makes_a_class_is_found_also_when_its_row_is_held() {
+        for (family, file, kind, evidence) in [
+            (Family::Python, "src/user.py", "DIRECT", "call_expr:Order()"),
+            (
+                Family::Script,
+                "src/user.ts",
+                "METHOD_CALL",
+                "new_expr:new Order()",
+            ),
+        ] {
+            let class = || Target {
+                family: Some(family),
+                class: true,
+                held: true,
+                ..target("Order", None)
+            };
+            let made = |file_id| Call {
+                file: file.to_string(),
+                evidence: evidence.to_string(),
+                ..call(file_id, "Order", kind)
+            };
+            let targets = [class()];
+            let unique = finder(&targets, &["Order"]);
+            assert_eq!(unique.target_of(&made(1)), Some(0), "{file}");
+            assert_eq!(unique.target_of(&made(2)), None, "{file}");
+            // A function with a row has its calls bound to it.
+            let targets = [Target {
+                class: false,
+                ..class()
+            }];
+            let function = finder(&targets, &["Order"]);
+            assert_eq!(function.target_of(&made(1)), None, "{file}");
+        }
+    }
+
+    #[test]
+    fn a_removed_constructor_is_told_as_its_class() {
+        let python = |name: &str, qualified: Option<&str>| Target {
+            family: Some(Family::Python),
+            class: qualified.is_none(),
+            ..target(name, qualified)
+        };
+        let targets = [
+            python("__init__", Some("Order.__init__")),
+            python("total", Some("Order.total")),
+            python("Order", None),
+            python("__init__", Some("Kept.__init__")),
+        ];
+        assert_eq!(constructors_of(&targets), HashMap::from([(0, 2)]));
+
+        let bound = |evidence: &str| Call {
+            evidence: evidence.to_string(),
+            ..call(1, "", "DIRECT")
+        };
+        for (constructor, evidence) in [
+            ("__init__", "call_expr:Order()"),
+            ("__init__", "method_call:m.Order()"),
+            ("constructor", "new_expr:new m.Order()"),
+        ] {
+            assert!(makes_object(&bound(evidence), constructor), "{evidence}");
+        }
+        for (constructor, evidence) in [
+            ("__init__", "method_call:super().__init__()"),
+            ("__init__", "method_call:Order.__init__(self)"),
+            ("constructor", "dynamic:super"),
+        ] {
+            assert!(!makes_object(&bound(evidence), constructor), "{evidence}");
+        }
     }
 
     #[test]

@@ -112,6 +112,7 @@ mod cli_range_flows;
 mod cli_read_list;
 mod cli_release;
 mod cli_removed_callers;
+mod cli_removed_classes;
 mod cli_reset;
 mod cli_review_symbols;
 mod cli_route_mounts;

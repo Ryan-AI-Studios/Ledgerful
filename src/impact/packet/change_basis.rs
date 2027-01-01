@@ -218,6 +218,11 @@ pub struct SymbolComparison {
     /// Those that left but that another changed file gained, by kind and name:
     /// a call that names the old place is broken all the same.
     pub moved_callables: Vec<Symbol>,
+    /// As `removed_callables`, for classes (0901). They have a field of their
+    /// own: the readers of that one ask for functions.
+    pub removed_classes: Vec<Symbol>,
+    /// As `moved_callables`, for classes.
+    pub moved_classes: Vec<Symbol>,
     /// Code outside all symbols and what stands in front of them differs.
     pub outside_changed: bool,
     /// A symbol that gets no reason of its own was edited, added or removed.
