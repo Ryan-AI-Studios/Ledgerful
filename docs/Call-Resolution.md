@@ -666,8 +666,9 @@ method on what another call gives. Each call of the row is asked for its class, 
   `s.rank(1)` with a variable `s`.
 
 The last method is that of the class that the row leads to, also from a class above it (0898,
-0906). Up to five method calls in a row are followed. Brackets and `await` can stand around a
-part, and a variable that holds a row, `s = Search().rank(1)`, is as one that holds a call.
+0906). Up to five method calls in a row are followed. Brackets, `await`
+and `(s := make())` can stand around a part, and a variable that holds a row,
+`s = Search().rank(1)`, is as one that holds a call. Behind the fifth call nothing is linked.
 
 **Only by its class.** A method called on a call, on a construction or on a literal (a string,
 f-string, number, list, dict, set, tuple or comprehension, also in brackets) has no target when

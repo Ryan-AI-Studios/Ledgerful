@@ -22,7 +22,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 In Python, a row of calls such as `Search().rank(1).where(2)` or `self.querybuilder().from_(t)` is now followed call by call, through constructions and written return types. A method called on a call, a construction or a literal is no longer linked to the only method of the project with the name.
 
-- **Links can go away.** The old link was a guess by the name, and was wrong where the object came from outside the project, such as `Query().where(1)` of a package. A true link is gone too where the code does not say the class: a function without a return type, `cls()`, `type(self)()`, a decorated class, a row that starts at `super()`. Such a method can have fewer callers, and smaller `riskReasons`, blast radius and chosen tests.
+- **Links can go away.** The old link was a guess by the name, and was wrong where the object came from outside the project, such as `Query().where(1)` of a package. A true link is gone too where the code does not say the class: a function without a return type, `cls()`, `type(self)()`, a decorated class, a row that starts at `super()`; and behind the fifth call of a longer row. Such a method can have fewer callers, and smaller `riskReasons`, blast radius and chosen tests.
 - `dead-code` can list a Python method that only such a link kept in use.
 - `self.run()` is no longer linked to a method above an imported base class that gives the name another value, such as `run = None`.
 - A row that is followed can add callers, and replaces `AMBIGUOUS` or `UNRESOLVED` rows.

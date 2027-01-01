@@ -587,9 +587,19 @@ fn on_expression(member: tree_sitter::Node, content: &str) -> bool {
     let Some(mut object) = member.child_by_field_name("object") else {
         return false;
     };
-    while matches!(object.kind(), "parenthesized_expression" | "await") {
-        let mut cursor = object.walk();
-        let inner = object.named_children(&mut cursor).find(|c| !c.is_extra());
+    while matches!(
+        object.kind(),
+        "parenthesized_expression" | "await" | "named_expression" | "unary_operator"
+    ) {
+        let inner = match object.kind() {
+            // `(m := make())` and `(-1)`
+            "named_expression" => object.child_by_field_name("value"),
+            "unary_operator" => object.child_by_field_name("argument"),
+            _ => {
+                let mut cursor = object.walk();
+                object.named_children(&mut cursor).find(|c| !c.is_extra())
+            }
+        };
         let Some(inner) = inner else {
             return false;
         };
@@ -1073,6 +1083,9 @@ mod tests {
             "{x: 1 for x in a}",
             "(x for x in a)",
             "(('a'))",
+            "(y := make())",
+            "(y := (await make()))",
+            "(-1)",
         ] {
             let content = format!("async def f():\n    {object}.run()\n");
             assert!(on_an_expression(&content), "{content}");
@@ -1087,6 +1100,8 @@ mod tests {
             "(a or b)",
             "(await x)",
             "(x)",
+            "(y := x)",
+            "(-x)",
             "super()",
             "(super())",
             "super(A, self)",
