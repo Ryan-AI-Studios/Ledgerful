@@ -184,10 +184,19 @@ export function setup() {
 export const patched = new Logger();
 function noop() {}
 patched.info = noop;
+export const assigned = new Logger();
+Object.assign(assigned, { info: noop });
+export const mixed = new Logger();
+Object.assign(mixed, late);
+export const other = new Logger();
+Object.assign(other, { send: noop });
+export const caller = new Logger();
+export const member = new Logger();
 "#;
 
 const APP_TS: &str = r#"
 import dflt, { logger, typed, held, port, renamed, again, late, patched } from './lib';
+import { assigned, mixed, other, caller } from './lib';
 import * as all from './lib';
 import { shared } from './barrel';
 
@@ -199,12 +208,19 @@ export function a5() { dflt.info('a'); }
 export function a6() { renamed.info('a'); }
 export function a7() { shared.info('a'); }
 export function a8() { port.send(); }
+export function a9() { other.info('a'); }
 export function n1() { again.info('a'); }
 export function n2() { late.info('a'); }
 export function n3() { patched.info('a'); }
 export function n4(logger: any) { logger.info('a'); }
 export function n5() { logger().info('a'); }
 export function n6() { const x = new logger(); x.info('a'); }
+export function n7() { assigned.info('a'); }
+export function n8() { mixed.info('a'); }
+Object.defineProperty(caller, 'info', {});
+all.member.info = dflt.info;
+Object.assign(other, { send() {} });
+export function n9() { caller.info('a'); all.member.info('a'); }
 "#;
 
 const TYPESCRIPT: &[&str] = &[
@@ -216,6 +232,7 @@ const TYPESCRIPT: &[&str] = &[
     "a6 -> Logger.info",
     "a7 -> Logger.info",
     "a8 -> Port.send",
+    "a9 -> Logger.info",
 ];
 
 fn typescript() -> Vec<(&'static str, &'static str)> {

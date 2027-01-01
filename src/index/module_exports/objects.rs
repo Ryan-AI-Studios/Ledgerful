@@ -6,7 +6,7 @@
 //! in another file is asked when the links are made.
 
 use super::{parts, text};
-use crate::index::call_facts::{loaded, pattern_names, string_of, unwrapped};
+use crate::index::call_facts::{loaded, pattern_names, string_of, unwrapped, written_members};
 use crate::index::call_graph::{python_type, script_type_of};
 use crate::index::languages::python::{capture_names, target_names};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -26,6 +26,9 @@ struct Bound<'c> {
     /// `name.attr = ..`, which can put another function in the place of a
     /// method.
     patched: HashMap<&'c str, BTreeSet<&'c str>>,
+    /// The objects of a script that can have got any member,
+    /// `Object.assign(kit, other)`.
+    mixed: HashSet<&'c str>,
     /// The names that no row can be sure of.
     unsure: HashSet<&'c str>,
 }
@@ -106,7 +109,7 @@ pub(super) fn python_objects(root: Node, content: &str) -> Vec<(String, String)>
                     // `name: T` alone binds nothing.
                     let binds = node.child_by_field_name("right").is_some();
                     if left.kind() == "attribute" {
-                        patch(left, "object", "attribute", content, &mut bound);
+                        patch(left, content, &mut bound);
                     } else if module && binds {
                         let mut names = Vec::new();
                         target_names(left, content, &mut names);
@@ -125,6 +128,13 @@ pub(super) fn python_objects(root: Node, content: &str) -> Vec<(String, String)>
                     let mut names = Vec::new();
                     target_names(targets, content, &mut names);
                     names.into_iter().for_each(|name| bound.bind(name));
+                }
+            }
+            // `type Kit = ..` of Python 3.12 binds `Kit`.
+            "type_alias_statement" if module => {
+                if let Some(name) = node.child_by_field_name("left") {
+                    let name = text(name, content);
+                    bound.unsure.insert(name.split('[').next().unwrap_or(name));
                 }
             }
             "case_clause" if module => {
@@ -248,11 +258,11 @@ pub(super) fn python_objects(root: Node, content: &str) -> Vec<(String, String)>
     rows.into_iter().collect()
 }
 
-/// Notes `object.name = ..`.
-fn patch<'c>(target: Node, object: &str, name: &str, content: &'c str, bound: &mut Bound<'c>) {
+/// Notes `object.name = ..` of Python.
+fn patch<'c>(target: Node, content: &'c str, bound: &mut Bound<'c>) {
     if let (Some(object), Some(name)) = (
-        target.child_by_field_name(object),
-        target.child_by_field_name(name),
+        target.child_by_field_name("object"),
+        target.child_by_field_name("attribute"),
     ) && object.kind() == "identifier"
     {
         let patched = bound.patched.entry(text(object, content)).or_default();
@@ -277,6 +287,19 @@ pub(super) fn script_objects(root: Node, content: &str) -> Vec<(String, String)>
     let mut nodes = vec![(root, true)];
     while let Some((node, outside)) = nodes.pop() {
         let mut inside = outside;
+        for (object, name) in written_members(node, content) {
+            let object = text(object, content);
+            // `exports.kit.go = ..` is of what is exported as `kit`.
+            let object = object
+                .strip_prefix("module.exports.")
+                .or_else(|| object.strip_prefix("exports."))
+                .unwrap_or(object);
+            if let Some(name) = name {
+                bound.patched.entry(object).or_default().insert(name);
+            } else {
+                bound.mixed.insert(object);
+            }
+        }
         match node.kind() {
             "function_declaration"
             | "generator_function_declaration"
@@ -319,8 +342,11 @@ pub(super) fn script_objects(root: Node, content: &str) -> Vec<(String, String)>
                 let target = node
                     .child_by_field_name("left")
                     .or_else(|| node.child_by_field_name("argument"));
-                // `for (const x of y)` declares a name of its block.
-                let declares = node.child_by_field_name("kind").is_some();
+                // `for (const x of y)` declares a name of its block, and `var` one
+                // of the function or the file.
+                let declares = node
+                    .child_by_field_name("kind")
+                    .is_some_and(|kind| !outside || text(kind, content) != "var");
                 if let Some(target) = target.filter(|_| !declares) {
                     let written = text(target, content);
                     let exported = written
@@ -330,8 +356,6 @@ pub(super) fn script_objects(root: Node, content: &str) -> Vec<(String, String)>
                         *common.entry(name).or_default() += 1;
                     } else if written == "module.exports" {
                         whole += 1;
-                    } else if target.kind() == "member_expression" {
-                        patch(target, "object", "property", content, &mut bound);
                     } else {
                         for name in pattern_names(target, content) {
                             bound.bind(name);
@@ -398,7 +422,9 @@ pub(super) fn script_objects(root: Node, content: &str) -> Vec<(String, String)>
             continue;
         }
         let row = match export {
+            Export::Local(local) if bound.mixed.contains(local) => None,
             Export::Local(local) => values.get(local).map(|lines| bound.row(local, lines)),
+            Export::Value(_) if bound.mixed.contains(name) => None,
             Export::Value(value) => bound
                 .lines(made(value, content, &bound), None)
                 .map(|lines| bound.row(name, &lines)),
@@ -707,6 +733,35 @@ mod tests {
                 "g=type class Own",
             ]
         );
+    }
+
+    #[test]
+    fn a_member_that_a_script_puts_on_an_object_is_noted() {
+        let code = "class K {}\nexport const a = new K(), b = new K(), c = new K(), \
+                    d = new K(), e = new K(), f = new K(), g = new K(), h = new K();\n\
+                    Object.assign(a, { go() {}, off: 1 });\nObject.assign(b, other);\n\
+                    Object.defineProperty(c, 'go', {});\nd['go'] = 1;\ne[key] = 1;\n\
+                    Object.assign({}, f);\n[g.go] = [1];\n\
+                    function late() { Object.assign(h, { ...other }); }\n";
+        assert_eq!(
+            objects("m.ts", code),
+            [
+                "a=new class K|holds go off",
+                "c=new class K|holds go",
+                "d=new class K|holds go",
+                "f=new class K",
+                "g=new class K|holds go",
+            ]
+        );
+        let code = "class K {}\nvar a = new K();\nfor (var a of xs) {}\nvar b = new K();\n\
+                    function f() { for (var b of xs) {} }\nexports.a = a;\nexports.b = b;\n\
+                    exports.c = new K();\nexports.c.go = 1;\n";
+        assert_eq!(
+            objects("m.js", code),
+            ["b=new class K", "c=new class K|holds go"]
+        );
+        let code = "class K: pass\na = K()\ntype a = int\nb = K()\n";
+        assert_eq!(objects("m.py", code), ["b=call class K"]);
     }
 
     #[test]

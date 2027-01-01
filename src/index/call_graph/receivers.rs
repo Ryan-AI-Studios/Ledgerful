@@ -8,7 +8,9 @@ use super::types::{
     CallEdge, CallKind, EXPRESSION_EVIDENCE, ITSELF_EVIDENCE, InitMark, LOADED_CALL, OWN_EVIDENCE,
     ThisMark, VALUE_EVIDENCE, constructed, init_mark, made_mark, order_mark, this_mark,
 };
-use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
+use crate::index::call_facts::{
+    loaded, pattern_names, string_of, taken_property, unwrapped, written_members,
+};
 use crate::index::languages::python::{
     SelfClasses, capture_names, parameter_names, read_self_classes, target_names,
 };
@@ -178,6 +180,9 @@ struct Objects<'c> {
     calls: HashMap<(usize, usize), Call<'c>>,
     /// `object.name = ..` anywhere in the file.
     patched: HashSet<(&'c str, &'c str)>,
+    /// What a script gives an object, `kit.go = ..` and `Object.assign(all.kit, ..)`:
+    /// the object as written and the member, `None` for any (0911).
+    written: HashSet<(&'c str, Option<&'c str>)>,
     /// A script's `Object.prototype.name = ..`.
     prototyped: HashSet<(&'c str, &'c str)>,
     /// Python's names under `global`, `nonlocal` or `del`, and a script's
@@ -1026,6 +1031,8 @@ impl<'c> Receivers<'c> {
         let objects = &scopes.objects;
         let last = name.unwrap_or(first);
         if objects.patched.contains(&(last, method))
+            || objects.written.contains(&(receiver, Some(method)))
+            || objects.written.contains(&(receiver, None))
             || objects.prototyped.contains(&(last, method))
             || name.is_some_and(|name| objects.patched.contains(&(first, name)))
         {
@@ -2248,6 +2255,10 @@ fn walk_script(walk: &mut Walk<'_>, root: Node) {
     while let Some((node, block, function, this)) = nodes.pop() {
         let at = node.start_byte();
         let mut inside = (block, function);
+        for (object, member) in written_members(node, content) {
+            let object = text(object, content);
+            walk.objects.written.insert((object, member));
+        }
         let name = node.child_by_field_name("name");
         match node.kind() {
             "function_declaration"

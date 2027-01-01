@@ -774,7 +774,8 @@ module (`log.logger`, `pk.log.logger`, `all.logger`), given on by other modules
 **Nothing is linked** when the name is bound again anywhere in that file, in an `if`, `try`,
 `for` or another block, under `global`, `del` or, in a script, by any assignment to it; when
 that file or the calling file gives the method or the name another value
-(`logger.info = print`); when the class is from outside the project; or when a parameter, a
+(`logger.info = print`, `logger['info'] = ..`, `Object.assign(logger, { info })`, or
+`Object.assign(logger, other)`, which can give any); when the class is from outside the project; or when a parameter, a
 local or another binding has the name at the call. A call that has a target by another rule
 keeps it.
 
