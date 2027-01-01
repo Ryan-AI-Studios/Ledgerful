@@ -12,11 +12,11 @@ use super::{
 };
 use crate::index::call_graph::{
     CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, OWN_EVIDENCE, VALUE_EVIDENCE, init_mark,
-    this_mark,
+    made_mark, this_mark,
 };
 use crate::index::module_exports::{
-    GIVEN, GIVEN_ABOVE, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT,
-    GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
+    GIVEN, GIVEN_ABOVE, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE, GIVEN_MEMBER, GIVEN_NAME,
+    GIVEN_OBJECT, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
 };
 use std::collections::HashSet;
 
@@ -96,6 +96,9 @@ struct Search<'s, 'a> {
     /// The method is a constructor: only a class that surely declares it has it
     /// (0822).
     constructs: bool,
+    /// Then a class that surely declares none is the answer itself (0899). Not
+    /// for `super(..)`, which makes no object of the class above.
+    itself: bool,
     /// The class comes from a written type, which can name an interface (0847).
     written: bool,
     /// The method is called on an object: not where the name can be a value
@@ -418,7 +421,11 @@ impl<'a> Search<'_, 'a> {
             return self.member_in(file_id, owner, method, constructs);
         }
         if self.constructs && self.row(file_id, &format!("{GIVEN_CTOR}{owner}")).is_none() {
-            return Answer::Doubt;
+            let sure = self.itself && self.row(file_id, &format!("{GIVEN_MADE}{owner}")).is_some();
+            return sure
+                .then(|| class_of(self.input, file_id, owner))
+                .flatten()
+                .map_or(Answer::Doubt, Answer::One);
         }
         if self.object {
             // Python needs the row, a script has one only for what to leave out.
@@ -556,6 +563,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         settled: false,
         lacks: false,
         constructs: false,
+        itself: true,
         written: made.typed,
         object: true,
         member: None,
@@ -632,6 +640,7 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
         settled: false,
         lacks: false,
         constructs: false,
+        itself: true,
         written: false,
         object: false,
         member: None,
@@ -684,6 +693,7 @@ pub(crate) fn resolve_module_call(
         settled: false,
         lacks: false,
         constructs: false,
+        itself: true,
         written: false,
         object: false,
         member: None,
@@ -730,6 +740,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         settled: false,
         lacks: false,
         constructs: false,
+        itself: true,
         written: false,
         object: false,
         member: None,
@@ -778,6 +789,7 @@ pub(crate) fn resolve_super(
         settled: false,
         lacks: false,
         constructs: false,
+        itself: true,
         written: false,
         object: false,
         member: None,
@@ -813,6 +825,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         settled: false,
         lacks: false,
         constructs: false,
+        itself: true,
         written: false,
         object: false,
         member: None,
@@ -847,6 +860,7 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
                 settled: false,
                 lacks: false,
                 constructs: false,
+                itself: true,
                 written: false,
                 object: true,
                 member: None,
@@ -862,9 +876,25 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
     }
 }
 
+/// The class `name` of the file `file_id` (0899).
+fn class_of<'a>(
+    input: &ResolveInput<'a>,
+    file_id: i64,
+    name: &str,
+) -> Option<&'a ResolveCandidate> {
+    let named: &'a Vec<ResolveCandidate> = input.candidates_by_qualified.get(name)?;
+    let mut classes = named
+        .iter()
+        .filter(|c| c.file_id == file_id && c.symbol_kind == "Class");
+    classes
+        .next()
+        .filter(|_| classes.next().is_none() && !input.minified(file_id))
+}
+
 /// The constructor that `new Kit()` of a script or `Kit()` of Python runs, also
 /// `super(..)` and `super().__init__()` (0822): that of the class that the code
-/// names, when it surely is one class of the project that declares it. Which
+/// names, when it surely is one class of the project that declares it. The class
+/// itself when it surely declares none (0899). Which
 /// class that is follows the rules of a method of a class. `None` for every
 /// other call and in doubt.
 pub(crate) fn resolve_constructor(
@@ -878,6 +908,11 @@ pub(crate) fn resolve_constructor(
         _ => return None,
     };
     let mark = init_mark(evidence);
+    let made = made_mark(evidence);
+    if made.is_some() && reach.hidden.class {
+        return None;
+    }
+    let itself = || Some(resolved(class_of(input, input.caller_file_id, made?)?));
     if let Some(InitMark::Own(name)) = mark {
         if reach.hidden.class {
             return None;
@@ -900,7 +935,7 @@ pub(crate) fn resolve_constructor(
         _ => reach.class_from,
     };
     if classes.is_empty() {
-        return None;
+        return itself();
     }
     let mut search = Search {
         input,
@@ -910,6 +945,7 @@ pub(crate) fn resolve_constructor(
         settled: false,
         lacks: false,
         constructs: true,
+        itself: mark.is_none(),
         written: false,
         object: false,
         member: None,
@@ -932,6 +968,6 @@ pub(crate) fn resolve_constructor(
     }
     match answer {
         Answer::One(target) => Some(resolved(target)),
-        _ => None,
+        _ => itself(),
     }
 }

@@ -145,6 +145,11 @@ pub(crate) const INIT_EVIDENCE: &str = " #init:";
 /// have the constructor.
 pub(crate) const INIT_BASE_EVIDENCE: &str = " #initbase:";
 
+/// Before the class of the calling file that a construction makes, when it has no
+/// constructor of its own and the file has none above it (0899). A mark of
+/// [`INIT_BASE_EVIDENCE`] can follow.
+pub(crate) const MADE_EVIDENCE: &str = " #made:";
+
 /// What the mark of a construction says (0822).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitMark<'e> {
@@ -152,6 +157,24 @@ pub(crate) enum InitMark<'e> {
     Own(&'e str),
     /// The name under which the file imports a base class.
     Base(&'e str),
+}
+
+/// The class of the mark [`MADE_EVIDENCE`] (0899).
+pub(crate) fn made_mark(evidence: &str) -> Option<&str> {
+    if evidence.starts_with(LOADED_CALL) {
+        return None;
+    }
+    let text = match init_mark(evidence) {
+        Some(InitMark::Base(_)) => evidence.rsplit_once(INIT_BASE_EVIDENCE)?.0,
+        Some(InitMark::Own(_)) => return None,
+        None => evidence,
+    };
+    let (_, class) = text.rsplit_once(MADE_EVIDENCE)?;
+    let named = !class.is_empty()
+        && class
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+    named.then_some(class)
 }
 
 /// The mark of [`INIT_EVIDENCE`] or [`INIT_BASE_EVIDENCE`].
@@ -184,6 +207,11 @@ pub(crate) fn stored_evidence(evidence: &str) -> &str {
     let (text, receiver, imports) = go_marks(evidence);
     if receiver.is_some() || imports.is_some() {
         return text;
+    }
+    if made_mark(evidence).is_some() {
+        return evidence
+            .rsplit_once(MADE_EVIDENCE)
+            .map_or(evidence, |(text, _)| text);
     }
     if this_mark(evidence).is_some()
         || constructed(evidence).is_some()
@@ -429,6 +457,10 @@ mod this_mark_tests {
         let base = "value:this.a #super:B";
         assert_eq!(this_mark(base), Some(ThisMark::Base("B")));
         assert_eq!(stored_evidence(base), "value:this.a");
+        assert_eq!(made_mark("call_expr:A() #made:A"), Some("A"));
+        assert_eq!(made_mark("call_expr:A() #made:A #initbase:B"), Some("A"));
+        assert_eq!(made_mark("call_expr:A() #init:A.__init__"), None);
+        assert_eq!(made_mark("method_call:a(' #made:A')"), None);
         // A text of a call that only looks like a mark.
         for plain in [
             "method_call:a(' #this:A.b')",
@@ -444,6 +476,8 @@ mod this_mark_tests {
             ("value:a #itself", "value:a"),
             ("method_call:new A().b() #new:A", "method_call:new A().b()"),
             ("method_call:super().a() #above", "method_call:super().a()"),
+            ("call_expr:A() #made:A", "call_expr:A()"),
+            ("new_expr:new A() #made:A #initbase:B", "new_expr:new A()"),
         ] {
             assert_eq!(stored_evidence(marked), stored);
         }

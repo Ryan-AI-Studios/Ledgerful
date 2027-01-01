@@ -778,8 +778,8 @@ class changed. `watch` does not read the callers again, as for `this.name()`.
 
 `new Kit(..)` in TypeScript and JavaScript is a call of `Kit.constructor`, and `Kit(..)` in
 Python a call of `Kit.__init__`, when the code surely names one class of the project that
-declares it. A change of the constructor then names its users. No link goes to the class
-itself.
+declares it. A change of the constructor then names its users. A class without a constructor
+is [linked itself](#objects-of-a-class-without-a-constructor-0899).
 
 The class is found by the rules that exist:
 
@@ -792,8 +792,7 @@ The class is found by the rules that exist:
 
 A class of the calling file that has no constructor of its own uses the one of the class that
 it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
-classes, and of an imported base only its own constructor. An imported class without its own
-constructor is not linked. `super(..)` in a constructor of a script is a call of the
+classes, and of an imported base only its own constructor. `super(..)` in a constructor of a script is a call of the
 constructor above, and so are `super().__init__(..)` and `super(Kit, self).__init__(..)` of
 Python. With several bases beside `object`, `ABC`, `Generic[T]` and `Protocol` the first one is asked, as for
 [`super().name()`](#selfname-clsname-and-supername-in-python-0823).
@@ -828,6 +827,33 @@ with the next `index`.
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### Objects of a class without a constructor (0899)
+
+`Order(3)` in Python and `new Order()` in a script are linked to the class `Order` itself when
+no constructor was found by the rules above and the code surely names one class of the project
+that declares none: a dataclass, a model with fields, an exception, a class with fields only.
+The class is found as for a constructor, also outside any function (`FIRST = Order(1)`). In
+Python a decorator is accepted that keeps the methods of the class, such as `@dataclass`.
+
+A change then names who makes such an object (`Structurally coupled: make makes Order`), but
+only when the own part of the class changed: its first line with the bases, its decorators, its
+fields and other statements. An edit, a new or a removed method inside the class names the
+callers of that method only.
+
+Limits:
+
+- A call has one target. When the constructor of a class above is found, the link goes there,
+  and a changed field of the class below names nobody. So it is for a field of a class that
+  declares a constructor.
+- An imported class that gets its constructor from a class above is linked itself.
+- Not linked: a class with `__new__` and no `__init__`, with a written `metaclass=` or with
+  another decorator, a class with a namesake in its file, and a `declare class`. `super(..)`
+  and `super().__init__()` never lead to a class.
+- Code that only names the class, as in a type or `isinstance`, makes no object.
+
+`ledgerful index --incremental` reads the scripts and Python files of an older index once more
+and builds the call graph anew.
 
 ### A module that is one function (0814)
 

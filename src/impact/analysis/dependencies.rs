@@ -156,12 +156,26 @@ pub(crate) fn outside_user<'a>(
     })
 }
 
-/// "calls", or "uses" for a file that names a function outside any function or a
+/// Whether the only changed symbols that `coupling` can lead to are classes.
+fn is_class(packet: &ImpactPacket, coupling: &StructuralCoupling) -> bool {
+    let symbols = packet
+        .changes
+        .iter()
+        .flat_map(|c| c.symbols.iter().flatten());
+    let mut named = symbols
+        .filter(|s| s.name == coupling.callee_symbol_name)
+        .peekable();
+    named.peek().is_some() && named.all(|s| s.kind == SymbolKind::Class)
+}
+
+/// "calls", "makes" for a class whose object is made (0899), or "uses" for a file that names a function outside any function or a
 /// function that is handed over by name.
 pub(crate) fn use_verb(packet: &ImpactPacket, coupling: &StructuralCoupling) -> &'static str {
     let blast = packet.blast_radius.as_ref();
     if coupling.is_file_use() || blast.is_some_and(|blast| only_by_name(blast, coupling)) {
         "uses"
+    } else if is_class(packet, coupling) {
+        "makes"
     } else {
         "calls"
     }

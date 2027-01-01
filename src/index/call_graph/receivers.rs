@@ -6,7 +6,7 @@
 
 use super::types::{
     CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, LOADED_CALL, OWN_EVIDENCE, ThisMark,
-    VALUE_EVIDENCE, constructed, init_mark, this_mark,
+    VALUE_EVIDENCE, constructed, init_mark, made_mark, this_mark,
 };
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{
@@ -579,7 +579,9 @@ impl<'c> Receivers<'c> {
         let Some(at) = call.at.filter(|_| constructs || mark.is_some()) else {
             return nothing;
         };
+        let made = made_mark(evidence).is_some();
         if mark.is_none()
+            && !made
             && !*self
                 .imports
                 .get_or_init(|| imports_something(self.path, self.content))
@@ -593,16 +595,16 @@ impl<'c> Receivers<'c> {
         else {
             return nothing;
         };
+        // A parameter or a local of a script can have the name of the class.
+        let shadowed =
+            || evidence.starts_with("new_expr:") && scopes.hidden(&call.callee_name, at).class;
         match mark {
             // The marks are given only where the name of the base is bound once
             // in a script, or means that of the module in Python.
             Some(InitMark::Base(base)) if python => (scopes.find_top(base), false),
-            Some(InitMark::Base(base)) => (scopes.find(base, at), false),
-            Some(InitMark::Own(_)) => {
-                let shadowed =
-                    evidence.starts_with("new_expr:") && scopes.hidden(&call.callee_name, at).class;
-                (Vec::new(), shadowed)
-            }
+            Some(InitMark::Base(base)) => (scopes.find(base, at), made && shadowed()),
+            Some(InitMark::Own(_)) => (Vec::new(), shadowed()),
+            None if made => (Vec::new(), shadowed()),
             None => {
                 let name = call.callee_name.split('.').next().unwrap_or_default();
                 (scopes.find(name, at), false)
