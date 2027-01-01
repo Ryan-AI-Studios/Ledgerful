@@ -199,3 +199,31 @@ fn an_edit_of_the_axum_mounts_alone_gives_the_rows_of_a_fresh_index__slow() {
     let (_other, fresh) = indexed(&moved);
     assert_eq!(stored(&root), stored(&fresh));
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn a_module_file_only_for_tests_gives_no_prefix__slow() {
+    let (_tmp, root) = indexed(MAIN);
+    let before = routes(&root);
+    let harness = "use axum::Router;\n\
+         pub fn test_app() -> Router {\n\
+         \x20   Router::new().nest(\"/test\", crate::handlers::router())\n\
+         }\n";
+    write(&root, "src/harness.rs", harness);
+    let main = format!("{MAIN}\n#[cfg(test)]\nmod harness;\n");
+    write(&root, "src/main.rs", &main);
+    ledgerful(&root, &["index", "--incremental"]);
+    assert_eq!(routes(&root), before);
+    ledgerful(&root, &["index", "--analyze-graph"]);
+    assert_eq!(routes(&root), before);
+
+    // The edit of the declaration alone makes it part of the program, which then
+    // mounts the router in two ways.
+    write(&root, "src/main.rs", &main.replace("#[cfg(test)]\n", ""));
+    ledgerful(&root, &["index", "--incremental"]);
+    let both = routes(&root);
+    assert!(both.contains(&"GET /items".to_string()), "{both:?}");
+    write(&root, "src/main.rs", &main);
+    ledgerful(&root, &["index", "--incremental"]);
+    assert_eq!(routes(&root), before);
+}

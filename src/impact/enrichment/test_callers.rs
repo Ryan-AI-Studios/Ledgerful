@@ -2,9 +2,9 @@
 
 use crate::impact::packet::StructuralCoupling;
 use crate::impact::path_class::normalize_path;
-use crate::index::languages::rust::symbols::cfg_attr_is_exact_test;
-use crate::index::resolve::{META_MOD_FILE, is_callable_kind};
+use crate::index::resolve::is_callable_kind;
 use crate::index::test_mapping::is_test_path;
+use crate::index::test_modules;
 use miette::{IntoDiagnostic, Result};
 use rusqlite::Connection;
 use std::collections::HashMap;
@@ -19,9 +19,7 @@ struct Row {
     marked: bool,
     /// `#[cfg(test)]` stands on it, such as on a test module.
     test_only: bool,
-    /// `#[cfg(test)] mod name;`, the only declaration of this name in its file and
-    /// without `#[path]`: `modFile` is then empty. Declarations of one name share
-    /// a row that has the attribute of the last and the `modFile` of all.
+    /// See [`test_modules::loads_test_file`].
     loads_test_file: bool,
 }
 
@@ -81,34 +79,13 @@ impl Rows<'_> {
         Ok(named.peek().is_some() && named.all(|row| row.marked || in_test_item(row, rows)))
     }
 
-    /// `#[cfg(test)] mod support;` in `a.rs` or `a/mod.rs` makes `a/support.rs`,
-    /// `a/support/mod.rs` and every file below `a/support/` code for tests only.
+    /// See [`test_modules::only_for_tests`].
     fn in_test_module_file(&mut self, path: &str) -> Result<bool> {
-        let Some(file) = path.strip_suffix(".rs") else {
-            return Ok(false);
-        };
-        let mut module = file.strip_suffix("/mod").unwrap_or(file);
-        while let Some((parent, name)) = module.rsplit_once('/') {
-            let mut declared = false;
-            let mut production = false;
-            // A module can be declared by the library and by the program.
-            for file in [".rs", "/mod.rs", "/lib.rs", "/main.rs"] {
-                for row in self.of(&format!("{parent}{file}"))? {
-                    if row.kind == "Module" && row.name == name {
-                        declared = true;
-                        production |= !row.loads_test_file;
-                    }
-                }
-            }
-            if declared && !production {
-                return Ok(true);
-            }
-            if parent.rsplit('/').next() == Some("src") {
-                break;
-            }
-            module = parent;
-        }
-        Ok(false)
+        test_modules::only_for_tests(path, |file, name| {
+            let rows = self.of(file)?.iter();
+            let modules = rows.filter(|row| row.kind == "Module" && row.name == name);
+            Ok(modules.map(|row| row.loads_test_file).collect())
+        })
     }
 }
 
@@ -151,15 +128,14 @@ fn rows_of(conn: &Connection, path: &str) -> Result<Vec<Row>> {
             let metadata: serde_json::Value = metadata
                 .and_then(|raw| serde_json::from_str(&raw).ok())
                 .unwrap_or_default();
-            let test_only = metadata["cfg"].as_str().is_some_and(cfg_attr_is_exact_test);
             Ok(Row {
                 name: row.get(0)?,
                 kind: row.get(4)?,
                 start: row.get(1)?,
                 end: row.get(2)?,
                 marked: metadata["test"] == "true",
-                test_only,
-                loads_test_file: test_only && metadata[META_MOD_FILE] == "",
+                test_only: test_modules::is_test_item(&metadata),
+                loads_test_file: test_modules::loads_test_file(&metadata),
             })
         })
         .into_diagnostic()?;
