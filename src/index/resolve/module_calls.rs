@@ -882,10 +882,13 @@ fn class_of<'a>(
     file_id: i64,
     name: &str,
 ) -> Option<&'a ResolveCandidate> {
-    let named: &'a Vec<ResolveCandidate> = input.candidates_by_qualified.get(name)?;
-    let mut classes = named
-        .iter()
-        .filter(|c| c.file_id == file_id && c.symbol_kind == "Class");
+    // A name without a class around it is only in the table of bare names.
+    let named: &'a Vec<ResolveCandidate> = input.candidates_by_bare_name.get(name)?;
+    let mut classes = named.iter().filter(|c| {
+        c.file_id == file_id
+            && c.symbol_kind == "Class"
+            && (c.qualified_name.is_empty() || c.qualified_name == name)
+    });
     classes
         .next()
         .filter(|_| classes.next().is_none() && !input.minified(file_id))
