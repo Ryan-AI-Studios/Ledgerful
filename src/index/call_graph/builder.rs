@@ -10,9 +10,9 @@ use crate::index::resolve::{
     ResolveResult, RustFacts, build_resolve_maps, file_facts, file_family, has_method,
     is_callable_kind, resolve_callee, resolve_candidate_from_row, resolve_constructed,
     resolve_constructor, resolve_given, resolve_go, resolve_itself, resolve_java, resolve_loaded,
-    resolve_made, resolve_member, resolve_module_call, resolve_on_object, resolve_own_name,
-    resolve_required, resolve_script_method, resolve_tag, resolve_this, resolve_value,
-    rust_method_call, unlinked_call,
+    resolve_made, resolve_member, resolve_module_call, resolve_on_object, resolve_order,
+    resolve_own_name, resolve_required, resolve_script_method, resolve_tag, resolve_this,
+    resolve_value, rust_method_call, unlinked_call,
 };
 use crate::index::symbols::{Symbol, SymbolKind};
 use crate::index::types::{ProjectSymbol, symbol_to_project_symbol};
@@ -34,7 +34,8 @@ use super::sight::Sight;
 use super::state;
 use super::types::{
     ABOVE_EVIDENCE, CallEdge, CallGraphStats, CallKind, ITSELF_EVIDENCE, LOADED_CALL, OWN_EVIDENCE,
-    ResolutionStatus, VALUE_EVIDENCE, constructed, init_mark, stored_evidence, this_mark,
+    ResolutionStatus, VALUE_EVIDENCE, constructed, init_mark, order_mark, stored_evidence,
+    this_mark,
 };
 
 /// The columns of a `project_symbols` row that the edges of its file need.
@@ -518,6 +519,8 @@ pub(crate) fn resolve_edge(call: &CallEdge, input: ResolveInput<'_>) -> ResolveR
     }
     resolve_made(&input)
         .or_else(|| resolve_member(&input, call))
+        // `self.name()` by the order of Python through all classes above (0906).
+        .or_else(|| resolve_order(&input, order_mark(&call.evidence)?.1))
         .unwrap_or(found)
 }
 
@@ -569,6 +572,14 @@ fn resolve_written(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
         _ if call.evidence.ends_with(ITSELF_EVIDENCE) => resolve_itself(input),
         _ if call.evidence.ends_with(OWN_EVIDENCE) => resolve_own_name(&input),
         _ if this_mark(&call.evidence).is_some() => resolve_this(&input, &call.evidence),
+        // A use of `self.name` that only the order of the classes says (0906):
+        // never that of another name, as without its mark it was no use at all.
+        CallKind::Direct
+            if call.evidence.starts_with(VALUE_EVIDENCE)
+                && order_mark(&call.evidence).is_some() =>
+        {
+            unlinked_call(&call.callee_name)
+        }
         CallKind::Direct if call.evidence.starts_with(VALUE_EVIDENCE) => resolve_value(input),
         CallKind::Direct if call.evidence.starts_with("jsx:") => resolve_tag(&input),
         // `<UI.Box />` goes where `UI.Box()` does when an import says which `UI`

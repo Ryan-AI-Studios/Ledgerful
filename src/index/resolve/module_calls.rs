@@ -6,6 +6,7 @@
 //! sure target is an answer. In doubt there is none and the call is resolved as
 //! any other.
 
+use super::class_order::{Node, order_of};
 use super::imports::{Imports, function_of_module, functions};
 use super::{
     Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
@@ -16,8 +17,8 @@ use crate::index::call_graph::{
     made_mark, this_mark,
 };
 use crate::index::module_exports::{
-    CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE, GIVEN_MEMBER,
-    GIVEN_NAME, GIVEN_OBJECT, GIVEN_RETURN, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
+    CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_BASES, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE,
+    GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_RETURN, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
 };
 use std::collections::HashSet;
 
@@ -114,6 +115,25 @@ impl Answer<'_> {
     }
 }
 
+/// Which class a name is, for the order of Python (0906).
+enum Found {
+    /// The module does not have the name.
+    Nothing,
+    One(Node),
+    /// Not surely one class.
+    Doubt,
+}
+
+impl Found {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Nothing, found) | (found, Self::Nothing) => found,
+            (Self::One(a), Self::One(b)) if a == b => Self::One(a),
+            _ => Self::Doubt,
+        }
+    }
+}
+
 struct Search<'s, 'a> {
     input: &'s ResolveInput<'a>,
     imports: Imports<'a>,
@@ -160,7 +180,30 @@ fn submodule(module: &str, member: &str) -> String {
     }
 }
 
-impl<'a> Search<'_, 'a> {
+impl<'s, 'a> Search<'s, 'a> {
+    /// A search for a Python file; `None` for a caller in another language.
+    fn python(input: &'s ResolveInput<'a>) -> Option<Self> {
+        if input.family(input.caller_file_id)? != Family::Python {
+            return None;
+        }
+        Some(Self {
+            input,
+            imports: input.imports?,
+            python: true,
+            asked: HashSet::new(),
+            settled: false,
+            lacks: false,
+            held: false,
+            constructs: false,
+            itself: true,
+            called: false,
+            written: false,
+            object: false,
+            member: None,
+            climbs: 0,
+        })
+    }
+
     fn row(&self, file_id: i64, key: &str) -> Option<&'a str> {
         let bindings: &'a super::FileBindings = self.imports.bindings;
         Some(bindings.get(&file_id)?.get(key)?.source_path.as_str())
@@ -535,6 +578,180 @@ impl<'a> Search<'_, 'a> {
         }
     }
 
+    /// The class that the file `file_id` gives another one as `name` (0906).
+    /// `asked` ends a cycle of imports.
+    fn class_given(
+        &self,
+        file_id: i64,
+        name: &str,
+        depth: usize,
+        asked: &mut HashSet<(i64, String)>,
+    ) -> Found {
+        if depth > MAX_DEPTH || self.row(file_id, GIVEN).is_none() {
+            return Found::Doubt;
+        }
+        let mut found = Found::Nothing;
+        if !asked.insert((file_id, name.to_string())) {
+            return found;
+        }
+        let Some(rows) = self.row(file_id, &format!("{GIVEN_NAME}{name}")) else {
+            // `*` leaves out private names.
+            if name.starts_with('_') {
+                return found;
+            }
+            for module in self
+                .row(file_id, GIVEN_STAR)
+                .into_iter()
+                .flat_map(str::lines)
+            {
+                // A module that is not here can give the name too.
+                found = found.and(match self.file_of(file_id, module) {
+                    Some(file) => self.class_given(file, name, depth + 1, asked),
+                    None => Found::Doubt,
+                });
+            }
+            return found;
+        };
+        for row in rows.lines() {
+            let next = match row.split('\t').collect::<Vec<_>>().as_slice() {
+                ["class", owner] => Found::One(Node::Class(file_id, (*owner).to_string())),
+                ["from", module, member] => match self.file_of(file_id, module) {
+                    Some(file) => match self.class_given(file, member, depth + 1, asked) {
+                        Found::Nothing => Found::Doubt,
+                        given => given,
+                    },
+                    None => self.class_outside(module, member),
+                },
+                _ => Found::Doubt,
+            };
+            found = found.and(next);
+        }
+        found
+    }
+
+    /// The class `name` of the module `module` that no file of the project is.
+    fn class_outside(&self, module: &str, name: &str) -> Found {
+        if self.imports.index.python_outside(module) {
+            Found::One(Node::Outside(format!("{module}\t{name}")))
+        } else {
+            Found::Doubt
+        }
+    }
+
+    /// The class `lib.Base` that the file `file_id` writes as a base, `lib`
+    /// being a module that it imports (0906).
+    fn class_through(&self, file_id: i64, path: &str) -> Found {
+        let Some((holder, name)) = path.split_once('.') else {
+            return Found::Doubt;
+        };
+        let Some(rows) = self.row(file_id, &format!("{GIVEN_NAME}{holder}")) else {
+            return Found::Doubt;
+        };
+        let mut found = Found::Nothing;
+        for row in rows.lines() {
+            let (module, member) = match row.split('\t').collect::<Vec<_>>().as_slice() {
+                ["mod", module] => (*module, None),
+                ["from", module, member] => (*module, Some(*member)),
+                _ => return Found::Doubt,
+            };
+            let of = ModuleRef {
+                module: module.to_string(),
+                member: member.map(str::to_string),
+            };
+            let next = match self.module(file_id, &of, 0) {
+                Some(file) => match self.class_given(file, name, 0, &mut HashSet::new()) {
+                    Found::Nothing => Found::Doubt,
+                    given => given,
+                },
+                None => {
+                    let module = member
+                        .map_or_else(|| module.to_string(), |member| submodule(module, member));
+                    self.class_outside(&module, name)
+                }
+            };
+            found = found.and(next);
+        }
+        found
+    }
+
+    /// The bases of the class `name` of the file `file_id` in their written
+    /// order (0906); `None` when one of them is not sure. `closed` is set for a
+    /// class that answers a lookup in its own way.
+    fn bases_of(&self, file_id: i64, name: &str, closed: &mut bool) -> Option<Vec<Node>> {
+        let Some(row) = self.row(file_id, &format!("{GIVEN_BASES}{name}")) else {
+            // Without that row only a class with one for objects has no bases.
+            let object = self.row(file_id, &format!("{GIVEN_OBJECT}{name}"));
+            return object.map(|_| Vec::new());
+        };
+        let mut bases = Vec::new();
+        for line in row.lines() {
+            let found = match line.split('\t').collect::<Vec<_>>().as_slice() {
+                ["closed"] => {
+                    *closed = true;
+                    continue;
+                }
+                ["class", name] => Found::One(Node::Class(file_id, (*name).to_string())),
+                ["base", name] => self.class_given(file_id, name, 0, &mut HashSet::new()),
+                ["through", path] => self.class_through(file_id, path),
+                ["outside", name] => Found::One(Node::Outside(format!("builtins\t{name}"))),
+                _ => Found::Doubt,
+            };
+            let Found::One(base) = found else {
+                return None;
+            };
+            bases.push(base);
+        }
+        Some(bases)
+    }
+
+    /// The method `method` that an object of the class `name` of the file
+    /// `file_id` has by the order of Python through all its bases (0906). Only
+    /// for a class with bases. `None` in doubt.
+    fn method_by_order(
+        &mut self,
+        file_id: i64,
+        name: &str,
+        method: &str,
+    ) -> Option<&'a ResolveCandidate> {
+        self.row(file_id, &format!("{GIVEN_BASES}{name}"))
+            .filter(|row| row.lines().any(|line| line != "closed"))?;
+        let mut closed = false;
+        let start = Node::Class(file_id, name.to_string());
+        let line = order_of(start, &mut |file_id: i64, name: &str| {
+            self.bases_of(file_id, name, &mut closed)
+        })?;
+        // `self.name = ..` of any class of the order hides the method from its
+        // objects (0845).
+        let takes = |node: &Node| match node {
+            Node::Class(file_id, name) => self
+                .row(*file_id, &format!("{GIVEN_OBJECT}{name}"))
+                .is_some_and(|values| values.lines().any(|value| value == method)),
+            Node::Outside(_) => false,
+        };
+        if closed || line.all.iter().any(takes) {
+            return None;
+        }
+        // Python changes `__name` to hold the name of its class.
+        let private = method.starts_with("__") && !method.ends_with("__");
+        self.object = true;
+        // Where the order is not known further, nothing is found either.
+        for (at, node) in line.next.iter().enumerate() {
+            // A class from outside can have the method.
+            let Node::Class(file_id, name) = node else {
+                return None;
+            };
+            if private && at > 0 {
+                return None;
+            }
+            match self.method_of_class(*file_id, name, method) {
+                Answer::One(target) => return Some(target),
+                Answer::Nothing => {}
+                Answer::Doubt => return None,
+            }
+        }
+        None
+    }
+
     /// What `owner.name = Y` of the file `file_id` gives: the function `Y`,
     /// and for `new owner.name()` also the constructor of the class `Y` (0846).
     fn member_in(&mut self, file_id: i64, owner: &str, name: &str, constructs: bool) -> Answer<'a> {
@@ -634,17 +851,59 @@ fn target_of<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveCan
         });
         return same.then_some(target);
     }
-    let mut made = made;
-    loop {
-        let found = match made.returned.as_deref() {
-            Some(returned) => resolve_returned(input, &made.method, returned),
-            None => resolve_one(input, made),
-        };
-        if found.is_some() {
-            return found;
-        }
-        made = made.otherwise.as_deref()?;
+    let tried = || std::iter::successors(Some(made), |made| made.otherwise.as_deref());
+    let found = tried().find_map(|made| match made.returned.as_deref() {
+        Some(returned) => resolve_returned(input, &made.method, returned, false),
+        None => resolve_one(input, made),
+    });
+    // Only then the order of Python through all bases (0906).
+    found.or_else(|| {
+        tried().find_map(|made| match made.returned.as_deref() {
+            Some(returned) => resolve_returned(input, &made.method, returned, true),
+            None => ordered_one(input, made),
+        })
+    })
+}
+
+/// The method that the class of `made` has by the order of Python (0906). All
+/// classes that the name can be have to mean the same one.
+fn ordered_one<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveCandidate> {
+    let mut search = Search::python(input)?;
+    let caller = input.caller_file_id;
+    if let Some(class) = made.own.as_deref() {
+        return search.method_by_order(caller, class, &made.method);
     }
+    let mut found: Option<&ResolveCandidate> = None;
+    for of in &made.from {
+        let (file, class) = match (made.within.as_deref(), of.member.as_deref()) {
+            (Some(class), _) => (search.module(caller, of, 0)?, class),
+            (None, Some(member)) => (search.file_of(caller, &of.module)?, member),
+            (None, None) => return None,
+        };
+        let Found::One(Node::Class(file, class)) =
+            search.class_given(file, class, 0, &mut HashSet::new())
+        else {
+            return None;
+        };
+        let target = search.method_by_order(file, &class, &made.method)?;
+        if found.is_some_and(|other| other.symbol_id != target.symbol_id) {
+            return None;
+        }
+        found = Some(target);
+    }
+    found
+}
+
+/// `self.name()` or `cls.name()` in a method of the class `class` of the calling
+/// file, by the order of Python through all classes above it (0906).
+pub(crate) fn resolve_order(input: &ResolveInput<'_>, class: &str) -> Option<ResolveResult> {
+    let method = input
+        .callee_name
+        .rsplit_once('.')
+        .map_or(input.callee_name, |(_, method)| method);
+    Search::python(input)?
+        .method_by_order(input.caller_file_id, class, method)
+        .map(resolved)
 }
 
 /// The method `method` of the class that the return type of a call names
@@ -653,29 +912,10 @@ fn resolve_returned<'a>(
     input: &ResolveInput<'a>,
     method: &str,
     returned: &Returned,
+    ordered: bool,
 ) -> Option<&'a ResolveCandidate> {
-    if input.family(input.caller_file_id)? != Family::Python {
-        return None;
-    }
     // A search keeps what it has asked and climbed, so each step has its own.
-    let search = || {
-        Some(Search {
-            input,
-            imports: input.imports?,
-            python: true,
-            asked: HashSet::new(),
-            settled: false,
-            lacks: false,
-            held: false,
-            constructs: false,
-            itself: true,
-            called: false,
-            written: false,
-            object: false,
-            member: None,
-            climbs: 0,
-        })
-    };
+    let search = || Search::python(input);
     // A call through a module comes before a method, as for a direct call.
     let mut function = match returned.function.as_ref() {
         Some(called) => search()?.function(called),
@@ -718,11 +958,22 @@ fn resolve_returned<'a>(
         }
         None => (function.file_id, class, false),
     };
-    search.written = true;
-    search.object = true;
-    search.climbs = MAX_ABOVE;
-    let Answer::One(target) = search.method_given(file, class, method, 0) else {
-        return None;
+    let target = if ordered {
+        // By the order of Python through all bases of that class (0906).
+        let Found::One(Node::Class(at, name)) =
+            search.class_given(file, class, 0, &mut HashSet::new())
+        else {
+            return None;
+        };
+        search.method_by_order(at, &name, method)?
+    } else {
+        search.written = true;
+        search.object = true;
+        search.climbs = MAX_ABOVE;
+        let Answer::One(target) = search.method_given(file, class, method, 0) else {
+            return None;
+        };
+        target
     };
     let owner = target
         .qualified_name

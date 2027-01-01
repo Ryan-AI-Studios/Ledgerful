@@ -721,11 +721,42 @@ first, as with a plain name, so `kit.run()` is `Kit.run`. A field keeps its writ
   on an object other than `self` and `cls` counts;
 - `await lib.Kit()`.
 
-Not linked: a base class written with a dot, `x = lib.make().run()` in one expression, and
-TypeScript and JavaScript.
+Not linked: `x = lib.make().run()` in one expression, and TypeScript and JavaScript. A base
+written with a dot is followed by [the order of the classes](#python-classes-with-several-bases-0906).
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### Python classes with several bases (0906)
+
+A class with mixins or interfaces asks its bases in the order that Python computes (C3): for
+`class D(B, C)` with `B(A)` and `C(A)` that is `D, B, C, A`, so a method of `C` comes before
+that of `A`. Where the rules above give no target, the method is looked up in this order,
+through all bases, also imported ones and those above them in other files. It counts for a call
+on an object or on the class (`Kit().run()`, `kit.run()`, `Kit.run(x)`, a typed parameter,
+field or return type) and for `self.run()` and `cls.run()` in a method of the class. A base
+written as `lib.Base` counts when `lib` is a module that the file imports and binds to nothing
+else. A class reached by two import names is one class. At most 30 classes of the project are
+in one order.
+
+A class from outside the project (also `Exception` or `dict` of Python itself) can have the
+method, so the search ends when its turn comes: a class before it counts, one after it does
+not. Its own classes above it are not read. They can decide which of two classes Python asks
+next, so the order is followed only as far as the written bases of the project's classes
+settle it: after `class V(Mixin, Other)` with `Mixin` from outside, `Other` is not asked.
+
+No target is given when
+
+- a base is not sure: bound twice, behind `from a import *`, a call such as `mix(A)`,
+  `a.b.Base` with two dots, or `lib.Base` of a module of the project that does not have it;
+- Python refuses the order (`class X(A, B)` with `B(A)`) or the bases form a circle;
+- a class of the order gives the name a value, also `self.name = ..` in one of its methods, or
+  defines `__getattribute__`, or has a metaclass other than `ABCMeta`;
+- a class before the one with the method has a decorator that does not keep its methods, is
+  declared inside a function or a class, or shares its name with another class of its file;
+- the name is private (`__run`) and the method is not in the class itself.
+
+`super().name()`, constructors and the fields of a class above are as before.
 
 ### A method from a class above an imported one (0898)
 
@@ -740,14 +771,15 @@ and so on, up to a limit of about 15 classes. The method goes to the nearest cla
   [`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported base that stands
   beside other bases, in any class of that file, is asked alone, without the classes above it,
   because Python can ask one of the others first. Of the classes of one file at most five are
-  asked.
+  asked. Where this gives no method,
+  [the order through all bases](#python-classes-with-several-bases-0906) is asked.
 
 The search ends without a link at
 
 - a class that gives the name a value, a field, a property or an accessor, also
   `constructor(private run: F)`;
-- a base from outside the project, one behind `from a import *`, one written with a dot
-  (`lib.Base`) or as a call (`mix(A)`), and a class name that its file binds twice;
+- a base from outside the project, one behind `from a import *`, in a script one written with a
+  dot, one written as a call (`mix(A)`), and a class name that its file binds twice;
 - a private name (`__run`, `#run`);
 - a script class whose prototype the file writes the name to (0900).
 
@@ -912,11 +944,12 @@ has to be declared above the class, outside functions and classes or beside the 
 As for a constructor, a base whose name the file binds to anything else, in any scope, is not
 followed.
 
-With several bases Python's order is followed only when every class above is in the file and
-none is met twice. `ABC`, `Generic[T]` and `Protocol` do not count as bases when the file
-imports them from `abc`, `typing` or `typing_extensions` (0898). Otherwise only the first base of the first such class is asked, and for
-`super()` in a class with several bases that is always so, because the next class depends on
-the object.
+`ABC`, `Generic[T]` and `Protocol` do not count as bases when the file imports them from
+`abc`, `typing` or `typing_extensions` (0898). With several bases, what the file alone says is
+Python's order when every class above is in the file and none is met twice, and else only up
+to the first base of the first such class. `self.name()` and `cls.name()` then go on to
+[the order through all bases](#python-classes-with-several-bases-0906). `super().name()` does
+not, because the next class depends on the object.
 
 A name is not linked when it can hold something else:
 
@@ -943,10 +976,10 @@ Not linked:
 - `type(self).name()`, `self().name()` and `getattr(self, "name")()`. `Kit.name(self)` is a
   [call on a class](#a-method-called-on-a-class-in-python-0850);
 - `self.other.name()`, unless the class of the field `other` is known (0847, above);
-- a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
-  `from a import *` gives, and of a class above an imported base that stands beside other
-  bases. `self.assertEqual()` of a
-  test class therefore has no target;
+- a method of a base from outside the project, such as `unittest.TestCase`, and of a base that
+  `from a import *` gives. `self.assertEqual()` of a test class therefore has no target;
+- `super().name()` with a base written with a dot, or one of a class above an imported base
+  that stands beside other bases;
 - `super(Other, self)` with another class than the one around the code;
 - the `self` of a method that a method of a class written inside it uses.
 

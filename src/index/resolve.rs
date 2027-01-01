@@ -19,6 +19,7 @@ use crate::index::test_mapping::is_test_path;
 use std::collections::{HashMap, HashSet};
 
 mod c_family;
+mod class_order;
 pub(crate) use c_family::{
     C_FACTS, C_FACTS_KEY, INCLUDES_BINDING, META_C_DECLARATION, META_C_INTERNAL, META_C_OUTSIDE,
     META_C_SCOPE, UNKNOWN_SCOPE, c_definitions,
@@ -40,7 +41,7 @@ pub(crate) use java::{JAVA_FACTS, JAVA_FACTS_KEY, resolve_java};
 pub use module_calls::{Called, Made, ModuleRef, Returned};
 pub(crate) use module_calls::{
     resolve_constructed, resolve_constructor, resolve_given, resolve_made, resolve_member,
-    resolve_module_call, resolve_super,
+    resolve_module_call, resolve_order, resolve_super,
 };
 mod reach;
 pub use reach::{Around, Hidden, Reach, RustFacts};

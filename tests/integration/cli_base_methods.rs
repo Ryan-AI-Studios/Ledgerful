@@ -187,7 +187,7 @@ class Own(Middle):
         super().run()
 "#;
 
-/// `Mixed` could be asked before what is above `Middle`.
+/// `Mixed` is asked before what is above `Middle`, and with it (0906).
 const PY_BOTH: &str = r#"from pkg.bases import Middle, Mixed
 
 
@@ -310,7 +310,10 @@ fn python_methods_of_imported_bases__slow() {
             "app.py:made -> pkg/root.py:Root.run",
             "app.py:named -> pkg/root.py:Root.run",
             "app.py:typed -> pkg/root.py:Root.run",
+            // 0906: by the order of Python, `Several Middle Mixed Root Other`.
+            "both.py:Several.go -> pkg/root.py:Root.run",
             "both.py:Several.near -> pkg/bases.py:Middle.stop",
+            "both.py:made_of_both -> pkg/root.py:Root.run",
             "own_names.py:Kit.go -> pkg/root.py:Root.run",
             "own_names.py:Plain.go -> pkg/names.py:Generic.stop",
         ]

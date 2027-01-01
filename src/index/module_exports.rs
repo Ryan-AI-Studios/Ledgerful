@@ -47,6 +47,11 @@
 //! one that the file imports under this name, or `other` where the order or the
 //! class is not sure.
 //!
+//! A row [`GIVEN_BASES`] with a class name holds the bases of a class of Python
+//! as written, one a line (0906), see `SelfClasses::written_rows`, for the order
+//! in which Python asks them. A class with a row [`GIVEN_OBJECT`] and without
+//! this one has none.
+//!
 //! A row [`GIVEN_SEVERAL`] with a name says that a class of Python has this
 //! imported class and others as bases: Python can ask those before the classes
 //! above it.
@@ -96,6 +101,7 @@ pub(crate) const GIVEN_MEMBER: &str = "#member:";
 pub(crate) const GIVEN_ABOVE: &str = "#above:";
 pub(crate) const GIVEN_SEVERAL: &str = "#several:";
 pub(crate) const GIVEN_RETURN: &str = "#ret:";
+pub(crate) const GIVEN_BASES: &str = "#bases:";
 /// What a written type can take from a script beside its values (0847).
 pub(crate) const GIVEN_TYPE: &str = "#type:";
 /// The kind of these rows.
@@ -174,6 +180,7 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     );
     let mut objects: Vec<(&str, BTreeSet<&str>)> = Vec::new();
     let mut several = BTreeSet::new();
+    let mut written: Vec<(&str, String)> = Vec::new();
     let (built, bare): (Vec<(&str, &str)>, Vec<&str>) = if python {
         let classes = constructors::python_classes(root, content);
         // Also without a class that gets rows of its own, as `several` is for the
@@ -188,6 +195,14 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
             let mut values = read.object_values();
             let plain = classes.objects();
             objects.extend(plain.filter_map(|name| Some((name, values.remove(name)?))));
+            // A class with a row of `#obj:` and none of `#bases:` has no bases.
+            let listed: HashSet<&str> = objects.iter().map(|(name, _)| *name).collect();
+            written.extend(
+                read.written_rows()
+                    .iter()
+                    .filter(|(name, lines)| !lines.is_empty() || !listed.contains(name))
+                    .map(|(name, lines)| (*name, lines.join("\n"))),
+            );
         }
         (classes.declaring().collect(), classes.bare().collect())
     } else {
@@ -204,6 +219,11 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         above
             .into_iter()
             .map(|(name, lines)| row(format!("{GIVEN_ABOVE}{name}"), lines)),
+    );
+    rows.extend(
+        written
+            .into_iter()
+            .map(|(name, lines)| row(format!("{GIVEN_BASES}{name}"), lines)),
     );
     rows.extend(
         several

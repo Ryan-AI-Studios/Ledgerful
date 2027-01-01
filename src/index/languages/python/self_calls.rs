@@ -2,16 +2,49 @@
 //!
 //! Only the parse knows the class around the code, so it decides here and says
 //! so with the marks of `this.name` of a script (0816), see [`THIS_EVIDENCE`]
-//! and [`SUPER_EVIDENCE`].
+//! and [`SUPER_EVIDENCE`]. Where the order of the classes above is not known
+//! from the file, the class is said too, see [`ORDER_EVIDENCE`] (0906).
 
 use super::calls::{imported_names, parameter_names};
-use crate::index::call_graph::{SUPER_EVIDENCE, THIS_EVIDENCE};
-use crate::index::module_exports::constructors::{PythonClasses, python_bases};
+use crate::index::call_graph::{ORDER_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE};
+use crate::index::module_exports::constructors::{PythonClasses, written_bases};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tree_sitter::Node;
 
 /// How many classes are followed above the one around the code.
 const MAX_STEPS: usize = 5;
+
+/// Classes of Python itself that a class can have as a base without an import.
+const BUILTIN_BASES: &[&str] = &[
+    "ArithmeticError",
+    "AssertionError",
+    "AttributeError",
+    "BaseException",
+    "DeprecationWarning",
+    "Exception",
+    "IOError",
+    "ImportError",
+    "IndexError",
+    "KeyError",
+    "LookupError",
+    "NotImplementedError",
+    "OSError",
+    "RuntimeError",
+    "StopIteration",
+    "TypeError",
+    "UserWarning",
+    "ValueError",
+    "Warning",
+    "bytes",
+    "dict",
+    "float",
+    "frozenset",
+    "int",
+    "list",
+    "set",
+    "str",
+    "tuple",
+];
 
 /// What a method is to the call inside it.
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +63,10 @@ struct Class<'c> {
     scope: usize,
     /// Empty for a base that is no name.
     bases: Vec<&'c str>,
+    /// For each of `bases` its text when it is written with a dot, else empty.
+    dotted: Vec<&'c str>,
+    /// The class has another metaclass than `ABCMeta`.
+    metaclass: bool,
     /// A base says that the class makes classes.
     meta: bool,
     /// What calling `self.name` reaches: a `def` of the body.
@@ -57,6 +94,9 @@ struct Line<'c> {
     sure: usize,
     /// `self.name` is not looked up in the classes alone.
     closed: bool,
+    /// Every class above is of the file and none is met twice, so that `steps`
+    /// are the whole order of Python.
+    all_known: bool,
 }
 
 /// What a `def` in a class body declares.
@@ -98,6 +138,8 @@ pub(crate) struct SelfClasses<'c> {
     declared: HashMap<usize, Declared>,
     /// Each class by the byte where it starts.
     starts: HashMap<usize, usize>,
+    /// See [`SelfClasses::written_rows`].
+    written: Vec<(&'c str, Vec<String>)>,
 }
 
 impl<'c> SelfClasses<'c> {
@@ -134,6 +176,7 @@ impl<'c> SelfClasses<'c> {
         read.lines = (0..read.classes.len())
             .map(|class| read.line(class, modules, imports))
             .collect();
+        read.written = read.written_classes(modules, imports);
         read
     }
 
@@ -205,7 +248,8 @@ impl<'c> SelfClasses<'c> {
         };
         let name = self.text(name);
         let index = self.classes.len();
-        let (bases, _) = python_bases(node, self.content);
+        let (bases, metaclass) = written_bases(node, self.content);
+        let (bases, dotted) = bases.into_iter().unzip();
         let meta = node
             .child_by_field_name("superclasses")
             .is_some_and(|list| {
@@ -218,6 +262,8 @@ impl<'c> SelfClasses<'c> {
             start: node.start_byte(),
             scope: at.scope,
             bases,
+            dotted,
+            metaclass,
             meta,
             functions: HashSet::new(),
             values: HashSet::new(),
@@ -484,7 +530,132 @@ impl<'c> SelfClasses<'c> {
             steps,
             sure,
             closed,
+            all_known,
         }
+    }
+
+    /// See [`SelfClasses::written_rows`].
+    fn written_classes(
+        &self,
+        modules: &HashSet<&'c str>,
+        imports: &PythonClasses<'c>,
+    ) -> Vec<(&'c str, Vec<String>)> {
+        // `from a import *` can give any name, also that of a builtin.
+        let starred = self.content.contains("import *");
+        let mut found = Vec::new();
+        for (index, class) in self.classes.iter().enumerate() {
+            if class.scope != self.root || self.named.get(class.name) != Some(&Some(index)) {
+                continue;
+            }
+            let mut lines: Vec<String> = class
+                .bases
+                .iter()
+                .zip(&class.dotted)
+                .map(|(&base, &path)| {
+                    if base.is_empty() {
+                        return self.through(path, modules, imports);
+                    }
+                    match self.base(index, base, modules, imports) {
+                        Step::File(above) => format!("class\t{}", self.classes[above].name),
+                        Step::Imported(name) => format!("base\t{name}"),
+                        Step::Unknown
+                            if !starred
+                                && BUILTIN_BASES.contains(&base)
+                                && !self.bound.contains(base)
+                                && !self.named.contains_key(base)
+                                && !modules.contains(base)
+                                && imports.rebound(base) == 0 =>
+                        {
+                            format!("outside\t{base}")
+                        }
+                        Step::Unknown => "other".to_string(),
+                    }
+                })
+                .collect();
+            let own = "__getattribute__";
+            if class.meta
+                || class.metaclass
+                || class.functions.contains(own)
+                || class.values.contains(own)
+            {
+                lines.push("closed".to_string());
+            }
+            found.push((class.name, lines));
+        }
+        found
+    }
+
+    /// The line of the base `path`, written with a dot: one of a module that
+    /// only an import binds (0906).
+    fn through(
+        &self,
+        path: &str,
+        modules: &HashSet<&'c str>,
+        imports: &PythonClasses<'c>,
+    ) -> String {
+        match path.split_once('.') {
+            Some((module, name))
+                if name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && modules.contains(module)
+                    && !self.bound.contains(module)
+                    && !self.named.contains_key(module)
+                    && imports.rebound(module) == 0
+                    && !self.patched.contains(&(module, name)) =>
+            {
+                format!("through\t{path}")
+            }
+            _ => "other".to_string(),
+        }
+    }
+
+    /// By name, the bases of each class that is the only one of its name and is
+    /// declared outside functions and classes, as written (0906): `class` and
+    /// the name for one of the file, `base` and an imported name, `through` and
+    /// a name with a dot, `outside` and a builtin, or `other`. `closed` is a
+    /// class that answers a lookup in its own way.
+    pub(crate) fn written_rows(&self) -> &[(&'c str, Vec<String>)] {
+        &self.written
+    }
+
+    /// Whether the file or a class gives `name` of `step` another value.
+    fn held(&self, step: &Step<'c>, name: &str, above: bool) -> bool {
+        match *step {
+            Step::File(index) => {
+                let class = &self.classes[index];
+                (!above && class.attributes.contains(name))
+                    || self.patched.contains(&(class.name, name))
+            }
+            Step::Imported(base) => self.patched.contains(&(base, name)),
+            Step::Unknown => false,
+        }
+    }
+
+    /// The mark of `self.name()` or `cls.name()` in a method of the class
+    /// `start`: that of [`Self::mark`], and before it the class itself when the
+    /// order of Python through the classes above can say what the file alone
+    /// does not (0906).
+    pub(super) fn self_mark(&self, start: usize, name: &str) -> Option<String> {
+        let mark = self.mark(start, name, false);
+        let (Some(class), Some(line)) = (self.classes.get(start), self.lines.get(start)) else {
+            return mark;
+        };
+        let private = name.starts_with("__") && !name.ends_with("__");
+        let open = !line.all_known
+            && !private
+            && !line.closed
+            && class.scope == self.root
+            && self.named.get(class.name) == Some(&Some(start))
+            && !class.values.contains(name)
+            && !line.steps.iter().any(|step| self.held(step, name, false));
+        if !open
+            || mark
+                .as_deref()
+                .is_some_and(|m| m.starts_with(THIS_EVIDENCE))
+        {
+            return mark;
+        }
+        let today = mark.unwrap_or_default();
+        Some(format!("{ORDER_EVIDENCE}{}{today}", class.name))
     }
 
     pub(super) fn has_methods(&self) -> bool {
@@ -605,16 +776,7 @@ impl<'c> SelfClasses<'c> {
         let line = self.lines.get(start)?;
         // `self.__name` is changed to hold the class name, so no other class has it.
         let private = name.starts_with("__") && !name.ends_with("__");
-        let held = |step: &Step<'c>| match *step {
-            Step::File(index) => {
-                let class = &self.classes[index];
-                (!above && class.attributes.contains(name))
-                    || self.patched.contains(&(class.name, name))
-            }
-            Step::Imported(base) => self.patched.contains(&(base, name)),
-            Step::Unknown => false,
-        };
-        if (!above && line.closed) || line.steps.iter().any(held) {
+        if (!above && line.closed) || line.steps.iter().any(|step| self.held(step, name, above)) {
             return None;
         }
         // Which class comes after one with several bases depends on the object.
@@ -652,7 +814,7 @@ impl<'c> SelfClasses<'c> {
 
 #[cfg(test)]
 mod tests {
-    use crate::index::languages::python::extract_calls;
+    use crate::index::languages::python::{extract_calls, read_self_classes};
     use std::path::Path;
 
     /// The mark of every call of a method `x`, `-` for none.
@@ -809,7 +971,10 @@ mod tests {
                 "from m import B\nclass A(B):\n def __x(self): self.__x()\n def f(self): super().x()\n",
                 "this:A.__x super:B",
             ),
-            ("import m\nclass A(m.B):\n def f(self): self.x()\n", "-"),
+            (
+                "import m\nclass A(m.B):\n def f(self): self.x()\n",
+                "order:A",
+            ),
             (
                 "class B:\n def x(self): self.x = 1\nclass A(B):\n def x(self): pass\n def f(self): self.x()\n",
                 "-",
@@ -824,7 +989,7 @@ mod tests {
             ),
             (
                 "class A(B):\n def f(self): self.x()\nclass B:\n def x(self): pass\n",
-                "-",
+                "order:A",
             ),
         ]);
     }
@@ -836,9 +1001,9 @@ mod tests {
         let call = " def f(self): self.x()\n";
         check(&[
             (&format!("{classes}class A(B, C):\n{call}"), "this:C.x"),
-            (&format!("{classes}class A(B, C, D):\n{call}"), "-"),
+            (&format!("{classes}class A(B, C, D):\n{call}"), "order:A"),
             (&format!("{own}class A(B, D):\n{call}"), "this:B.x"),
-            (&format!("{own}class A(D, B):\n{call}"), "-"),
+            (&format!("{own}class A(D, B):\n{call}"), "order:A"),
             (
                 &format!("from m import D\n{own}class A(D, B):\n{call}"),
                 "super:D",
@@ -848,7 +1013,7 @@ mod tests {
                 &format!(
                     "class R:\n def x(self): pass\nclass B(R):\n pass\nclass C(R):\n def x(self): pass\nclass A(B, C):\n{call}"
                 ),
-                "-",
+                "order:A",
             ),
             (
                 &format!("{classes}class A(B, C):\n def f(self): super().x()\n"),
@@ -883,6 +1048,67 @@ mod tests {
         ]);
     }
 
+    /// The order of Python is asked where the file alone does not say it (0906).
+    #[test]
+    fn the_mark_of_the_order() {
+        let mixed = "from m import B\nclass A(B, C):\n";
+        let call = " def f(self): self.x()\n";
+        check(&[
+            (&format!("{mixed}{call}"), "super:B"),
+            (&format!("class A(B, C):\n{call}"), "order:A"),
+            (&format!("{mixed} def x(self): pass\n{call}"), "this:A.x"),
+            (&format!("{mixed} x = 1\n{call}"), "-"),
+            (&format!("{mixed} def g(self): self.x = 1\n{call}"), "-"),
+            (&format!("{mixed}{call}A.x = 1\n"), "-"),
+            (&format!("{mixed} def f(self): self.__x()\n"), "-"),
+            (
+                &format!("{mixed} def __getattribute__(self, n): pass\n{call}"),
+                "-",
+            ),
+            ("def g():\n class A(B, C):\n  def f(self): self.x()\n", "-"),
+            (&format!("{mixed}{call}class A:\n pass\n"), "-"),
+        ]);
+        let mark = marks(&format!("{mixed}{call}"));
+        assert_eq!(mark, ["super:B"]);
+        let evidence = extract_calls(Path::new("a.py"), &format!("{mixed}{call}"), &[]).unwrap();
+        assert_eq!(
+            evidence[0].evidence,
+            "method_call:self.x() #order:A #super:B"
+        );
+    }
+
+    /// The bases of each class as written, for the resolver (0906).
+    #[test]
+    fn the_bases_as_written() {
+        let content = "import lib\nimport pkg.sub\nfrom m import Taken\n\
+             class Own:\n pass\n\
+             class A(Own, Taken[int], lib.Base, lib.Base[int], ABC, object, Exception):\n pass\n\
+             class B(pkg.sub.Base, mix(Own), Gone, Later):\n pass\n\
+             class Later(metaclass=Meta):\n pass\n\
+             class C:\n def __getattribute__(self, n): pass\n\
+             def f():\n class Inner(Own):\n  pass\n\
+             class Twice(Own):\n pass\n\
+             class Twice(Own):\n pass\n";
+        let read = read_self_classes(content).unwrap();
+        let mut rows: Vec<String> = read
+            .written_rows()
+            .iter()
+            .map(|(name, lines)| format!("{name}={}", lines.join(",")))
+            .collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                // `ABC` without an import of it is no name of Python's own.
+                "A=class\tOwn,base\tTaken,through\tlib.Base,through\tlib.Base,other,outside\tException",
+                "B=other,other,other,other",
+                "C=closed",
+                "Later=closed",
+                "Own=",
+            ]
+        );
+    }
+
     /// A base whose name the file also binds to something else is not followed.
     #[test]
     fn a_base_that_is_bound_twice() {
@@ -890,12 +1116,13 @@ mod tests {
         let base = "class B:\n def x(self): pass\n";
         for (content, expected) in [
             (format!("{base}{kit}"), &["this:B.x"][..]),
-            (format!("from m import B\n{kit}"), &["super:B"]),
+            (format!("from m import B\n{kit}"), &["order:A #super:B"]),
             (format!("from m import B\nB.x = 1\n{kit}"), &[]),
-            (format!("{base}def g(B): pass\n{kit}"), &[]),
-            (format!("{base}def g():\n from m import B\n{kit}"), &[]),
-            (format!("from m import B\ndef g(B): pass\n{kit}"), &[]),
-            (format!("from m import B\ndef g():\n from n import B\n{kit}"), &[]),
+            // The mark of the order alone: the resolver finds the base unsure.
+            (format!("{base}def g(B): pass\n{kit}"), &["order:A"]),
+            (format!("{base}def g():\n from m import B\n{kit}"), &["order:A"]),
+            (format!("from m import B\ndef g(B): pass\n{kit}"), &["order:A"]),
+            (format!("from m import B\ndef g():\n from n import B\n{kit}"), &["order:A"]),
             (
                 "def g():\n class B:\n  def x(self): pass\n class A(B):\n  def f(self): on(self.x)\n"
                     .to_string(),
@@ -975,7 +1202,7 @@ mod tests {
         let unknown = "class A(lib.B):\n def x(self): on(super().x)\n";
         assert_eq!(handed(unknown), Vec::<String>::new());
         let imported = "from m import B\nclass A(B):\n def f(self): on(self.x)\n";
-        assert_eq!(handed(imported), ["super:B"]);
+        assert_eq!(handed(imported), ["order:A #super:B"]);
     }
 
     /// Many calls in one long class stay quick to read.

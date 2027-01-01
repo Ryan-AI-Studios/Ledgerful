@@ -595,7 +595,7 @@ fn self_mark(
         // Without a method there is nothing to look for.
         "identifier" if scopes.selves.has_methods() => {
             let class = class_of_object(at, above, text(object), scopes)?;
-            scopes.selves.mark(class, name, false)
+            scopes.selves.self_mark(class, name)
         }
         "call" if object.child_by_field_name("function").map(text) == Some("super") => {
             let arguments = object.child_by_field_name("arguments")?;

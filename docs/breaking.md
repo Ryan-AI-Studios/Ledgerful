@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Python classes with several bases ask all of them in Python's order (0906)
+
+In Python, `self.name()` and `cls.name()` in a method, and a call on an object of a class or on the class, now find a method through all bases in the order that Python computes (C3), also imported ones and those above them, and through a base written as `lib.Base`. Before, only the first of several bases was asked, and a base with a dot not at all.
+
+- A changed method can name more callers. `riskReasons`, the blast radius and the chosen tests can grow.
+- A link that a call already had stays. The new order is asked only where there was no target.
+- The next `ledgerful index --incremental` reads the script and Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "Python classes with several bases".
+
 ### A Python variable that is bound again is followed (0905)
 
 In Python, a method called on a variable with several bindings now has a target when each binding leads to the same method, as `coll = client.create_collection("a")`, later `coll = client.get_collection("a")`, or `kit = None` then `if x: kit = Kit()`. A class with `@runtime_checkable` or `metaclass=ABCMeta` is now read as one without. Before, these had none.
