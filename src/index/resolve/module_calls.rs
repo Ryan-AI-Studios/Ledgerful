@@ -221,8 +221,8 @@ impl<'a> Search<'_, 'a> {
                     taken = taken.and(answer);
                 }
                 ["same", other] => taken = taken.and(self.name(file_id, other, depth + 1)),
-                // A module is no function.
-                ["mod", _] => {}
+                // A module or a namespace is no function.
+                ["mod" | "space", _] => {}
                 _ => own = Answer::Doubt,
             }
         }
@@ -309,6 +309,13 @@ impl<'a> Search<'_, 'a> {
             let parts: Vec<&str> = row.split('\t').collect();
             let next = match parts.as_slice() {
                 ["def" | "class", owner] => self.method_in(file_id, owner, method),
+                // A namespace gives the functions that it exports (0900). It
+                // is no class and no object.
+                ["space", owner] if !self.constructs && !self.object => {
+                    let constructs = self.member == Some(true);
+                    self.member_in(file_id, owner, method, constructs)
+                }
+                ["space", _] => Answer::Nothing,
                 ["from", module, member] => match self.file_of(file_id, module) {
                     Some(file) => self.method_given(file, member, method, depth + 1),
                     None => self.outside(),
@@ -604,7 +611,8 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
 
 /// The target of `X.name()`, `<X.name />`, `new X.name()` or a value use of
 /// `X.name` in a script that no other rule links, where `X.name = Y` is written
-/// for the function or class `X`: `Y` (0846). `X` is that of an import, or
+/// for the function or class `X`: `Y` (0846), or where the namespace `X`
+/// exports the function `name` (0900). `X` is that of an import, or
 /// except for a value use that of the calling file. `None` in doubt.
 pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Option<ResolveResult> {
     let reach = input.reach?;

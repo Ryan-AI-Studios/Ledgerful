@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::calls::pattern_names;
-use super::common::{ScriptMethods, function_value, is_function};
+use super::common::{ScriptMethods, function_value, is_function, prototype_writes};
 
 /// How many classes are followed above the one around the code.
 const MAX_STEPS: usize = 5;
@@ -30,6 +30,9 @@ struct Class<'c> {
     functions: HashSet<(&'c str, bool)>,
     /// Fields without a function: the name is taken, also from a base class.
     values: HashSet<(&'c str, bool)>,
+    /// Its prototype gets names that the text does not say (0900): no class
+    /// above it is asked for an object of it.
+    replaced: bool,
     /// It declares a `constructor` with a body (0822).
     constructor: bool,
     /// `declare class`, which runs no code of the project.
@@ -170,6 +173,20 @@ impl<'c> Classes<'c> {
                 class.functions.insert(member);
             }
         }
+        // A name on the prototype stops the search above the class, as a
+        // field does (0900).
+        for (owner, names) in prototype_writes(root, content) {
+            if let Some(&Some(id)) = read.declared.get(&(read.root, owner))
+                && let Some(class) = read.all.get_mut(&id)
+            {
+                match names {
+                    Some(names) => class
+                        .values
+                        .extend(names.into_iter().map(|name| (name, false))),
+                    None => class.replaced = true,
+                }
+            }
+        }
         read
     }
 
@@ -227,6 +244,7 @@ impl<'c> Classes<'c> {
             base: None,
             functions: HashSet::new(),
             values: HashSet::new(),
+            replaced: false,
             constructor: false,
             ambient: node
                 .parent()
@@ -440,7 +458,10 @@ impl<'c> Classes<'c> {
                     return Some(format!("{THIS_EVIDENCE}{}.{name}", class.name));
                 }
                 // A private name is of its own class only.
-                if name.starts_with('#') || class.values.contains(&(name, statics)) {
+                if name.starts_with('#')
+                    || (class.replaced && !statics)
+                    || class.values.contains(&(name, statics))
+                {
                     return None;
                 }
             }

@@ -11,7 +11,7 @@ pub(crate) use calls::ScriptClasses;
 pub use calls::extract_calls;
 pub(crate) use calls::{has_minified_name, is_minified};
 pub(crate) use common::{
-    exported_name, function_value, hosted_function, member_values, script_methods,
+    exported_name, function_value, hosted_function, member_values, prototype_writes, script_methods,
 };
 pub use models::extract_data_models;
 pub use observability::{

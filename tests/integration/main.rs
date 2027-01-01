@@ -99,6 +99,7 @@ mod cli_misleading_messages;
 mod cli_module_calls;
 mod cli_module_function;
 mod cli_named_callers;
+mod cli_namespaces;
 mod cli_no_fast_check;
 mod cli_no_guessed_calls;
 mod cli_not_examined;

@@ -18,6 +18,14 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### Names behind `export * as` and a namespace are linked (0900)
+
+In TypeScript and JavaScript, after `export * as util from "./util"`, `util.clean()` of a file that imports `util` now has the function `clean` as its target. `errors.make()` now has the function that the namespace `errors` exports as its target, in the same file or through an import. Before, they had none. A name that a file writes to the prototype of its class is no longer linked to a method of a class above it.
+
+- A changed function of such a module or namespace can name more callers.
+- After `Kit.prototype.run = other`, `new Kit().run()` and `this.run()` no longer go to the `run` of the base class.
+- The next `ledgerful index --incremental` reads the scripts again and builds the call graph anew.
+
 ### Who makes an object of a class without a constructor is linked (0899)
 
 `Order(3)` in Python and `new Order()` in TypeScript and JavaScript now have the class `Order` as their target when it declares no constructor, such as a dataclass or an exception. Before, they had none. A call target can therefore be a symbol of the kind `Class`.

@@ -12,6 +12,8 @@
 //! - `same <name>`: another name of this file;
 //! - `class <name>`: a class that a script declares (0818);
 //! - `class <name>`: also a class of Python (0822);
+//! - `space <name>`: a namespace of a script, whose exported functions have
+//!   rows of [`GIVEN_MEMBER`] (0900);
 //! - `other`: a value that is no function.
 //!
 //! A row [`GIVEN_TYPE`] with an exported name is for a written type only
@@ -50,7 +52,8 @@
 //!
 //! A row [`GIVEN_MEMBER`] with `X.name` says what `X.name = Y` of a script
 //! gives the function or class `X` of the file (0846): the one line of `Y`, in
-//! the forms `def`, `class`, `from` and `mod`.
+//! the forms `def`, `class`, `from` and `mod`. Such a row also says that a
+//! namespace `X` of the file exports the function `name` (0900).
 //!
 //! A row [`GIVEN_ITSELF`] says which function `module.exports` of a script is
 //! (0814), the parts separated by a tab:
@@ -61,6 +64,7 @@
 //!   of `exports.name = ..` around it, each perhaps empty.
 
 pub(crate) mod constructors;
+mod namespaces;
 pub(crate) mod offered;
 
 use crate::index::bindings::FileBinding;
@@ -612,6 +616,8 @@ enum Origin<'c> {
     Local(&'c str, usize),
     From(&'c str, &'c str),
     Module(&'c str),
+    /// A namespace of the file (0900).
+    Space(&'c str),
     /// A property of a name of the file, `Member(name, property, block)`.
     Member(&'c str, &'c str, usize),
     Other,
@@ -823,6 +829,7 @@ impl<'c> Script<'c> {
                 Origin::Exported(name) if !self.functions.contains(name) => format!("def\t{name}"),
                 Origin::From(module, member) => format!("from\t{module}\t{member}"),
                 Origin::Module(module) => format!("mod\t{module}"),
+                Origin::Space(name) => format!("space\t{name}"),
                 Origin::Exported(_) | Origin::Other => return other(),
             };
             lines.insert(line);
@@ -961,6 +968,22 @@ fn read_script<'c>(
     let mut read = script_of(root, content);
     read.assign();
 
+    for space in namespaces::script_namespaces(root, content) {
+        // Also a name that an import gives.
+        if read.locals.contains_key(&(0, space.name)) {
+            continue;
+        }
+        read.declare(0, space.name, Origin::Space(space.name));
+        if space.exported {
+            let origin = Origin::Local(space.name, 0);
+            read.exports.push((space.name, origin));
+        }
+        members.extend(space.functions.into_iter().map(|function| {
+            let member = format!("{}.{function}", space.name);
+            (member, format!("def\t{function}"))
+        }));
+    }
+
     let once = |name: &'c str| {
         read.locals
             .get(&(0, name))
@@ -992,6 +1015,7 @@ fn read_script<'c>(
         let mut lines = read.lines(Origin::Local(member.value, 0)).into_iter();
         if let (Some(line), None) = (lines.next(), lines.next())
             && line != "other"
+            && !line.starts_with("space\t")
         {
             members.push((format!("{}.{}", member.owner, member.name), line));
         }
@@ -1384,7 +1408,9 @@ fn export<'c>(node: Node, content: &'c str, read: &mut Script<'c>) {
             }
             "namespace_export" => {
                 if let Some(name) = parts(*child).first().copied() {
-                    read.exports.push((text(name, content), Origin::Other));
+                    // `export * as name from` gives the module itself (0900).
+                    let origin = source.map_or(Origin::Other, Origin::Module);
+                    read.exports.push((text(name, content), origin));
                 }
             }
             "*" => read.stars.extend(source),
@@ -1698,6 +1724,132 @@ mod tests {
             .collect()
     }
 
+    /// The rows of `m.ts` whose name starts with `prefix`.
+    fn starting(prefix: &str, content: &str) -> Vec<String> {
+        let language =
+            crate::index::languages::typescript::select_ts_language(Some(Path::new("m.ts")));
+        let mut parser = Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = crate::index::syntax_tree::parse(&mut parser, content).unwrap();
+        rows(false, tree.root_node(), content)
+            .into_iter()
+            .filter_map(|row| {
+                let name = row.bound_name.strip_prefix(prefix)?;
+                let lines = row.source_path.replace('\t', " ").replace('\n', "|");
+                Some(format!("{name}={lines}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_namespace_gives_the_functions_that_it_exports() {
+        let content = "\
+export namespace errors {
+  export function make(m: string): void;
+  export function make(m: any) {}
+  export const text = (m: string) => m;
+  export async function later() {}
+  export let loose = () => 1;
+  export const value = 1;
+  function hidden() {}
+  export class Kit {}
+}
+namespace inner {
+  export function own() {}
+}
+";
+        assert_eq!(given("m.ts", content), ["errors=space errors"], "{content}");
+        let mut members = starting(GIVEN_MEMBER, content);
+        members.sort();
+        assert_eq!(
+            members,
+            [
+                "errors.later=def later",
+                "errors.make=def make",
+                "errors.text=def text",
+                "inner.own=def own",
+            ]
+        );
+        assert_eq!(
+            given(
+                "m.ts",
+                "namespace a {}\nexport { a as b };\nexport default a;\n"
+            ),
+            ["b=space a", "default=space a"]
+        );
+    }
+
+    #[test]
+    fn a_namespace_function_that_is_not_sure_has_no_row() {
+        let space = "export namespace ns { export function f() {} }\n";
+        assert_eq!(starting(GIVEN_MEMBER, space), ["ns.f=def f"]);
+        for more in [
+            // Another function of the name: the file has one row for both.
+            "function f() {}",
+            "const f = () => 1;",
+            "namespace other { export function f() {} }",
+            "function g() { const f = function () {}; }",
+            "exports.f = function () {};",
+            // The namespace or the name is written again.
+            "namespace ns {}",
+            "declare namespace ns {}",
+            "class ns {}",
+            "function ns() {}",
+            "enum ns { A }",
+            "const ns = 1;",
+            "import { ns } from './x';",
+            "ns = other;",
+            "ns.f = other;",
+            "ns['f'] = other;",
+            "ns[key] = other;",
+            "Object.assign(ns, other);",
+        ] {
+            let content = format!("{space}{more}\n");
+            assert!(starting(GIVEN_MEMBER, &content).is_empty(), "{content}");
+        }
+        for content in [
+            "declare namespace ns { export function f(): void; }",
+            "export namespace a.b { export function f() {} }",
+            "namespace a { export namespace b { export function f() {} } }",
+            "namespace ns { export import f = other.f; }",
+            "namespace ns { export function f() {} const f = 1; }",
+            "namespace ns { export function f() {} f = other; }",
+        ] {
+            assert!(starting(GIVEN_MEMBER, content).is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn a_name_on_the_prototype_is_held_by_the_class() {
+        let class = "import { Base } from './base';\nclass Kit extends Base { own() {} }\n";
+        for (more, holds) in [
+            ("Kit.prototype.run = other;", "holds own run"),
+            ("(Kit.prototype as any).run = other;", "holds own run"),
+            ("Kit.prototype['run'] = () => 1;", "holds own run"),
+            ("const p = Kit.prototype;\np.run = other;", "holds own run"),
+            (
+                "Object.defineProperty(Kit.prototype, 'run', { value: other });",
+                "holds own run",
+            ),
+            ("if (x) { Kit.prototype.run = other; }", "holds own run"),
+            ("function f() { Kit.prototype.run = other; }", "holds own"),
+            ("Other.prototype.run = other;", "holds own"),
+        ] {
+            let content = format!("{class}{more}\n");
+            let expected = format!("Kit={holds}|from ./base Base");
+            assert_eq!(starting(GIVEN_ABOVE, &content), [expected], "{content}");
+        }
+        for more in [
+            "Kit.prototype = other;",
+            "Object.assign(Kit.prototype, mixin);",
+            "Kit.prototype[key] = other;",
+            "Object.defineProperties(Kit.prototype, all);",
+        ] {
+            let content = format!("{class}{more}\n");
+            assert!(starting(GIVEN_ABOVE, &content).is_empty(), "{content}");
+        }
+    }
+
     /// The rows of `m.ts` for a written type only.
     fn typed(content: &str) -> Vec<String> {
         let language =
@@ -1830,12 +1982,18 @@ function unexported() {}
                 "c=def local",
                 "default=def main",
                 "e=from ./d d",
-                "ns=other",
+                "ns=mod ./ns",
                 "run=def run",
                 "two=def two",
                 "value=other",
             ]
         );
+    }
+
+    #[test]
+    fn a_type_given_as_a_name_gives_nothing() {
+        let content = "export type * as kinds from './kinds';\n";
+        assert!(given("m.ts", content).is_empty(), "{content}");
     }
 
     #[test]
