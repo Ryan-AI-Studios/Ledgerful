@@ -707,8 +707,9 @@ of `run` of the class or interface that the return type of `make` names. `make` 
   typed name, `this.db.open()`, `this.open()` in a method, `new Client().open()`;
 - a method on a class, `Kit.create()`.
 
-Up to five such calls in a row are followed, as in `this.min(1).max(2).run()`, and an `await`
-or `!` can stand around a part. `?.` or `!` inside what is called, as in `a?.make().run()`,
+Up to five such calls in a row are followed, as in `this.min(1).max(2).run()`, and an `await`,
+`!`, `satisfies` or `(s = make())` can stand around a part. Behind the fifth call nothing is linked.
+`?.` or `!` inside what is called, as in `a?.make().run()`,
 is not followed.
 
 **The type** is read in the file of the function, in the forms of
@@ -731,11 +732,12 @@ does, it is a `Base`. A variable without a written type that holds a call is fol
 the file never assigns its name, in any function.
 
 **Only by its class.** In TypeScript and JavaScript a method called on a construction, on a call
-or on a literal (a string, template, number, regular expression, array or object) has no target
-when the class is not sure: `new Foreign().run()`, `new this.ctor().run()` and `make().run()`
+or on a literal (a string, template, number, `true`, regular expression, array, object or function)
+has no target when the class is not sure: `new Foreign().run()`, `new this.ctor().run()` and `make().run()`
 without a return type are no longer given to the only method `run` of the project.
 `new Kit().run()` still goes to the class, and `require('./file').run()` to the file. An `as`
-cast, `(make() as Kit).run()`, is not one of these and keeps the rules of before.
+cast, `(make() as Kit).run()`, is not one of these and keeps the rules of before. `as any` and
+`as unknown` say nothing, so behind them a call has no target.
 
 **Not followed:** return types that TypeScript would infer, parameters without a type, JSDoc
 types of JavaScript, and a field that is given what a function returns.

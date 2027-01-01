@@ -1851,16 +1851,24 @@ fn call_on_call(walk: &mut Walk<'_>, node: Node) {
     }
 }
 
-/// What stands inside brackets, `await` and `!` of a script, and whether there
-/// was an `await`. An `as` cast is not looked through (0907).
+/// What stands inside brackets, `await`, `!`, `satisfies` and `(kit = ..)` of a
+/// script, and whether there was an `await`. An `as` cast is not looked through (0907).
 fn behind_script(mut value: Node<'_>) -> Option<(Node<'_>, bool)> {
     let mut awaited = false;
     while matches!(
         value.kind(),
-        "parenthesized_expression" | "await_expression" | "non_null_expression"
+        "parenthesized_expression"
+            | "await_expression"
+            | "non_null_expression"
+            | "satisfies_expression"
+            | "assignment_expression"
     ) {
         awaited |= value.kind() == "await_expression";
-        value = *parts(value).first()?;
+        value = match value.kind() {
+            // `(kit = make())` is what `make` gives.
+            "assignment_expression" => value.child_by_field_name("right")?,
+            _ => *parts(value).first()?,
+        };
     }
     Some((value, awaited))
 }

@@ -138,6 +138,9 @@ export function variable() {
 export function inline() {
   make().only();
 }
+export function assigned(held: any) {
+  (held = make()).only();
+}
 export function arrowed() {
   arrow().rank();
 }
@@ -194,6 +197,10 @@ export function unsure() {
 export function foreign() {
   new Query().only();
   new Query().rank().only();
+  (new Query() as any).only();
+  let held: any;
+  (held = new Query()).only();
+  (new Query() satisfies object).only();
 }
 export function shadowed(make: any) {
   make().only();
@@ -236,12 +243,13 @@ export function based(other: any) {
 }
 "#;
 
-const LINKS: [&str; 28] = [
+const LINKS: [&str; 29] = [
     "Service.field -> src/lib.ts:Db.cursor",
     "Service.field -> src/lib.ts:Search.only",
     "Service.own -> src/app.ts:Service.me",
     "arrowField -> src/lib.ts:Search.only",
     "arrowed -> src/lib.ts:Search.rank",
+    "assigned -> src/lib.ts:Search.only",
     "awaited -> src/lib.ts:Search.only",
     "awaited -> src/lib.ts:Search.rank",
     "based -> src/lib.ts:Search.only",

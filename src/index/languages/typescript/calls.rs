@@ -239,7 +239,7 @@ fn collect_ts_call_edges<'t>(
                             evidence.push_str(&mark);
                         } else if !callee_name.contains('.')
                             && new_receiver(callee, content).is_none()
-                            && on_expression(callee)
+                            && on_expression(callee, content)
                         {
                             evidence.push_str(EXPRESSION_EVIDENCE);
                         }
@@ -412,18 +412,23 @@ fn required_module<'c>(callee: tree_sitter::Node, content: &'c str) -> Option<&'
 }
 
 /// Whether the object of the member call `callee` is a call, a construction or a
-/// literal, also in brackets, after `await` or with `!`: its name says nothing of
-/// it (0907). An `as` cast says a class of its own, which is not followed.
-fn on_expression(callee: tree_sitter::Node) -> bool {
+/// literal, also in brackets, after `await`, with `!`, as `(kit = make())` or behind
+/// `satisfies`: its name says nothing of it (0907). An `as` cast says a class of its
+/// own, which is not followed, but `as any` and `as unknown` say none.
+fn on_expression(callee: tree_sitter::Node, content: &str) -> bool {
     let mut object = callee.child_by_field_name("object");
     while let Some(node) = object {
         match node.kind() {
-            "parenthesized_expression" | "await_expression" | "non_null_expression" => {
-                let mut cursor = node.walk();
-                object = node
-                    .named_children(&mut cursor)
-                    .find(|part| !part.is_extra());
+            "parenthesized_expression"
+            | "await_expression"
+            | "non_null_expression"
+            | "satisfies_expression" => object = expression_in(node),
+            "as_expression" | "type_assertion" => {
+                object = cast_to_anything(node, content)
+                    .then(|| expression_in(node))
+                    .flatten();
             }
+            "assignment_expression" => object = node.child_by_field_name("right"),
             kind => {
                 return matches!(
                     kind,
@@ -436,11 +441,46 @@ fn on_expression(callee: tree_sitter::Node) -> bool {
                         | "regex"
                         | "array"
                         | "object"
+                        | "true"
+                        | "false"
+                        | "unary_expression"
+                        | "arrow_function"
+                        | "function_expression"
                 );
             }
         }
     }
     false
+}
+
+/// The expression that `node`, a wrapper such as `(x)` or `x as T`, stands around.
+fn expression_in(node: tree_sitter::Node) -> Option<tree_sitter::Node> {
+    let mut cursor = node.walk();
+    let mut parts = node
+        .named_children(&mut cursor)
+        .filter(|part| !part.is_extra());
+    match node.kind() {
+        // The type stands first in `<T>x`.
+        "type_assertion" => parts.last(),
+        _ => parts.next(),
+    }
+}
+
+/// Whether the cast `node` is to `any` or `unknown`.
+fn cast_to_anything(node: tree_sitter::Node, content: &str) -> bool {
+    let mut cursor = node.walk();
+    let parts: Vec<_> = node
+        .named_children(&mut cursor)
+        .filter(|part| !part.is_extra())
+        .collect();
+    let written = match node.kind() {
+        "type_assertion" => parts.first(),
+        _ => parts.last(),
+    };
+    written.is_some_and(|part| {
+        part.utf8_text(content.as_bytes())
+            .is_ok_and(|text| matches!(text.trim_matches(['<', '>', ' ']), "any" | "unknown"))
+    })
 }
 
 /// `List` of the callee `new List(..).push` (0818).
@@ -1130,6 +1170,15 @@ mod tests {
             "new this.ctor()",
             "'a'",
             "[1]",
+            "(kit = make())",
+            "(make() satisfies Kit)",
+            "(make() as any)",
+            "(<unknown>make())",
+            "(-1)",
+            "(typeof kit)",
+            "(true)",
+            "(() => 1)",
+            "(function () {})",
         ] {
             let content = format!("async function f() {{ {object}.run(); }}");
             assert!(on_an_expression(&content), "{object}");
@@ -1139,6 +1188,9 @@ mod tests {
             "this.kit",
             "kits[0]",
             "(make() as Kit)",
+            "(<Kit>make())",
+            "(kit as any)",
+            "(other = kit)",
             // `new Kit()` of a plain name has its own mark (0818).
             "new Kit()",
             "(a || make())",
