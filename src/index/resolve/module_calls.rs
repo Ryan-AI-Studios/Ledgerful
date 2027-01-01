@@ -9,8 +9,8 @@
 use super::class_order::{Node, order_of};
 use super::imports::{Imports, function_of_module, functions};
 use super::{
-    Family, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export, resolved,
-    unresolved,
+    Family, FileFacts, ResolveCandidate, ResolveInput, ResolveResult, ambiguous, is_default_export,
+    resolved, unresolved,
 };
 use crate::index::call_graph::{
     CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, OWN_EVIDENCE, VALUE_EVIDENCE, init_mark,
@@ -20,7 +20,7 @@ use crate::index::module_exports::{
     CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_BASES, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE,
     GIVEN_MEMBER, GIVEN_NAME, GIVEN_OBJECT, GIVEN_RETURN, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// How many files are followed behind one name.
 const MAX_DEPTH: usize = 8;
@@ -691,23 +691,28 @@ impl<'s, 'a> Search<'s, 'a> {
         };
         let mut bases = Vec::new();
         for line in row.lines() {
-            let found = match line.split('\t').collect::<Vec<_>>().as_slice() {
-                ["closed"] => {
-                    *closed = true;
-                    continue;
-                }
-                ["class", name] => Found::One(Node::Class(file_id, (*name).to_string())),
-                ["base", name] => self.class_given(file_id, name, 0, &mut HashSet::new()),
-                ["through", path] => self.class_through(file_id, path),
-                ["outside", name] => Found::One(Node::Outside(format!("builtins\t{name}"))),
-                _ => Found::Doubt,
-            };
-            let Found::One(base) = found else {
+            if line == "closed" {
+                *closed = true;
+                continue;
+            }
+            let Found::One(base) = self.base_of(file_id, line) else {
                 return None;
             };
             bases.push(base);
         }
         Some(bases)
+    }
+
+    /// The class that the line `line` of a row of bases of the file `file_id`
+    /// means.
+    fn base_of(&self, file_id: i64, line: &str) -> Found {
+        match line.split('\t').collect::<Vec<_>>().as_slice() {
+            ["class", name] => Found::One(Node::Class(file_id, (*name).to_string())),
+            ["base", name] => self.class_given(file_id, name, 0, &mut HashSet::new()),
+            ["through", path] => self.class_through(file_id, path),
+            ["outside", name] => Found::One(Node::Outside(format!("builtins\t{name}"))),
+            _ => Found::Doubt,
+        }
     }
 
     /// The method `method` that an object of the class `name` of the file
@@ -896,6 +901,51 @@ fn ordered_one<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveC
             return None;
         }
         found = Some(target);
+    }
+    found
+}
+
+/// A class of a Python file, by the file and its name.
+pub(crate) type PythonClass = (i64, String);
+
+/// Each class of Python with each class of the project that a base of it surely
+/// is (0909). A base that is not sure leaves out only itself.
+pub(crate) fn python_class_bases(
+    imports: Imports<'_>,
+    files: &FileFacts,
+) -> Vec<(PythonClass, PythonClass)> {
+    // A search is made for a call; only its file and its imports matter here.
+    let candidates = HashMap::new();
+    let bindings = HashMap::new();
+    let modules = HashMap::new();
+    let mut found = Vec::new();
+    for (&file_id, rows) in imports.bindings {
+        let input = ResolveInput {
+            callee_name: "",
+            caller_file_id: file_id,
+            candidates_by_bare_name: &candidates,
+            candidates_by_qualified: &candidates,
+            caller_module_path: None,
+            caller_bindings: &bindings,
+            module_path_by_file: &modules,
+            rust_method_call: None,
+            files,
+            imports: Some(imports),
+            reach: None,
+        };
+        let Some(search) = Search::python(&input) else {
+            continue;
+        };
+        for (key, row) in rows {
+            let Some(name) = key.strip_prefix(GIVEN_BASES) else {
+                continue;
+            };
+            for line in row.source_path.lines() {
+                if let Found::One(Node::Class(above_file, above)) = search.base_of(file_id, line) {
+                    found.push(((file_id, name.to_string()), (above_file, above)));
+                }
+            }
+        }
     }
     found
 }

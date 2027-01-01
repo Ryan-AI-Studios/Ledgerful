@@ -322,6 +322,7 @@ pub(crate) fn incremental_index_with(
     // are no method. 0846: and what `X.name = Y` gives a function or a class.
     // 0882: and Python files for their routes.
     // 0884: and the Express and Fastify routes, which are read from the syntax.
+    // 0909: and Python files for what `dead-code` takes as unknown.
     let reread_scripts = lacks_facts(&indexer.storage, SCRIPT_FACTS_KEY, SCRIPT_FACTS)?;
     // 0868: and C and C++ files, for the marks of declarations and internal
     // linkage and for the source files that they include.
@@ -1280,9 +1281,10 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// class (0898), and with the return types of Python (0903), also those that
 /// name the class through a module (0904), and with the bases of each class of
 /// Python as written (0906), and with the calls of Python on a call or a literal
-/// that have no target by the name alone (0908).
+/// that have no target by the name alone (0908), and with the methods that Python
+/// calls outside functions and the functions that a decorator can keep (0909).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "27";
+const SCRIPT_FACTS: &str = "28";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

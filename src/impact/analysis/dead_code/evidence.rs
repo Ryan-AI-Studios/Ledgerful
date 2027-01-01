@@ -1,3 +1,4 @@
+use super::python::run_by_python;
 use super::*;
 use crate::index::call_facts::LOOSE_CALLS;
 use crate::index::resolve::{Family, c_definitions, file_family};
@@ -113,7 +114,8 @@ impl<'a> ConfidenceScorer<'a> {
     /// [`Self::has_unbound_call_by_name`] holds. One pass over the edges.
     fn load_called_below_unknown(&self) -> Result<HashSet<i64>> {
         self.ensure_unbound_call_names()?;
-        let mut unknown = self.load_implied_targets()?;
+        let callees = self.load_callees()?;
+        let mut unknown = self.load_implied_targets(&callees)?;
         let mut queue: Vec<i64> = unknown.iter().copied().collect();
         let names = self.unbound_call_names.borrow();
         if let Some(names) = names.as_ref().filter(|names| !names.is_empty()) {
@@ -139,10 +141,6 @@ impl<'a> ConfidenceScorer<'a> {
                 }
             }
         }
-        if queue.is_empty() {
-            return Ok(unknown);
-        }
-        let callees = self.load_callees()?;
         while let Some(id) = queue.pop() {
             for &callee in callees.get(&id).into_iter().flatten() {
                 if unknown.insert(callee) {
@@ -153,20 +151,27 @@ impl<'a> ConfidenceScorer<'a> {
         Ok(unknown)
     }
 
-    /// Symbols that can run although no edge says so.
-    fn load_implied_targets(&self) -> Result<HashSet<i64>> {
+    /// Symbols that can run although no edge says so. `callees` are the linked
+    /// calls.
+    fn load_implied_targets(&self, callees: &HashMap<i64, Vec<i64>>) -> Result<HashSet<i64>> {
         let mut targets = self.load_trait_impl_targets()?;
         targets.extend(self.load_foreign_targets()?);
         targets.extend(self.load_plain_call_targets()?);
-        targets.extend(self.load_script_method_targets()?);
+        targets.extend(self.load_open_method_targets()?);
+        targets.extend(self.load_decorated_targets()?);
+        // Last, as it asks whether a method above is one of these.
+        let below = self.load_override_targets(callees, &targets)?;
+        targets.extend(below);
         Ok(targets)
     }
 
     /// Methods of scripts with the name of an unlinked `x.name()` in a script:
-    /// nothing says what `x` is, so it can be this one (0818).
-    fn load_script_method_targets(&self) -> Result<HashSet<i64>> {
+    /// nothing says what `x` is, so it can be this one (0818). The same for
+    /// Python, and its methods that Python runs by itself (0909).
+    fn load_open_method_targets(&self) -> Result<HashSet<i64>> {
         let conn = self.storage.get_connection();
-        let is_script = |path: &str| file_family(path) == Some(Family::Script);
+        let mut script = HashSet::new();
+        let mut python = HashSet::new();
         let mut stmt = conn
             .prepare(
                 "SELECT DISTINCT e.unresolved_callee, pf.file_path FROM structural_edges e \
@@ -180,34 +185,46 @@ impl<'a> ConfidenceScorer<'a> {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .into_diagnostic()?;
-        let mut names = HashSet::new();
         for row in rows {
             let (callee, path) = row.into_diagnostic()?;
-            if is_script(&path)
-                && let Some(name) = callee.rsplit('.').next()
-            {
+            let names = match file_family(&path) {
+                Some(Family::Script) => &mut script,
+                Some(Family::Python) => &mut python,
+                _ => continue,
+            };
+            if let Some(name) = callee.rsplit('.').next() {
                 names.insert(name.to_string());
             }
         }
         // Outside a function there is no edge, whether it is linked or not.
         let mut stmt = conn
-            .prepare("SELECT source_path FROM file_bindings WHERE bound_name = ?1")
+            .prepare(
+                "SELECT b.source_path, pf.file_path FROM file_bindings b \
+                 JOIN project_files pf ON b.file_id = pf.id WHERE b.bound_name = ?1",
+            )
             .into_diagnostic()?;
         let rows = stmt
-            .query_map([LOOSE_CALLS], |row| row.get::<_, String>(0))
+            .query_map([LOOSE_CALLS], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .into_diagnostic()?;
         for row in rows {
-            names.extend(row.into_diagnostic()?.lines().map(str::to_string));
+            let (called, path) = row.into_diagnostic()?;
+            let names = match file_family(&path) {
+                Some(Family::Script) => &mut script,
+                Some(Family::Python) => &mut python,
+                _ => continue,
+            };
+            names.extend(called.lines().map(str::to_string));
         }
         let mut targets = HashSet::new();
-        if names.is_empty() {
-            return Ok(targets);
-        }
         let mut stmt = conn
             .prepare(
-                "SELECT ps.id, ps.symbol_name, pf.file_path FROM project_symbols ps \
-                 JOIN project_files pf ON ps.file_id = pf.id \
-                 WHERE ps.symbol_kind = 'Method'",
+                "SELECT ps.id, ps.symbol_name, pf.file_path, ps.symbol_kind = 'Method' \
+                 FROM project_symbols ps JOIN project_files pf ON ps.file_id = pf.id \
+                 WHERE ps.symbol_kind = 'Method' \
+                    OR (ps.symbol_kind = 'Function' \
+                        AND ps.symbol_name IN ('__getattr__', '__dir__'))",
             )
             .into_diagnostic()?;
         let rows = stmt
@@ -216,12 +233,19 @@ impl<'a> ConfidenceScorer<'a> {
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
                 ))
             })
             .into_diagnostic()?;
         for row in rows {
-            let (id, name, path) = row.into_diagnostic()?;
-            if names.contains(&name) && is_script(&path) {
+            let (id, name, path, method) = row.into_diagnostic()?;
+            let open = match file_family(&path) {
+                Some(Family::Script) => method && script.contains(&name),
+                // Python also asks a module for these two names.
+                Some(Family::Python) => !method || python.contains(&name) || run_by_python(&name),
+                _ => false,
+            };
+            if open {
                 targets.insert(id);
             }
         }
