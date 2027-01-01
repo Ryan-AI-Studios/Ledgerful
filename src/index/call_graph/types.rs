@@ -111,9 +111,9 @@ pub(crate) const SUPER_EVIDENCE: &str = " #super:";
 /// Ends the evidence of `super().name` of Python when nothing says which method
 /// that is: it is not linked by its name (0823).
 pub(crate) const ABOVE_EVIDENCE: &str = " #above";
-/// Ends the evidence of `x().name()`, `"a".name()` and the like in Python, where
-/// the object is a call or a literal: it is linked by its class only, never by
-/// its name (0908).
+/// Ends the evidence of `x().name()`, `"a".name()` and the like in Python (0908)
+/// and in scripts (0907), where the object is a call, a construction or a
+/// literal: it is linked by its class only, never by its name.
 pub(crate) const EXPRESSION_EVIDENCE: &str = " #expr";
 
 /// Before the class of the calling file around `self.name` of Python, at the end

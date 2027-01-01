@@ -145,6 +145,7 @@ mod cli_symbols;
 mod cli_table_style;
 mod cli_test_code_risk;
 mod cli_this_methods;
+mod cli_typescript_return_types;
 mod cli_update;
 #[cfg(feature = "usage-metrics")]
 mod cli_usage;

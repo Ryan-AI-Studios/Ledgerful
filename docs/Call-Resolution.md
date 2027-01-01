@@ -361,12 +361,12 @@ A method that only a base class of `X` has is found for `new X(..).name()`
 method, or to a package, leaves `X.name()` unlinked; after a `require` the next rule holds.
 
 Without such a name the only method of the project with the name is meant: `expression.name()`
-goes to the only method `name`, `X.name()` to the only `X.name`. Not in Python for a call on a
-call, a construction or a literal, which goes [by its class only](#a-row-of-calls-in-python-0908).
+goes to the only method `name`, `X.name()` to the only `X.name`. Not for a call on a call, a
+construction or a literal, which goes by its class only, in
+[Python](#a-row-of-calls-in-python-0908) and in
+[TypeScript and JavaScript](#written-types-in-typescript-0907).
 A Python [call on a class](#a-method-called-on-a-class-in-python-0850) that is sure goes to that
 class.
-`new Kit().name()` goes to no other method when `Kit` extends a class and has a field `name` or
-writes `name` to its prototype (0900).
 Not when `name` is one that arrays,
 strings, maps, promises or other built-ins have too, such as `push`, `get`, `join` or `then`
 (the list is in `src/index/std_methods.rs`): `parts.map(..).join()` is no call of a method
@@ -431,10 +431,10 @@ by them:
   method; a class that closes `self.name()` as a whole, as with `__getattribute__`
   ([below](#selfname-clsname-and-supername-in-python-0823));
 - a `Kit` that is a parameter or a local, or a Python class whose name the module binds again;
-- `new ns.Kit()`, `await new Kit()`, and in TypeScript and JavaScript factories, unless the
-  variable [has a written type](#a-method-called-on-a-field-or-a-typed-name-0847). In Python a
-  function gives its class by [its return type](#a-method-called-on-what-a-function-returns-in-python-0903),
-  and `kit = lib.Kit()` is the class
+- `new ns.Kit()` as the value of a variable, `await new Kit()`, and in JavaScript factories. A
+  function of Python or TypeScript gives its class by its return type
+  ([Python](#a-method-called-on-what-a-function-returns-in-python-0903),
+  [TypeScript](#written-types-in-typescript-0907)), and `kit = lib.Kit()` is the class
   [behind its module](#a-class-behind-its-module-in-python-0904);
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
@@ -541,8 +541,9 @@ forms that is the answer by the name, which can be a link to the only method of 
 a call with its object is never linked in that way.
 
 Not linked: `self.a.b.c()`, a field that is given what a function returns (`self.db = make()`;
-a Python variable is [linked](#a-method-called-on-what-a-function-returns-in-python-0903)),
-in TypeScript and JavaScript the result of a function, a field of another
+a variable is linked in [Python](#a-method-called-on-what-a-function-returns-in-python-0903)
+and [TypeScript](#written-types-in-typescript-0907)), in JavaScript the result of a function,
+a field of another
 object (`app.db.fetch()`), a method that is handed over, `getattr`, a field that is bound only
 from outside the class, and a method that the file assigns on a field (`self.db.fetch = ..`). Not seen:
 `setattr`, `Object.assign`, and a field that is set through another name of `this` or `self`.
@@ -647,7 +648,8 @@ type of the variable, then the return type.
   the class.
 
 Not linked: `with f() as x`, a loop over what a function returns, a field (`self.db = make()`),
-a function without a return type, and TypeScript and JavaScript. `f().run()` in one expression
+a function without a return type, and JavaScript. TypeScript has
+[rules of its own](#written-types-in-typescript-0907). `f().run()` in one expression
 follows the same rules, as [a row of calls](#a-row-of-calls-in-python-0908).
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
@@ -685,6 +687,57 @@ conditional such as `(a or b).run()`, and `super().run()` itself.
 **Unused code.** A method that only such a guess linked is not listed by `dead-code` as long
 as the call stands in the code, as it is a [call without a known
 target](#unused-code-in-python-0909).
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### Written types in TypeScript (0907)
+
+For `.ts`, `.tsx`, `.mts` and `.cts` files, the written return type of a function and the
+written type of a variable say the class of an object, as
+[in Python](#a-method-called-on-what-a-function-returns-in-python-0903).
+
+**What a function returns.** `const s = make()` then `s.run()`, and `make().run()`, are a call
+of `run` of the class or interface that the return type of `make` names. `make` is:
+
+- a function, or a `const make = (..): Kit => ..`, of the file or an imported one, also
+  `lib.make()` of `import * as lib`;
+- a method on an object whose class is known: `client.open()` after `new Client()` or with a
+  typed name, `this.db.open()`, `this.open()` in a method, `new Client().open()`;
+- a method on a class, `Kit.create()`.
+
+Up to five such calls in a row are followed, as in `this.min(1).max(2).run()`, and an `await`
+or `!` can stand around a part. `?.` or `!` inside what is called, as in `a?.make().run()`,
+is not followed.
+
+**The type** is read in the file of the function, in the forms of
+[a written type](#a-method-called-on-a-field-or-a-typed-name-0847): a class or an interface that
+this file declares or imports, also as a type only, with `| null`, `| undefined` or arguments
+`Kit<T>`. `this` is the class of the object that the method was called on. `Promise<Kit>` counts
+behind `await` only; `Kit` counts with and without `await`.
+
+**In doubt nothing is linked:** several signatures, as with overloads, that do not all name the
+same class, the implementation signature included; a type parameter of the function or of its
+class, also when a class has its name; a `get` accessor; a function that is assigned again; a
+function inside a function or a namespace; a qualified name `ns.Kit`, a `type` alias and every
+other form.
+
+**A typed variable.** `let kit: Kit;`, `let kit: Kit | null = null` and a variable with a written
+type and any value are a `Kit`, also when the code assigns `kit` again, as TypeScript checks
+what is assigned. Also `kit!.run()` and `kit?.run()`. A variable with a construction as its value,
+`const kit: Base = new Kit()`, stays a `Kit` while the file does not assign the name; once it
+does, it is a `Base`. A variable without a written type that holds a call is followed only while
+the file never assigns its name, in any function.
+
+**Only by its class.** In TypeScript and JavaScript a method called on a construction, on a call
+or on a literal (a string, template, number, regular expression, array or object) has no target
+when the class is not sure: `new Foreign().run()`, `new this.ctor().run()` and `make().run()`
+without a return type are no longer given to the only method `run` of the project.
+`new Kit().run()` still goes to the class, and `require('./file').run()` to the file. An `as`
+cast, `(make() as Kit).run()`, is not one of these and keeps the rules of before.
+
+**Not followed:** return types that TypeScript would infer, parameters without a type, JSDoc
+types of JavaScript, and a field that is given what a function returns.
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
@@ -792,7 +845,7 @@ first, as with a plain name, so `kit.run()` is `Kit.run`. A field keeps its writ
   on an object other than `self` and `cls` counts;
 - `await lib.Kit()`.
 
-Not linked: TypeScript and JavaScript. `lib.make().run()` in one expression is
+Not linked by these rules: TypeScript and JavaScript. `lib.make().run()` in one expression is
 [a row of calls](#a-row-of-calls-in-python-0908). A base
 written with a dot is followed by [the order of the classes](#python-classes-with-several-bases-0906).
 
@@ -865,9 +918,8 @@ class body and namespace, `Kit.prototype.run = other`, `(Kit.prototype as any).r
 does: the classes above `Kit` are not asked for it. `Kit.prototype = ..`,
 `Object.assign(Kit.prototype, ..)`, `Object.defineProperties(Kit.prototype, ..)` and a
 `Kit.prototype[key] = ..` with a name that the text does not give do so for every name. Which
-names these are is not known, so `new Kit().run()` can still go to the only method of the name
-in the project. A name that is taken counts for `new Kit().run()` in any file and for
-`this.run()` in the class. A `Kit.run` that the index has, as after
+names these are is not known. `new Kit().run()` is never linked by the name alone (0907). A name
+that is taken counts for `new Kit().run()` in any file and for `this.run()` in the class. A `Kit.run` that the index has, as after
 `Kit.prototype.run = function () {}`, keeps its calls. Only the file that declares the class is
 read for this.
 

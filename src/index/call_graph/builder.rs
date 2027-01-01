@@ -536,14 +536,15 @@ fn resolve_by_evidence(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResul
         return constructor().unwrap_or_else(|| unlinked_call(&call.callee_name));
     }
     // Nor is a call on a call or a literal of Python (0908): `made` has been
-    // asked for its class before.
-    if call.evidence.ends_with(ABOVE_EVIDENCE) || call.evidence.ends_with(EXPRESSION_EVIDENCE) {
+    // asked for its class before. A script can still load the module there.
+    let python = call.caller_file.to_str().and_then(file_family) == Some(Family::Python);
+    if call.evidence.ends_with(ABOVE_EVIDENCE)
+        || (python && call.evidence.ends_with(EXPRESSION_EVIDENCE))
+    {
         return unlinked_call(&call.callee_name);
     }
     // `self.Kit()` without a method is no construction of an imported `Kit`.
-    if this_mark(&call.evidence).is_some()
-        && call.caller_file.to_str().and_then(file_family) == Some(Family::Python)
-    {
+    if this_mark(&call.evidence).is_some() && python {
         return resolve_written(call, input);
     }
     let found = resolve_written(call, input);
@@ -591,11 +592,19 @@ fn resolve_written(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
         }
         CallKind::MethodCall if call.evidence.starts_with("method_call:") => {
             // A module of the project says where the call goes (0803).
-            resolve_module_call(&input, constructed(&call.evidence).is_some())
+            let found = resolve_module_call(&input, constructed(&call.evidence).is_some())
                 .or_else(|| resolve_loaded(&input, &call.evidence))
-                .or_else(|| resolve_constructed(&input, constructed(&call.evidence)?))
-                .or_else(|| resolve_script_method(&input))
-                .unwrap_or_else(|| resolve_on_object(input))
+                .or_else(|| resolve_constructed(&input, constructed(&call.evidence)?));
+            // A call on a construction or on another call of a script is linked
+            // by its class or not at all (0907).
+            let by_class = constructed(&call.evidence).is_some()
+                || call.evidence.ends_with(EXPRESSION_EVIDENCE);
+            found.unwrap_or_else(|| {
+                if by_class {
+                    return unlinked_call(&call.callee_name);
+                }
+                resolve_script_method(&input).unwrap_or_else(|| resolve_on_object(input))
+            })
         }
         _ => resolve_callee(input),
     }

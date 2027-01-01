@@ -129,14 +129,13 @@ const FILES: [(&str, &str); 18] = [
     ),
 ];
 
-const LINKS: [&str; 27] = [
+const LINKS: [&str; 26] = [
     "app.js:made -> lib/kit.js:Kit.filter:4",
     "app.js:made -> lib/kit.js:Kit:1",
     "app.js:named -> lib/kit.js:Kit.build:2",
     "app.js:passed -> lib/kit.js:Kit.get:3",
     "app.js:passed -> lib/kit.js:Main.make:7",
     "app.js:renamed -> lib/kit.js:Kit.get:3",
-    "app.js:unique -> lib/kit.js:Kit.spin:5",
     "app.js:whole -> lib/kit.js:Main.make:7",
     "common.js:inside -> lib/list.js:List.push:1",
     "common.js:inside -> lib/list.js:List:1",

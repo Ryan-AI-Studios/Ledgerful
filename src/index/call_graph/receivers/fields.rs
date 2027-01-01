@@ -56,6 +56,8 @@ pub(super) struct Raw<'c> {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Receiver<'c> {
     Name(&'c str),
+    /// `this` of the class that is declared at the byte (0907).
+    Own(usize),
     /// A field of the class that is declared at the byte `class`.
     Field {
         class: usize,
@@ -264,7 +266,12 @@ fn script_type<'c>(annotation: Node, content: &'c str) -> Option<(&'c str, usize
     if annotation.kind() != "type_annotation" {
         return None;
     }
-    let mut nodes = vec![*parts(annotation).first()?];
+    script_type_of(*parts(annotation).first()?, content)
+}
+
+/// The same for the type inside the annotation (0907).
+pub(crate) fn script_type_of<'c>(written: Node, content: &'c str) -> Option<(&'c str, usize)> {
+    let mut nodes = vec![written];
     let mut found = None;
     while let Some(node) = nodes.pop() {
         match node.kind() {
@@ -691,20 +698,28 @@ pub(super) fn script_parameters(walk: &mut Walk<'_>, node: Node, inside: usize) 
     }
 }
 
-/// `const kit: Kit = make()`, when the value is no construction.
+/// `const kit: Kit = make()` and `let kit: Kit;` (0907). A construction says the
+/// class itself, so its written type counts only once the name is assigned again.
 pub(super) fn script_variable(walk: &mut Walk<'_>, declarator: Node, scope: usize) {
     let content = walk.content;
-    let (Some(name), Some(written), Some(value)) = (
+    let (Some(name), Some(written)) = (
         declarator.child_by_field_name("name"),
         declarator.child_by_field_name("type"),
-        declarator.child_by_field_name("value"),
     ) else {
         return;
     };
-    if name.kind() != "identifier" || new_of(value, content).is_some() {
+    if name.kind() != "identifier" {
         return;
     }
+    let made = declarator
+        .child_by_field_name("value")
+        .and_then(|value| new_of(value, content));
     if let Some((class, made_at)) = script_type(written, content) {
+        if made.is_some() {
+            let key = (scope, declarator.start_byte());
+            walk.objects.written.insert(key, (class, made_at));
+            return;
+        }
         let typed = Construction {
             class,
             at: declarator.start_byte(),
@@ -730,6 +745,12 @@ pub(super) fn script_node(walk: &mut Walk<'_>, node: Node, this: This, block: us
         }
     }
     match node.kind() {
+        "class_declaration" | "abstract_class_declaration" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                let name = text(name, content);
+                walk.objects.script_names.insert(node.start_byte(), name);
+            }
+        }
         "interface_declaration" | "type_alias_declaration" => {
             script_local_type(walk, node, block);
         }
@@ -982,6 +1003,7 @@ fn script_receiver(walk: &mut Walk<'_>, call: Node, this: This) {
     }
     let receiver = match (object.kind(), this) {
         ("identifier", _) if asserted => Receiver::Name(text(object, content)),
+        ("this", This::Instance(class)) => Receiver::Own(class),
         ("member_expression", This::Instance(class)) => {
             let (Some(inner), Some(property)) = (
                 object.child_by_field_name("object"),
@@ -1948,10 +1970,25 @@ mod tests {
             "function f(kit: Kit | null = null) { ~kit!.run(); }",
             "const f = (kit: Kit) => { kit = other; return () => ~kit.run(); };",
             "const kit: Kit = make();\n~kit.run();",
+            // TypeScript checks what is assigned (0907).
+            "let kit: Kit = make();\nkit = other;\n~kit.run();",
+            "let kit: Kit;\nkit = other;\n~kit.run();",
+            "let kit: Kit | null = null;\n~kit!.run();",
+            "let kit: Kit | undefined;\nfunction f() { ~kit?.run(); }",
+            "let kit: Kit = new Other();\nkit = other;\n~kit.run();",
         ]);
         each("a.ts", "Kit?", typed);
+        // A construction that is not assigned again says the class itself.
+        each(
+            "a.ts",
+            "Other",
+            ts(&["const kit: Kit = new Other();\n~kit.run();"]),
+        );
         let not = ts(&[
-            "let kit: Kit = make();\nkit = other;\n~kit.run();",
+            "let kit: Kit;\n{ let kit; ~kit.run(); }",
+            "let kit: Kit;\nfunction f(kit) { ~kit.run(); }",
+            "let kit: Kit | Other;\n~kit.run();",
+            "var kit: Kit;\nvar kit: Kit;\n~kit.run();",
             "function f(kit: Kit) { const kit = x; ~kit.run(); }",
             "function f(x = ~kit.run(), kit: Kit) {}",
             "function f(kit: Kit) { { let kit; ~kit.run(); } }",
