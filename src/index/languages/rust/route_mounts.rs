@@ -3,6 +3,7 @@
 //! A prefix that is not sure is none.
 
 use super::routes::{call_arguments, function_has_test_attrs, literal_text, text_of};
+use super::symbols::cfg_attr_is_exact_test;
 use crate::index::routes::LinkedMount;
 use crate::index::syntax_tree::Surroundings;
 use std::collections::hash_map::Entry;
@@ -783,7 +784,8 @@ impl<'t, 'a> Mounts<'t, 'a> {
         }
     }
 
-    /// Whether `node` stands in a test function or a `#[cfg(test)]` module.
+    /// Whether `node` stands in a test function or in anything, such as a module,
+    /// an `impl` or a `let`, that has a `#[cfg(test)]`.
     fn in_test_code(&self, node: Node<'t>) -> bool {
         let mut current = Some(node);
         while let Some(node) = current {
@@ -792,18 +794,16 @@ impl<'t, 'a> Mounts<'t, 'a> {
             {
                 return true;
             }
-            if node.kind() == "mod_item" {
-                let mut previous = self.around.prev_sibling(node);
-                while let Some(before) = previous {
-                    match before.kind() {
-                        "attribute_item" if text_of(before, self.content).contains("cfg(test)") => {
-                            return true;
-                        }
-                        "attribute_item" | "line_comment" | "block_comment" => {}
-                        _ => break,
+            let mut previous = self.around.prev_sibling(node);
+            while let Some(before) = previous {
+                match before.kind() {
+                    "attribute_item" if cfg_attr_is_exact_test(text_of(before, self.content)) => {
+                        return true;
                     }
-                    previous = self.around.prev_sibling(before);
+                    "attribute_item" | "line_comment" | "block_comment" => {}
+                    _ => break,
                 }
+                previous = self.around.prev_sibling(before);
             }
             current = self.parents.get(&node.id()).copied();
         }
