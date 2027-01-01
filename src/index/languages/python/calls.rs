@@ -1,7 +1,7 @@
 use super::self_calls::SelfClasses;
 use crate::index::call_graph::{
-    ABOVE_EVIDENCE, CallEdge, CallKind, INIT_BASE_EVIDENCE, INIT_EVIDENCE, MADE_EVIDENCE,
-    ResolutionStatus, VALUE_EVIDENCE,
+    ABOVE_EVIDENCE, CallEdge, CallKind, EXPRESSION_EVIDENCE, INIT_BASE_EVIDENCE, INIT_EVIDENCE,
+    MADE_EVIDENCE, ResolutionStatus, VALUE_EVIDENCE,
 };
 use crate::index::module_exports::constructors::{PythonClasses, python_bases, python_classes};
 use crate::index::symbols::Symbol;
@@ -109,6 +109,8 @@ fn collect_py_call_edges<'t>(
                             built.or_else(|| self_mark(node, callee, above, content, scopes))
                         {
                             evidence.push_str(&mark);
+                        } else if !callee_name.contains('.') && on_expression(callee, content) {
+                            evidence.push_str(EXPRESSION_EVIDENCE);
                         }
                         edges.push(CallEdge {
                             caller_name,
@@ -577,6 +579,53 @@ fn super_mark(
     })
 }
 
+/// Whether the object of the attribute `member` is a call or a literal, also
+/// in brackets or behind `await`, whose method only the class can say (0908).
+/// `yield` is one too, as its value is not known. Not `super()`, which has its
+/// own rules.
+fn on_expression(member: tree_sitter::Node, content: &str) -> bool {
+    let Some(mut object) = member.child_by_field_name("object") else {
+        return false;
+    };
+    while matches!(
+        object.kind(),
+        "parenthesized_expression" | "await" | "named_expression" | "unary_operator"
+    ) {
+        let inner = match object.kind() {
+            // `(m := make())` and `(-1)`
+            "named_expression" => object.child_by_field_name("value"),
+            "unary_operator" => object.child_by_field_name("argument"),
+            _ => {
+                let mut cursor = object.walk();
+                object.named_children(&mut cursor).find(|c| !c.is_extra())
+            }
+        };
+        let Some(inner) = inner else {
+            return false;
+        };
+        object = inner;
+    }
+    match object.kind() {
+        "call" => object
+            .child_by_field_name("function")
+            .is_none_or(|function| function.utf8_text(content.as_bytes()) != Ok("super")),
+        "string"
+        | "concatenated_string"
+        | "integer"
+        | "float"
+        | "list"
+        | "dictionary"
+        | "set"
+        | "tuple"
+        | "list_comprehension"
+        | "set_comprehension"
+        | "dictionary_comprehension"
+        | "generator_expression"
+        | "yield" => true,
+        _ => false,
+    }
+}
+
 /// The mark of `self.name`, `cls.name` or `super().name` (0823), the attribute
 /// `member`. Every one on `super()` gets one: it is never linked by its name
 /// alone. `at` is the call of it, or `member` itself, and `above` holds the nodes
@@ -992,6 +1041,76 @@ mod tests {
             .filter(|e| e.callee_name == "load")
             .map(|e| e.call_kind)
             .collect()
+    }
+
+    /// Whether the evidence of the call of `run` in `content` says that its
+    /// object is an expression.
+    fn on_an_expression(content: &str) -> bool {
+        let calls = extract_calls(Path::new("test.py"), content, &[]).unwrap();
+        let mut marked = calls
+            .iter()
+            .filter(|e| e.callee_name.ends_with("run"))
+            .map(|e| e.evidence.ends_with(EXPRESSION_EVIDENCE));
+        marked.next().expect("a call of `run`")
+    }
+
+    #[test]
+    fn a_call_on_a_call_or_a_literal_is_marked() {
+        for object in [
+            "make()",
+            "(make())",
+            "(await make())",
+            "a.b().c()",
+            "Kit()",
+            "type(self)()",
+            "self.__class__()",
+            "Kit[int]()",
+            "getattr(a, 'b')()",
+            "handlers[0]()",
+            "(yield x)",
+            "'a'",
+            "f'{a}'",
+            "'a' 'b'",
+            "(1)",
+            "(1.5)",
+            "[1]",
+            "{1: 2}",
+            "{1}",
+            "(1,)",
+            "()",
+            "[x for x in a]",
+            "{x for x in a}",
+            "{x: 1 for x in a}",
+            "(x for x in a)",
+            "(('a'))",
+            "(y := make())",
+            "(y := (await make()))",
+            "(-1)",
+        ] {
+            let content = format!("async def f():\n    {object}.run()\n");
+            assert!(on_an_expression(&content), "{content}");
+        }
+        for object in [
+            "x",
+            "x.y",
+            "x[0]",
+            "x[0].y",
+            "a().b",
+            "(a if b else c)",
+            "(a or b)",
+            "(await x)",
+            "(x)",
+            "(y := x)",
+            "(-x)",
+            "super()",
+            "(super())",
+            "super(A, self)",
+            "self",
+            "self.x",
+        ] {
+            let content = format!("class A(B):\n    async def f(self):\n        {object}.run()\n");
+            assert!(!on_an_expression(&content), "{content}");
+        }
     }
 
     #[test]

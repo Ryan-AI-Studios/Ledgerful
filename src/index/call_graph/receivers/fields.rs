@@ -201,7 +201,7 @@ pub(super) fn this_inside(node: Node, child: Node, outer: This) -> This {
     }
 }
 
-fn identifier(word: &str) -> bool {
+pub(super) fn identifier(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with(|c: char| c.is_ascii_digit())
         && word.chars().all(|c| c.is_alphanumeric() || c == '_')
@@ -1868,7 +1868,11 @@ mod tests {
 
     #[test]
     fn a_method_of_a_class_behind_a_module_that_is_made_in_place() {
-        for (object, expected) in [("lib.Kit()", "Kit"), ("(a.b.Kit(1))", "Kit")] {
+        // Also read as a function of the module, by its return type (0908).
+        for (object, expected) in [
+            ("lib.Kit()", "Kit, [].Kit()"),
+            ("(a.b.Kit(1))", "Kit, [b].Kit()"),
+        ] {
             let content = format!("import lib\nimport a.b\n{object}.run()");
             let at = content.find(object).expect("a place");
             let call = CallEdge {

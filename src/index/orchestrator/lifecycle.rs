@@ -1279,9 +1279,10 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// the mounts of routers of other files (0889), and with the classes above each
 /// class (0898), and with the return types of Python (0903), also those that
 /// name the class through a module (0904), and with the bases of each class of
-/// Python as written (0906).
+/// Python as written (0906), and with the calls of Python on a call or a literal
+/// that have no target by the name alone (0908).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "26";
+const SCRIPT_FACTS: &str = "27";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

@@ -360,10 +360,11 @@ A method that only a base class of `X` has is found for `new X(..).name()`
 [`this.name()`](#thisname-and-supername-0816). An `import` that leads to a file without the
 method, or to a package, leaves `X.name()` unlinked; after a `require` the next rule holds.
 
-Without such a name, and in Python without a sure class and method of `Kit().name()` (0845,
-below), the only method of the project with the name is meant: `expression.name()` goes to
-the only method `name`, `X.name()` to the only `X.name`. A Python
-[call on a class](#a-method-called-on-a-class-in-python-0850) that is sure goes to that class.
+Without such a name the only method of the project with the name is meant: `expression.name()`
+goes to the only method `name`, `X.name()` to the only `X.name`. Not in Python for a call on a
+call, a construction or a literal, which goes [by its class only](#a-row-of-calls-in-python-0908).
+A Python [call on a class](#a-method-called-on-a-class-in-python-0850) that is sure goes to that
+class.
 `new Kit().name()` goes to no other method when `Kit` extends a class and has a field `name` or
 writes `name` to its prototype (0900).
 Not when `name` is one that arrays,
@@ -644,8 +645,46 @@ type of the variable, then the return type.
 - the calling file assigns the method on the variable (`coll.add = ..`) or on the name of
   the class.
 
-Not linked: `with f() as x`, `f().run()` in one expression, a loop over what a function returns,
-a field (`self.db = make()`), a function without a return type, and TypeScript and JavaScript.
+Not linked: `with f() as x`, a loop over what a function returns, a field (`self.db = make()`),
+a function without a return type, and TypeScript and JavaScript. `f().run()` in one expression
+follows the same rules, as [a row of calls](#a-row-of-calls-in-python-0908).
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A row of calls in Python (0908)
+
+`Search().rank(1).where(2)`, `self.querybuilder().from_(t)` and `(await make()).run()` call a
+method on what another call gives. Each call of the row is asked for its class, by the rules of
+[0903](#a-method-called-on-what-a-function-returns-in-python-0903) and
+[0904](#a-class-behind-its-module-in-python-0904):
+
+- a construction, `Search()` or `lib.Search()`;
+- a function or method with a written return type, where `Self` is the class of the object that
+  the method was called on;
+- the same for a method on a class, and on an object that is known, as `self.db.cursor()` or
+  `s.rank(1)` with a variable `s`.
+
+The last method is that of the class that the row leads to, also from a class above it (0898,
+0906). Up to five method calls in a row are followed. Brackets, `await`
+and `(s := make())` can stand around a part, and a variable that holds a row,
+`s = Search().rank(1)`, is as one that holds a call. Behind the fifth call nothing is linked.
+
+**Only by its class.** A method called on a call, on a construction or on a literal (a string,
+f-string, number, list, dict, set, tuple or comprehension, also in brackets) has no target when
+no class is sure, and neither has `(yield x).run()`. The only method of that name in the project
+is no longer meant for it. Before, `Query().where(1)` of a package from outside went to a
+`where` of the project. So have no target: `make().run()` without a return type,
+`type(self)().run()`, `self.__class__().run()`, `cls().run()`, `Kit[int]().run()`,
+`getattr(a, "b")().run()`, a construction of a class that is not surely one, such as a decorated
+one or one declared in a function, and a row that starts at `super()`.
+
+Every other object keeps the rules above: a name, `self.x`, an index (`rows[0].run()`), a
+conditional such as `(a or b).run()`, and `super().run()` itself.
+
+**Unused code.** `dead-code` does not protect a Python method for a call without a known target,
+so a method that only such a guess linked can now be listed, as one that is called as
+`x = make(); x.run()` with an untyped `make` already is.
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
@@ -721,7 +760,8 @@ first, as with a plain name, so `kit.run()` is `Kit.run`. A field keeps its writ
   on an object other than `self` and `cls` counts;
 - `await lib.Kit()`.
 
-Not linked: `x = lib.make().run()` in one expression, and TypeScript and JavaScript. A base
+Not linked: TypeScript and JavaScript. `lib.make().run()` in one expression is
+[a row of calls](#a-row-of-calls-in-python-0908). A base
 written with a dot is followed by [the order of the classes](#python-classes-with-several-bases-0906).
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
@@ -1114,8 +1154,10 @@ has one; a newer index can miss the first three. A file that still has the name,
 a variable or a function of the same name, has removed no class for its users. A file can also
 be told with `Imports a name that is gone`.
 
-A call on an expression in Python, such as `Value().size()` or `make().size()`, never goes to a
-plain function `size`, also when that is the only function of the name or an imported one.
+A call on an expression in Python, such as `Value().size()` or `rows[0].size()`, never goes to
+a plain function `size`, also when that is the only function of the name or an imported one.
+Since [0908](#a-row-of-calls-in-python-0908) a call on a call or a literal goes by its class
+only.
 
 `ledgerful index --incremental` reads the scripts and Python files of an older index once more
 and builds the call graph anew.

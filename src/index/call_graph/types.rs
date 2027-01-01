@@ -111,6 +111,10 @@ pub(crate) const SUPER_EVIDENCE: &str = " #super:";
 /// Ends the evidence of `super().name` of Python when nothing says which method
 /// that is: it is not linked by its name (0823).
 pub(crate) const ABOVE_EVIDENCE: &str = " #above";
+/// Ends the evidence of `x().name()`, `"a".name()` and the like in Python, where
+/// the object is a call or a literal: it is linked by its class only, never by
+/// its name (0908).
+pub(crate) const EXPRESSION_EVIDENCE: &str = " #expr";
 
 /// Before the class of the calling file around `self.name` of Python, at the end
 /// of the evidence or before a [`SUPER_EVIDENCE`] mark: the order of Python
@@ -222,6 +226,9 @@ pub(crate) fn stored_evidence(evidence: &str) -> &str {
     }
     let (text, receiver, imports) = go_marks(evidence);
     if receiver.is_some() || imports.is_some() {
+        return text;
+    }
+    if let Some(text) = evidence.strip_suffix(EXPRESSION_EVIDENCE) {
         return text;
     }
     if let Some((text, _)) = order_mark(evidence) {
@@ -480,6 +487,10 @@ mod this_mark_tests {
         assert_eq!(stored_evidence(base), "value:self.a");
         let plain = "method_call:self.a(' #order:Kit')";
         assert_eq!(order_mark(plain), None);
+        let expression = "method_call:a().b() #expr";
+        assert_eq!(stored_evidence(expression), "method_call:a().b()");
+        let quoted = "method_call:a().b(' #expr')";
+        assert_eq!(stored_evidence(quoted), quoted);
         assert_eq!(stored_evidence(plain), plain);
     }
 

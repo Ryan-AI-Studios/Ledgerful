@@ -418,3 +418,62 @@ fn an_edit_of_a_base_alone_moves_the_links__slow() {
     let (_other, fresh) = indexed(&files);
     assert_eq!(after, links(&fresh));
 }
+
+/// `request = None` of an imported base hides the method above it, for
+/// `self.request()` as for an object (0908).
+#[test]
+#[allow(non_snake_case)]
+fn a_value_in_an_imported_base_hides_the_method_above__slow() {
+    let base = r#"class Root:
+    def request(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class Valued(Root):
+    request = None
+
+
+class Assigned(Root):
+    def setup(self):
+        self.request = 1
+
+
+class Plain(Root):
+    other = None
+"#;
+    let app = r#"from base import Assigned, Plain, Valued
+
+
+class BelowValued(Valued):
+    def go(self):
+        self.request()
+        self.close()
+
+
+class BelowAssigned(Assigned):
+    def go(self):
+        self.request()
+
+
+class BelowPlain(Plain):
+    def go(self):
+        self.request()
+
+
+def objects():
+    BelowValued().request()
+    BelowPlain().close()
+"#;
+    let (_tmp, root) = indexed(&[("base.py", base), ("app.py", app), ("pkg/other.py", OTHER)]);
+    assert_eq!(
+        links(&root),
+        [
+            "app.py:BelowPlain.go -> base.py:Root.request",
+            "app.py:BelowValued.go -> base.py:Root.close",
+            "app.py:objects -> base.py:Root.close",
+        ]
+    );
+}
