@@ -34,7 +34,8 @@ pub struct Seed {
     pub name: String,
     pub file_path: String,
     pub qualified_name: Option<String>,
-    /// How the symbol changed; `None` when that is not known.
+    /// How the symbol changed; `None` when that is not known. A class counts as
+    /// unchanged when only functions inside differ.
     pub change: Option<SymbolChange>,
 }
 
@@ -414,7 +415,12 @@ pub fn resolve_seeds(packet: &ImpactPacket, conn: &Connection) -> Result<Vec<See
         let file_path = normalize_path(&change.path.to_string_lossy());
         for symbol in symbols.iter().filter(|s| s.is_indexed()) {
             let rows = lookup.rows(&file_path, symbol).into_diagnostic()?;
-            let state = packet.symbol_change(change, symbol);
+            // Who makes an object is not touched by an edit of a method, whose own
+            // callers are named (0899).
+            let state = match packet.only_members_changed(change, symbol) {
+                true => Some(SymbolChange::Unchanged),
+                false => packet.symbol_change(change, symbol),
+            };
             for row in rows {
                 match seeds.entry(row.symbol_id) {
                     btree_map::Entry::Vacant(slot) => {

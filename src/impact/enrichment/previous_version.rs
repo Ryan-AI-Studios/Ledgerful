@@ -247,6 +247,7 @@ fn compare_with_worktree(
         result
             .symbol_changes
             .retain(|_, c| *c == SymbolChange::Unchanged);
+        result.only_members_changed.clear();
     }
     // A symbol can be missing from a previous version only because the grammar
     // could not read it, so neither "added" nor "removed" is proven then.
@@ -254,6 +255,7 @@ fn compare_with_worktree(
         result
             .symbol_changes
             .retain(|_, c| *c != SymbolChange::Added);
+        result.only_members_changed.clear();
     }
     result.removal_proven = !after.has_errors && !before.has_errors;
     result.production_unchanged = result.removal_proven && old.production() == new.production();
@@ -408,20 +410,48 @@ impl<'a> Version<'a> {
         self.lines_around(self.tests.iter().collect(), true)
     }
 
+    /// The lines of the class at `index`, in order, without the functions inside
+    /// that are symbols (0899). `None` for what is no class.
+    fn own_part(&self, index: usize) -> Option<Vec<String>> {
+        if self.symbols.get(index)?.kind != SymbolKind::Class {
+            return None;
+        }
+        let whole = self.spans.get(index)?.clone()?;
+        let inside = self
+            .symbols
+            .iter()
+            .zip(&self.spans)
+            .filter(|(sym, _)| is_callable(sym))
+            .filter_map(|(_, span)| span.as_ref())
+            .filter(|span| whole.start < span.start && span.end <= whole.end)
+            .collect();
+        Some(self.lines_between(whole, inside, false))
+    }
+
     /// The lines that none of `spans` holds. With `exact`, indentation counts, and
     /// so does a line of only `;` or `,`, which can be what a symbol left behind.
-    fn lines_around(&self, mut spans: Vec<&Range<usize>>, exact: bool) -> Vec<String> {
+    fn lines_around(&self, spans: Vec<&Range<usize>>, exact: bool) -> Vec<String> {
+        self.lines_between(0..self.code.len(), spans, exact)
+    }
+
+    /// [`Self::lines_around`] of a part of the file that holds all `spans`.
+    fn lines_between(
+        &self,
+        whole: Range<usize>,
+        mut spans: Vec<&Range<usize>>,
+        exact: bool,
+    ) -> Vec<String> {
         spans.sort_by_key(|span| span.start);
 
         let mut gaps = Vec::new();
-        let mut at = 0;
+        let mut at = whole.start;
         for span in spans {
             if span.start > at {
                 gaps.push(at..span.start);
             }
             at = at.max(span.end);
         }
-        gaps.push(at..self.code.len());
+        gaps.push(at..whole.end);
 
         gaps.into_iter()
             .flat_map(|gap| self.code_lines(gap))
@@ -543,6 +573,8 @@ struct Around<'a> {
 /// A symbol with what decides its counterpart in the other version.
 struct Candidate<'a> {
     print: Option<Fingerprint>,
+    /// Of a class, see [`Version::own_part`].
+    own: Option<Vec<String>>,
     sym: &'a Symbol,
     around: Around<'a>,
 }
@@ -687,6 +719,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
             .or_default()
             .push(Candidate {
                 print: old.fingerprint(index),
+                own: old.own_part(index),
                 sym,
                 around: std::mem::take(&mut around_old[index]),
             });
@@ -707,6 +740,7 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         if unused.contains_key(&key) {
             let mine = Candidate {
                 print: new.fingerprint(index),
+                own: new.own_part(index),
                 sym,
                 around: std::mem::take(&mut around_new[index]),
             };
@@ -729,9 +763,9 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         for (key, mine) in open {
             let found = unused.get_mut(&key).and_then(|candidates| {
                 counterpart(candidates, &mine, crossing, place, fit)
-                    .map(|(at, doubt)| (candidates.swap_remove(at).sym, doubt))
+                    .map(|(at, doubt)| (candidates.swap_remove(at), doubt))
             });
-            let Some((old, doubt)) = found else {
+            let Some((Candidate { sym: old, own, .. }, doubt)) = found else {
                 without.push((key, mine));
                 continue;
             };
@@ -742,6 +776,10 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
             if fit == Fit::Equal {
                 result.symbol_changes.insert(id, SymbolChange::Unchanged);
                 continue;
+            }
+            // In doubt about the counterpart nothing is proven.
+            if !doubt && own.is_some() && own == mine.own {
+                result.only_members_changed.insert(id.clone());
             }
             if old.is_exported() && !mine.sym.is_exported() {
                 result.narrowed.insert(id);
@@ -1566,6 +1604,79 @@ mod tests {
             result.symbol_changes.get(&symbol_id(sym)) == Some(&SymbolChange::Unchanged)
         });
         (removed, unchanged.count())
+    }
+
+    /// Whether `Kit` of `file` is an edited class of which only functions differ.
+    fn only_functions_differ(file: &str, before: &str, after: &str) -> bool {
+        let path = Path::new(file);
+        let parse = |text: &str| {
+            let symbols = languages::parse_symbols(path, text).unwrap().unwrap();
+            (symbols, languages::syntax_facts(path, text).unwrap())
+        };
+        let (old, new) = (parse(before), parse(after));
+        let python = file.ends_with(".py");
+        let result = compare_symbols(
+            &Version::new(before, &old.0, &old.1, python),
+            &Version::new(after, &new.0, &new.1, python),
+            false,
+        );
+        let kit = new.0.iter().find(|s| s.name == "Kit").unwrap();
+        assert_eq!(
+            result.symbol_changes.get(&symbol_id(kit)),
+            Some(&SymbolChange::Modified),
+            "{after}"
+        );
+        result.only_members_changed.contains(&symbol_id(kit))
+    }
+
+    #[test]
+    fn the_own_part_of_a_class_is_told_from_its_functions() {
+        let python = "@dataclass\nclass Kit(Base):\n    size: int = 1\n\n    \
+                      @property\n    def half(self):\n        return 1\n\n    \
+                      def go(self):\n        return 2\n";
+        let script = "export class Kit extends Base {\n  size = 1;\n  get half() {\n    \
+                      return 1;\n  }\n  go() {\n    return 2;\n  }\n}\n";
+        for (from, to) in [
+            ("return 2", "return 3"),
+            (
+                "    def go",
+                "    def more(self):\n        pass\n\n    def go",
+            ),
+            ("def go(self)", "def went(self)"),
+            ("    @property\n", "    @cached_property\n"),
+        ] {
+            let after = python.replace(from, to);
+            assert!(only_functions_differ("a.py", python, &after), "{after}");
+        }
+        for (from, to) in [
+            ("size: int = 1", "size: int = 2"),
+            ("size: int = 1", "size: int = 1\n    width: int = 1"),
+            ("(Base)", "(Other)"),
+            ("@dataclass", "@dataclass(frozen=True)"),
+        ] {
+            let after = python.replace(from, to);
+            assert!(!only_functions_differ("a.py", python, &after), "{after}");
+        }
+        for (from, to) in [
+            ("return 2", "return 3"),
+            ("  go()", "  more() {}\n  go()"),
+            ("return 2;", "// Why.\n    return 4;"),
+        ] {
+            let after = script.replace(from, to);
+            assert!(only_functions_differ("a.ts", script, &after), "{after}");
+        }
+        for (from, to) in [
+            ("size = 1", "size = 2"),
+            ("size = 1;", "size = 1;\n  width = 1;"),
+            ("extends Base", "extends Other"),
+        ] {
+            let after = script.replace(from, to);
+            assert!(!only_functions_differ("a.ts", script, &after), "{after}");
+        }
+        // The order of fields is that of the arguments of a dataclass.
+        let two = "class Kit:\n    a: int\n    b: int\n";
+        let turned = "class Kit:\n    b: int\n    a: int\n";
+        assert!(!only_functions_differ("a.py", two, turned));
     }
 
     /// Two items of one name go through every combination of place, visibility,
