@@ -204,6 +204,44 @@ def made_of_both():
     both.run()
 "#;
 
+/// The same where no class of the file can be made by its name alone.
+const PY_HIDDEN: &str = r#"from outside import Meta, register
+from pkg.bases import Middle, Mixed
+
+
+@register
+class Decorated(Middle, Mixed):
+    def go(self):
+        self.run()
+
+    def up(self):
+        super().run()
+
+
+class Made(Middle, Mixed, metaclass=Meta):
+    def go(self):
+        self.run()
+
+
+def build():
+    class Inner(Middle, Mixed):
+        def go(self):
+            self.run()
+
+    return Inner
+"#;
+
+/// An imported base that stands alone, under an unknown decorator.
+const PY_ALONE: &str = r#"from outside import register
+from pkg.bases import Middle
+
+
+@register
+class Alone(Middle):
+    def go(self):
+        self.run()
+"#;
+
 /// A class of the project with the name of one of Python's own.
 const PY_OWN_NAMES: &str = r#"from abc import abstractmethod
 from typing import Any
@@ -239,6 +277,8 @@ fn python(app: &str) -> Vec<(&'static str, String)> {
         ("pkg/bases.py", PY_BASES.to_string()),
         ("app.py", app.to_string()),
         ("both.py", PY_BOTH.to_string()),
+        ("hidden.py", PY_HIDDEN.to_string()),
+        ("alone.py", PY_ALONE.to_string()),
         ("own_names.py", PY_OWN_NAMES.to_string()),
         ("pkg/names.py", PY_NAMES.to_string()),
     ]
@@ -259,6 +299,7 @@ fn python_methods_of_imported_bases__slow() {
     assert_eq!(
         links(&root),
         [
+            "alone.py:Alone.go -> pkg/root.py:Root.run",
             "app.py:Own.go -> pkg/root.py:Root.run",
             "app.py:Own.up -> pkg/root.py:Root.run",
             // By the name alone, which one class has.

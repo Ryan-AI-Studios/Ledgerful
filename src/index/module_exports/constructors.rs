@@ -194,7 +194,12 @@ impl<'c> PythonClasses<'c> {
 /// them from Python itself (0898). A project can have its own `Protocol`.
 fn gives_no_method(name: &str, content: &str) -> bool {
     match name {
-        "object" | "abc.ABC" | "typing.Generic" | "typing.Protocol" => true,
+        "object"
+        | "abc.ABC"
+        | "typing.Generic"
+        | "typing.Protocol"
+        | "typing_extensions.Generic"
+        | "typing_extensions.Protocol" => true,
         "ABC" => only_from(content, name, &["abc"]),
         "Generic" | "Protocol" => only_from(content, name, &["typing", "typing_extensions"]),
         _ => false,

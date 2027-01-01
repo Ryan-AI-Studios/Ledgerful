@@ -590,7 +590,7 @@ again. Run `ledgerful index --analyze-graph` to rebuild the call graph.
 `kit.run()`, `Kit().run()`, `new Kit().run()`, `self.run()`, `this.run()`, `super().run()` and,
 in Python, `Kit.run(x)` can mean a class `Kit` that another file declares and that has no `run`
 itself. Then the class that `Kit` extends is asked, in its own file or through the import there,
-and so on, up to 16 classes. The method goes to the nearest class that has it.
+and so on, up to a limit of about 15 classes. The method goes to the nearest class that has it.
 
 - Script: `class Kit extends Base`, also `Base<T>`, with a plain name that the file binds once.
   The class has to be declared outside any block or function.
@@ -658,8 +658,8 @@ five classes. `super.name()` starts there. This works for a plain name after `ex
 - the file declares as a class, or
 - an import or a `require` gives, followed as [a method of a class](#a-method-of-a-class-0818).
   When that class does not have the method, it can come
-  [from a class above it](#a-method-from-a-class-above-an-imported-one-0898). Here a static
-  method is not told apart from another one.
+  [from a class above it](#a-method-from-a-class-above-an-imported-one-0898). A static
+  method of the class after `extends` is not told apart from another one.
 
 `extends React.Component`, a call such as `extends mix(A)` and a parameter or variable after
 `extends` are not followed, and neither is a name that the file binds more than once, in any
