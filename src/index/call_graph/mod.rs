@@ -26,8 +26,8 @@ pub(crate) use state::{
 pub(crate) use types::{
     ABOVE_EVIDENCE, GO_EVIDENCE, GO_RECEIVER_EVIDENCE, INIT_BASE_EVIDENCE, INIT_EVIDENCE,
     ITSELF_EVIDENCE, InitMark, JAVA_EVIDENCE, LOADED_CALL, MADE_EVIDENCE, NEW_EVIDENCE,
-    OWN_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE, ThisMark, VALUE_EVIDENCE, go_marks, init_mark,
-    made_mark, stored_evidence, this_mark,
+    ORDER_EVIDENCE, OWN_EVIDENCE, SUPER_EVIDENCE, THIS_EVIDENCE, ThisMark, VALUE_EVIDENCE,
+    go_marks, init_mark, made_mark, stored_evidence, this_mark,
 };
 pub use types::{CallEdge, CallGraph, CallGraphStats, CallKind, ResolutionStatus};
 

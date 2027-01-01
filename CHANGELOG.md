@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in Python, a method of a class with several bases, or with a base written with a dot such as `lib.Base`, is now looked up through all classes above it in the order of Python, so `self.require()` and `kit.require()` can link to a mixin or to a class far above. A changed method can name more callers. The next `ledgerful index --incremental` reads the script and Python files again. Details in `docs/breaking.md` (0906).
+
 **Breaking:** in Python, a method called on a variable that is bound more than once is now linked when each binding leads to the same method, as `kit = None` then `if x: kit = Kit()`, and classes with `@runtime_checkable` or `metaclass=ABCMeta` are read as plain ones. A changed method or constructor can name more callers. The next `ledgerful index --incremental` reads the script and Python files again. Details in `docs/breaking.md` (0905).
 
 **Breaking:** in Python, a class that the code names through its module is now followed, as `obj = schemaobj.SchemaObjects(ctx)` then `obj.table()`, and a written type such as `c: chromadb.Collection` or `-> models.Kit`. A changed method can name more callers. The next `ledgerful index --incremental` reads the Python files again. Details in `docs/breaking.md` (0904).

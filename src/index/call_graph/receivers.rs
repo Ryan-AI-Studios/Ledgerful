@@ -6,7 +6,7 @@
 
 use super::types::{
     CallEdge, CallKind, ITSELF_EVIDENCE, InitMark, LOADED_CALL, OWN_EVIDENCE, ThisMark,
-    VALUE_EVIDENCE, constructed, init_mark, made_mark, this_mark,
+    VALUE_EVIDENCE, constructed, init_mark, made_mark, order_mark, this_mark,
 };
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
 use crate::index::languages::python::{
@@ -343,6 +343,8 @@ impl<'c> Receivers<'c> {
         has_method: impl FnOnce(&str) -> bool,
     ) -> Option<Made> {
         let text = call.evidence.strip_prefix("method_call:")?;
+        // The text of the call ends before a mark of `self.name()` (0906).
+        let text = order_mark(text).map_or(text, |(text, _)| text);
         if this_mark(&call.evidence).is_some()
             || init_mark(&call.evidence).is_some()
             || constructed(&call.evidence).is_some()

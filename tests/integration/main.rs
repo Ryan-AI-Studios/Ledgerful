@@ -107,6 +107,7 @@ mod cli_plain_call_imports;
 mod cli_pre_push_committed;
 mod cli_prospective_paths;
 mod cli_prototype_methods;
+mod cli_python_class_order;
 mod cli_python_constructors;
 mod cli_python_flat_tests;
 mod cli_qualified_python_classes;

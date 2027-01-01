@@ -559,6 +559,17 @@ impl ImportIndex {
         roots
     }
 
+    /// Whether the Python module `module` surely is none of the project (0906):
+    /// of the standard library, or with a name and first name that no file has.
+    pub(crate) fn python_outside(&self, module: &str) -> bool {
+        if module.starts_with('.') {
+            return false;
+        }
+        let top = module.split('.').next().unwrap_or(module);
+        is_python_stdlib(top)
+            || !(self.python_modules.contains_key(module) || self.python_modules.contains_key(top))
+    }
+
     /// The one file that the Python module `module`, as written in `file_id`,
     /// is (0803). An absolute module of the standard library is none. One that
     /// is neither beside a script nor at the top is taken from a source folder

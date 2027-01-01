@@ -112,6 +112,22 @@ pub(crate) const SUPER_EVIDENCE: &str = " #super:";
 /// that is: it is not linked by its name (0823).
 pub(crate) const ABOVE_EVIDENCE: &str = " #above";
 
+/// Before the class of the calling file around `self.name` of Python, at the end
+/// of the evidence or before a [`SUPER_EVIDENCE`] mark: the order of Python
+/// through all classes above is asked when nothing else gives a target (0906).
+pub(crate) const ORDER_EVIDENCE: &str = " #order:";
+
+/// The evidence without the mark of [`ORDER_EVIDENCE`] and what follows it, and
+/// the class of that mark.
+pub(crate) fn order_mark(evidence: &str) -> Option<(&str, &str)> {
+    let (text, rest) = evidence.rsplit_once(ORDER_EVIDENCE)?;
+    let class = rest
+        .split_once(SUPER_EVIDENCE)
+        .map_or(rest, |(class, _)| class);
+    let named = !class.is_empty() && class.chars().all(|c| c.is_alphanumeric() || c == '_');
+    named.then_some((text, class))
+}
+
 /// What the mark of `this.name` or `super.name` says (0816).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThisMark<'e> {
@@ -206,6 +222,9 @@ pub(crate) fn stored_evidence(evidence: &str) -> &str {
     }
     let (text, receiver, imports) = go_marks(evidence);
     if receiver.is_some() || imports.is_some() {
+        return text;
+    }
+    if let Some((text, _)) = order_mark(evidence) {
         return text;
     }
     if made_mark(evidence).is_some() {
@@ -447,6 +466,21 @@ mod this_mark_tests {
             assert_eq!(i, with_imports.then_some("a m/a"), "{marked}");
             assert_eq!(stored_evidence(&marked), text);
         }
+    }
+
+    #[test]
+    fn the_mark_of_the_order_is_read_and_not_stored() {
+        let alone = "method_call:self.a() #order:Kit";
+        assert_eq!(order_mark(alone), Some(("method_call:self.a()", "Kit")));
+        assert_eq!(this_mark(alone), None);
+        assert_eq!(stored_evidence(alone), "method_call:self.a()");
+        let base = "value:self.a #order:Kit #super:B";
+        assert_eq!(order_mark(base), Some(("value:self.a", "Kit")));
+        assert_eq!(this_mark(base), Some(ThisMark::Base("B")));
+        assert_eq!(stored_evidence(base), "value:self.a");
+        let plain = "method_call:self.a(' #order:Kit')";
+        assert_eq!(order_mark(plain), None);
+        assert_eq!(stored_evidence(plain), plain);
     }
 
     #[test]

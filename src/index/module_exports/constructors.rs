@@ -320,6 +320,13 @@ fn only_from(content: &str, name: &str, modules: &[&str]) -> bool {
 /// [`gives_no_method`] names, `Base` for `Base[T]`, and whether it names a
 /// metaclass other than `ABCMeta`, which leaves the methods as they are (0905).
 pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, bool) {
+    let (bases, metaclass) = written_bases(class, content);
+    (bases.into_iter().map(|(name, _)| name).collect(), metaclass)
+}
+
+/// The same, each base with its text when it is written with a dot, `lib.Base`
+/// also for `lib.Base[T]`, and empty when it is not (0906).
+pub(crate) fn written_bases<'c>(class: Node, content: &'c str) -> (Vec<(&'c str, &'c str)>, bool) {
     let mut bases = Vec::new();
     let mut metaclass = false;
     let list = class.child_by_field_name("superclasses");
@@ -342,14 +349,19 @@ pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, 
                 text(base.child_by_field_name("value").unwrap_or(base), content),
                 content,
             ) => {}
-            "identifier" => bases.push(text(base, content)),
+            "identifier" => bases.push((text(base, content), "")),
+            "attribute" => bases.push(("", text(base, content))),
             // `Base[T]` is `Base` to the order of the classes (0823).
-            "subscript" => bases.push(
-                base.child_by_field_name("value")
-                    .filter(|value| value.kind() == "identifier")
-                    .map_or("", |value| text(value, content)),
-            ),
-            _ => bases.push(""),
+            "subscript" => {
+                let value = base.child_by_field_name("value");
+                let of = |kind: &str| {
+                    value
+                        .filter(|value| value.kind() == kind)
+                        .map_or("", |value| text(value, content))
+                };
+                bases.push((of("identifier"), of("attribute")));
+            }
+            _ => bases.push(("", "")),
         }
     }
     (bases, metaclass)
