@@ -156,7 +156,7 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         let classes = constructors::python_classes(root, content);
         // Also without a class that gets rows of its own, as `several` is for the
         // whole file: a class with an unknown decorator has bases too.
-        if content.contains("class ") {
+        if content.contains("class") {
             let read = self_classes(root, content, &classes);
             above.extend(classes.objects().filter_map(|name| {
                 let lines = read.lines_above(name);

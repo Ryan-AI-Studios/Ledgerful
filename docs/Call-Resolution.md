@@ -566,7 +566,8 @@ to the only method of the name.
   `Kit.create = other` or `kit.Kit.create = other`, and `kit.Kit.create()` also when it
   assigns `Kit` so (`kit.Kit = other`);
 - a name that two imports give, in the branches of `try` or `if`, when one of the two classes
-  does not have the method itself. This holds for a call on an object of it too;
+  does not have the method, itself or from a class above it. This holds for a call on an
+  object of it too;
 - a name that the class body gives a value (`create = other.create`), a property, a nested
   class, and a name that the file of the class assigns as `Kit.create`. So is a name that a
   method assigns to its own object (`self.create = ..`), although `Kit.create` is then still
@@ -597,7 +598,8 @@ and so on, up to a limit of about 15 classes. The method goes to the nearest cla
 - Python: the bases in Python's order, as for
   [`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported base that stands
   beside other bases, in any class of that file, is asked alone, without the classes above it,
-  because Python can ask one of the others first.
+  because Python can ask one of the others first. Of the classes of one file at most five are
+  asked.
 
 The search ends without a link at
 
