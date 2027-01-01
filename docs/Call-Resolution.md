@@ -719,15 +719,16 @@ assignment or of `del`, a condition alone (`if self.name:`), `not self.name` and
 walks are no use.
 
 When the class has no such method, the classes above are asked as for
-[`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, and of a
-base that `from .. import` gives only its own method. `Base[T]` is `Base`. A base of the file
+[`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, then a
+base that `from .. import` gives and the classes
+[above it](#a-method-from-a-class-above-an-imported-one-0898). `Base[T]` is `Base`. A base of the file
 has to be declared above the class, outside functions and classes or beside the class.
 As for a constructor, a base whose name the file binds to anything else, in any scope, is not
 followed.
 
 With several bases Python's order is followed only when every class above is in the file and
-none is met twice. Python's own `ABC`, `Generic[T]` and `Protocol` do not count as bases
-(0898). Otherwise only the first base of the first such class is asked, and for
+none is met twice. `ABC`, `Generic[T]` and `Protocol` do not count as bases when the file
+imports them from `abc`, `typing` or `typing_extensions` (0898). Otherwise only the first base of the first such class is asked, and for
 `super()` in a class with several bases that is always so, because the next class depends on
 the object.
 
@@ -794,7 +795,7 @@ it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): 
 classes, and of an imported base only its own constructor. An imported class without its own
 constructor is not linked. `super(..)` in a constructor of a script is a call of the
 constructor above, and so are `super().__init__(..)` and `super(Kit, self).__init__(..)` of
-Python. With several bases beside `object` the first one is asked, as for
+Python. With several bases beside `object`, `ABC`, `Generic[T]` and `Protocol` the first one is asked, as for
 [`super().name()`](#selfname-clsname-and-supername-in-python-0823).
 
 For a class of the calling file, and for the base class of every `super` call, the file may

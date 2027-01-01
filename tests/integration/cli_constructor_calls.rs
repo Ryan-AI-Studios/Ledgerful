@@ -121,7 +121,8 @@ const PYTHON: [(&str, &str); 3] = [
     ),
     (
         "app.py",
-        "from pkg.kit import Kit, Meta, Deco, Made, Oops\n\
+        "from abc import ABC\n\
+         from pkg.kit import Kit, Meta, Deco, Made, Oops\n\
          from pkg import Kit as K\n\
          import pkg.kit as lib\n\
          \n\
@@ -131,6 +132,12 @@ const PYTHON: [(&str, &str); 3] = [
          \n\
          class Plain(Kit):\n\
          \x20   pass\n\
+         \n\
+         class Abstract(Kit, ABC):\n\
+         \x20   pass\n\
+         \n\
+         def abstract():\n\
+         \x20   Abstract()\n\
          \n\
          def run():\n\
          \x20   Kit(1)\n\
@@ -160,8 +167,10 @@ const PYTHON: [(&str, &str); 3] = [
     ),
 ];
 
-const PYTHON_LINKS: [&str; 7] = [
+const PYTHON_LINKS: [&str; 8] = [
     "app.py:Sub.__init__ -> pkg/kit.py:Kit.__init__",
+    // `ABC` of Python is no further base (0898).
+    "app.py:abstract -> pkg/kit.py:Kit.__init__",
     "app.py:module -> pkg/kit.py:Kit.__init__",
     "app.py:plain -> pkg/kit.py:Kit.__init__",
     "app.py:raised -> pkg/kit.py:Oops.__init__",

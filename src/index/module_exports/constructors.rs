@@ -168,17 +168,44 @@ impl<'c> PythonClasses<'c> {
 }
 
 /// Whether the base `name` of a class of Python gives it no method that code
-/// calls: `object`, and `ABC`, `Generic` and `Protocol` of Python itself (0898).
+/// calls: `object`, and `ABC`, `Generic` and `Protocol` when the file imports
+/// them from Python itself (0898). A project can have its own `Protocol`.
 fn gives_no_method(name: &str, content: &str) -> bool {
     match name {
         "object" | "abc.ABC" | "typing.Generic" | "typing.Protocol" => true,
-        "ABC" => content.contains("from abc import"),
-        "Generic" | "Protocol" => {
-            content.contains("from typing import")
-                || content.contains("from typing_extensions import")
-        }
+        "ABC" => only_from(content, name, &["abc"]),
+        "Generic" | "Protocol" => only_from(content, name, &["typing", "typing_extensions"]),
         _ => false,
     }
+}
+
+/// Whether the file has `from .. import name`, and only of one of `modules`. An
+/// import under this name as `Other as name` is another one.
+fn only_from(content: &str, name: &str, modules: &[&str]) -> bool {
+    let mut found = false;
+    for (at, _) in content.match_indices("from ") {
+        let Some((module, rest)) = content[at + 5..].split_once(" import ") else {
+            break;
+        };
+        if module.contains('\n') {
+            continue;
+        }
+        let names = match rest.trim_start().strip_prefix('(') {
+            Some(list) => list.split(')').next(),
+            None => rest.lines().next(),
+        };
+        for taken in names.unwrap_or_default().split([',', '\n']) {
+            let taken = taken.split('#').next().unwrap_or_default().trim();
+            let (given, bound) = taken.split_once(" as ").unwrap_or((taken, taken));
+            if bound.trim() == name {
+                if given.trim() != name || !modules.contains(&module.trim()) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
 }
 
 /// The names of the bases of a `class_definition` without those that
@@ -740,6 +767,53 @@ mod tests {
         for (content, linked) in cases {
             let expected: &[&str] = if linked { &["A"] } else { &[] };
             assert_eq!(built("a.py", &content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn the_bases_of_python_itself_are_told_from_those_of_the_project() {
+        let counts = |imports: &str, base: &str| {
+            let content = format!("{imports}\nclass Kit(Root, {base}):\n    pass\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&content, None).unwrap();
+            let class = parts(tree.root_node())
+                .into_iter()
+                .find(|node| node.kind() == "class_definition")
+                .unwrap();
+            python_bases(class, &content).0.len() == 2
+        };
+        for (imports, base) in [
+            ("from abc import ABC", "ABC"),
+            ("from abc import ABC, abstractmethod", "ABC"),
+            ("import abc", "abc.ABC"),
+            (
+                "from typing import (\n    Any,\n    Generic,  # a note\n)",
+                "Generic[T]",
+            ),
+            (
+                "try:\n    from typing import Protocol\nexcept ImportError:\n    from typing_extensions import Protocol",
+                "Protocol",
+            ),
+        ] {
+            assert!(!counts(imports, base), "{imports}");
+        }
+        for (imports, base) in [
+            (
+                "from typing import Any\nfrom net import Protocol",
+                "Protocol",
+            ),
+            (
+                "from abc import abstractmethod\nfrom mine import X as ABC",
+                "ABC",
+            ),
+            ("from typing import Any as Generic", "Generic[T]"),
+            ("from mine import *", "ABC"),
+            ("import typing", "Protocol"),
+        ] {
+            assert!(counts(imports, base), "{imports}");
         }
     }
 }

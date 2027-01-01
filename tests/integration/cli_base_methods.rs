@@ -197,6 +197,38 @@ class Several(Middle, Mixed):
 
     def near(self):
         self.stop()
+
+
+def made_of_both():
+    both = Several()
+    both.run()
+"#;
+
+/// A class of the project with the name of one of Python's own.
+const PY_OWN_NAMES: &str = r#"from abc import abstractmethod
+from typing import Any
+
+from pkg.other import Other
+from pkg.root import Root as Protocol
+from pkg.names import Generic
+
+
+class Kit(Protocol, Other):
+    def go(self):
+        self.run()
+
+
+class Plain(Generic):
+    def go(self):
+        self.stop()
+"#;
+
+const PY_NAMES: &str = r#"from pkg.root import Root
+
+
+class Generic(Root):
+    def stop(self):
+        pass
 "#;
 
 fn python(app: &str) -> Vec<(&'static str, String)> {
@@ -207,6 +239,8 @@ fn python(app: &str) -> Vec<(&'static str, String)> {
         ("pkg/bases.py", PY_BASES.to_string()),
         ("app.py", app.to_string()),
         ("both.py", PY_BOTH.to_string()),
+        ("own_names.py", PY_OWN_NAMES.to_string()),
+        ("pkg/names.py", PY_NAMES.to_string()),
     ]
 }
 
@@ -236,6 +270,8 @@ fn python_methods_of_imported_bases__slow() {
             "app.py:named -> pkg/root.py:Root.run",
             "app.py:typed -> pkg/root.py:Root.run",
             "both.py:Several.near -> pkg/bases.py:Middle.stop",
+            "own_names.py:Kit.go -> pkg/root.py:Root.run",
+            "own_names.py:Plain.go -> pkg/names.py:Generic.stop",
         ]
     );
 }

@@ -24,7 +24,7 @@ This document tracks dependency and project-level compatibility concerns for the
 
 - A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
 - A written type with arguments, `Repo[User]` or `Repo<User>`, now names its class.
-- `ABC`, `Generic[T]` and `Protocol` of Python no longer count as a further base, so the classes above the other base are asked too.
+- `ABC`, `Generic[T]` and `Protocol`, imported from `abc`, `typing` or `typing_extensions`, no longer count as a further base. So the classes above the other base are asked too, and `Kit()` of a `class Kit(Base, ABC)` without a constructor is linked to `Base.__init__`.
 - `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
 
 What is linked and what is not: `docs/Call-Resolution.md`, "A method from a class above an imported one".
