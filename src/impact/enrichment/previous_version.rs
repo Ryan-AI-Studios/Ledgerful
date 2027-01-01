@@ -128,16 +128,19 @@ fn all_removed(previous: &[Symbol]) -> SymbolComparison {
             .collect(),
         removal_proven: true,
         removed_callables: callables,
+        removed_classes: previous.iter().filter(|s| is_class(s)).cloned().collect(),
         ..SymbolComparison::default()
     }
 }
 
-/// A function that a changed file gained is not removed from where it was.
+/// A function or class that a changed file gained is not removed from where it
+/// was.
 fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>) {
     let mut gained = HashSet::new();
     for change in primary_changes(&packet.changes) {
         let comparison = files.get(&change.path).map(|basis| &basis.comparison);
-        for sym in change.symbols.iter().flatten().filter(|s| is_callable(s)) {
+        let symbols = change.symbols.iter().flatten();
+        for sym in symbols.filter(|s| is_callable(s) || is_class(s)) {
             let known = comparison.and_then(|c| c.symbol_changes.get(&symbol_id(sym)));
             // Without a comparison it may be new here.
             if change.status == "Added" || matches!(known, None | Some(SymbolChange::Added)) {
@@ -170,6 +173,12 @@ fn forget_moved(packet: &ImpactPacket, files: &mut BTreeMap<PathBuf, FileBasis>)
                 .partition(moved);
         basis.comparison.moved_callables = there;
         basis.comparison.removed_callables = gone;
+        let (there, gone): (Vec<Symbol>, Vec<Symbol>) =
+            std::mem::take(&mut basis.comparison.removed_classes)
+                .into_iter()
+                .partition(moved);
+        basis.comparison.moved_classes = there;
+        basis.comparison.removed_classes = gone;
         if change.status == "Deleted" {
             basis.comparison.missing.retain(|sym| !moved(sym));
         }
@@ -182,6 +191,15 @@ fn language(path: &Path) -> Option<Family> {
 
 fn is_callable(sym: &Symbol) -> bool {
     matches!(sym.kind, SymbolKind::Function | SymbolKind::Method)
+}
+
+fn is_class(sym: &Symbol) -> bool {
+    sym.kind == SymbolKind::Class
+}
+
+/// Whether `sym` is a function `name` that stands in no class or function.
+fn is_function_at_top(sym: &Symbol, name: &str) -> bool {
+    is_callable(sym) && sym.name == name && sym.qualified_name.as_deref().is_none_or(|q| q == name)
 }
 
 /// Whether the file on disk is the one of `commit`, or is missing in both.
@@ -261,6 +279,7 @@ fn compare_with_worktree(
     result.production_unchanged = result.removal_proven && old.production() == new.production();
     if !result.removal_proven {
         result.removed_callables.clear();
+        result.removed_classes.clear();
     }
     result
 }
@@ -877,16 +896,30 @@ fn compare_symbols(old: &Version, new: &Version, renamed: bool) -> SymbolCompari
         })
         .collect();
     let current: HashSet<(String, bool)> = new.symbols.iter().map(counterpart_key).collect();
+    let left_over = |sym: &&Symbol| {
+        let key = counterpart_key(sym);
+        !current.contains(&key)
+            && unused
+                .get(&key.0)
+                .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
+    };
     result.removed_callables = old
         .symbols
         .iter()
+        .filter(|sym| is_callable(sym))
+        .filter(left_over)
+        .cloned()
+        .collect();
+    // A function of the name in its place can still be called as the class was.
+    result.removed_classes = old
+        .symbols
+        .iter()
+        .filter(|sym| is_class(sym))
+        .filter(left_over)
         .filter(|sym| {
-            let key = counterpart_key(sym);
-            is_callable(sym)
-                && !current.contains(&key)
-                && unused
-                    .get(&key.0)
-                    .is_some_and(|left| left.iter().any(|old| std::ptr::eq(old.sym, *sym)))
+            !new.symbols
+                .iter()
+                .any(|now| is_function_at_top(now, &sym.name))
         })
         .cloned()
         .collect();
@@ -1196,6 +1229,27 @@ mod tests {
                 "Public symbol removed: gamma",
             ]
         );
+    }
+
+    #[test]
+    fn removed_classes_are_apart_and_a_function_of_the_name_stands_in() {
+        let dir = repo_with(BASE);
+        let path = dir.path().join("a.py");
+        fs::write(&path, "class Gone:\n    pass\n\n\nclass Made:\n    pass\n").unwrap();
+        git(dir.path(), &["add", "a.py"]);
+        git(dir.path(), &["commit", "-m", "classes", "--no-gpg-sign"]);
+        fs::write(&path, "def Made():\n    return 1\n").unwrap();
+
+        let packet = loaded(dir.path(), "a.py", "Modified", None);
+        let files = packet.change_basis.files.as_ref().unwrap();
+        let comparison = &files[Path::new("a.py")].comparison;
+        let names: Vec<&str> = comparison
+            .removed_classes
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["Gone"]);
+        assert!(comparison.removed_callables.is_empty());
     }
 
     /// 0783: test code moves between a file of its own and an inline module, or a

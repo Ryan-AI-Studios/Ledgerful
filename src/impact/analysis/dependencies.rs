@@ -158,10 +158,17 @@ pub(crate) fn outside_user<'a>(
 
 /// Whether the only changed symbols that `coupling` can lead to are classes.
 fn is_class(packet: &ImpactPacket, coupling: &StructuralCoupling) -> bool {
+    // A removed or moved class is no current symbol of its old file (0901).
+    let gone = packet
+        .changes
+        .iter()
+        .filter_map(|c| packet.symbol_comparison(c))
+        .flat_map(|c| c.removed_classes.iter().chain(&c.moved_classes));
     let symbols = packet
         .changes
         .iter()
-        .flat_map(|c| c.symbols.iter().flatten());
+        .flat_map(|c| c.symbols.iter().flatten())
+        .chain(gone);
     let mut named = symbols
         .filter(|s| s.name == coupling.callee_symbol_name)
         .peekable();
