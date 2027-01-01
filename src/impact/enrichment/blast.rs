@@ -156,7 +156,7 @@ const NO_SEED_NOTE: &str =
 pub(crate) const NO_CALLER_NOTE: &str = "No reverse callers found for bound seeds (native resolution included; zero edges is not isolation)";
 
 pub(crate) const NO_REMOVED_CALLER_NOTE: &str =
-    "No call that still names a removed function was found (zero edges is not isolation)";
+    "No call that still names a removed function or class was found (zero edges is not isolation)";
 
 pub(crate) const JAVA_CALLERS_UNKNOWN_NOTE: &str = "Callers may be missing for Java: a call is not followed on a value whose type is not written (a chain of calls, a lambda parameter), through a method reference or reflection, or into a type from outside the project.";
 

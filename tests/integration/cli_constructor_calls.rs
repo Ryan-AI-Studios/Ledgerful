@@ -168,13 +168,15 @@ const PYTHON: [(&str, &str); 3] = [
     ),
 ];
 
-const PYTHON_LINKS: [&str; 8] = [
+const PYTHON_LINKS: [&str; 9] = [
     "app.py:Sub.__init__ -> pkg/kit.py:Kit.__init__",
     // `ABC` of Python is no further base (0898).
     "app.py:abstract -> pkg/kit.py:Kit.__init__",
     "app.py:module -> pkg/kit.py:Kit.__init__",
     "app.py:plain -> pkg/kit.py:Kit.__init__",
     "app.py:raised -> pkg/kit.py:Oops.__init__",
+    // `Made` has a `__new__` only (0902).
+    "app.py:refused -> pkg/kit.py:Made.__new__",
     "app.py:renamed -> pkg/kit.py:Kit.__init__",
     "app.py:run -> pkg/kit.py:Kit.__init__",
     "app.py:sub -> app.py:Sub.__init__",

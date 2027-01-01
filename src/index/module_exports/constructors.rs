@@ -5,7 +5,7 @@
 //! for the classes of one file, for the `#ctor:` rows of
 //! [`super::rows`] and for the Python extractor.
 
-use super::{Given, parts, read_python, text};
+use super::{CTOR_OF_ENUM, Given, parts, read_python, text};
 use crate::index::call_facts::pattern_names;
 use crate::index::languages::python::{
     as_names, capture_names, imported_names, parameter_names, target_names,
@@ -87,12 +87,26 @@ pub(super) fn script_classes<'c>(
     (declaring, bare)
 }
 
+/// What the body of a class of Python says of `__new__`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MakesNew {
+    No,
+    /// A `def`, which a call of the class can be linked to.
+    Def,
+    /// A value that is given the name: which function runs is not read.
+    Value,
+}
+
 /// What a plain class of a Python file says of its construction.
 struct PythonClass<'c> {
     /// Its body declares `__init__`.
     init: bool,
-    /// Its body declares `__new__`.
-    new: bool,
+    new: MakesNew,
+    decorated: bool,
+    /// A `dataclass`, which gets an `__init__` of its own when none is written.
+    generated: bool,
+    /// A base is named like an enum: a call of it looks a value up.
+    enumeration: bool,
     /// The bases without `object`; empty for one that is no plain name.
     bases: Vec<&'c str>,
 }
@@ -101,8 +115,9 @@ struct PythonClass<'c> {
 #[derive(Default)]
 pub(crate) struct PythonClasses<'c> {
     /// Those that a call of their name surely constructs: the only class of the
-    /// name in the file, outside functions and classes, without a decorator or a
-    /// metaclass, and the name is bound to nothing else.
+    /// name in the file, outside functions and classes, without a metaclass and
+    /// with no other decorator than one that keeps the methods, and the name is
+    /// bound to nothing else.
     plain: BTreeMap<&'c str, PythonClass<'c>>,
     /// The names that only `from .. import` gives.
     imported: HashSet<&'c str>,
@@ -118,12 +133,24 @@ pub(crate) struct PythonClasses<'c> {
 }
 
 impl<'c> PythonClasses<'c> {
-    /// The classes that declare `__init__`.
-    pub(super) fn declaring(&self) -> impl Iterator<Item = &'c str> {
+    /// The classes that declare their constructor, each with the value of its
+    /// `#ctor:` row, see [`super`].
+    pub(super) fn declaring(&self) -> impl Iterator<Item = (&'c str, &'static str)> {
         self.plain
             .iter()
-            .filter(|(_, class)| class.init)
-            .map(|(name, _)| *name)
+            .filter_map(|(&name, class)| Some((name, self.ctor_row(name, class)?)))
+    }
+
+    fn ctor_row(&self, name: &str, class: &PythonClass<'_>) -> Option<&'static str> {
+        // `super()` runs the `__init__` of an enum and of a decorated class as
+        // it did before: an enum's is marked for it, a decorated one is not its.
+        if self.is_enum(name) {
+            return (class.init && !class.decorated).then_some(CTOR_OF_ENUM);
+        }
+        if class.init {
+            return Some(if class.decorated { "__init__" } else { "" });
+        }
+        (class.new == MakesNew::Def).then_some("__new__")
     }
 
     /// The only class of their name, outside functions and classes, without a
@@ -160,11 +187,40 @@ impl<'c> PythonClasses<'c> {
         self.plain.contains_key(name)
     }
 
-    /// The `__init__` that a construction of `name` runs: `Ok` with its class
-    /// in this file, `Err` with the imported name of a base class that has it
-    /// or not. `None` when nothing is sure, also when the file binds a name on
-    /// the way to something else anywhere.
-    pub(crate) fn init_of<'n>(&self, mut name: &'n str) -> Option<Result<&'n str, &'n str>>
+    /// The `__init__` that `super().__init__()` with the base `name` runs: `Ok`
+    /// with its class in this file, `Err` with the imported name of a base
+    /// class that has it or not. `None` when nothing is sure, also when the file
+    /// binds a name on the way to something else anywhere. Never a `__new__`.
+    pub(crate) fn init_of<'n>(&self, name: &'n str) -> Option<Result<&'n str, &'n str>>
+    where
+        'c: 'n,
+    {
+        let found = self.walk(name, true)?;
+        Some(found.map(|(class, _)| class))
+    }
+
+    /// The constructor that a call of `name` runs, by the same rules: `Ok` with
+    /// the class and `__init__` or `__new__`. None for an enum.
+    pub(crate) fn constructed_by<'n>(
+        &self,
+        name: &'n str,
+    ) -> Option<Result<(&'n str, &'static str), &'n str>>
+    where
+        'c: 'n,
+    {
+        if self.is_enum(name) {
+            return None;
+        }
+        self.walk(name, false)
+    }
+
+    /// From `name` up to the first class with a constructor. For `super()` a
+    /// `__new__` and a decorated class end the search.
+    fn walk<'n>(
+        &self,
+        mut name: &'n str,
+        of_super: bool,
+    ) -> Option<Result<(&'n str, &'static str), &'n str>>
     where
         'c: 'n,
     {
@@ -175,17 +231,42 @@ impl<'c> PythonClasses<'c> {
             let Some(class) = self.plain.get(name) else {
                 return self.imported.contains(name).then_some(Err(name));
             };
-            if class.init {
-                return Some(Ok(name));
+            if of_super && class.decorated {
+                return None;
             }
-            // `__new__` makes the object in its own way, and of several bases
-            // more than one can have the constructor.
+            if class.init {
+                return Some(Ok((name, "__init__")));
+            }
+            match class.new {
+                MakesNew::No => {}
+                MakesNew::Def if !of_super => return Some(Ok((name, "__new__"))),
+                MakesNew::Def | MakesNew::Value => return None,
+            }
+            // The `__init__` that `dataclass` writes hides those above, and of
+            // several bases more than one can have the constructor.
             match class.bases.as_slice() {
-                [base] if !class.new && !base.is_empty() => name = *base,
+                [base] if !class.generated && !base.is_empty() => name = *base,
                 _ => return None,
             }
         }
         None
+    }
+
+    /// Whether the class or one above it in the file is an enum.
+    fn is_enum(&self, name: &str) -> bool {
+        let mut next = vec![name];
+        let mut seen = HashSet::new();
+        while let Some(name) = next.pop() {
+            if seen.insert(name)
+                && let Some(class) = self.plain.get(name)
+            {
+                if class.enumeration {
+                    return true;
+                }
+                next.extend(class.bases.iter().copied());
+            }
+        }
+        false
     }
 }
 
@@ -272,34 +353,53 @@ pub(crate) fn python_classes<'c>(root: Node, content: &'c str) -> PythonClasses<
     python_classes_of(root, content, &given)
 }
 
-/// Whether every decorator of the class is one that leaves its methods as they
-/// are (0845).
-fn keeps_methods(class: Node, content: &str) -> bool {
+/// The decorators of a class, without the arguments of a call.
+fn decorators<'c>(class: Node, content: &'c str) -> Vec<&'c str> {
     let Some(decorated) = class
         .parent()
         .filter(|parent| parent.kind() == "decorated_definition")
     else {
-        return true;
+        return Vec::new();
     };
     parts(decorated)
         .into_iter()
         .filter(|part| part.kind() == "decorator")
-        .all(|decorator| {
+        .map(|decorator| {
             let used = decorator.named_child(0).map(|used| {
                 let function = used.child_by_field_name("function");
                 function.filter(|_| used.kind() == "call").unwrap_or(used)
             });
-            matches!(
-                used.map(|used| text(used, content)),
-                Some(
-                    "dataclass"
-                        | "dataclasses.dataclass"
-                        | "total_ordering"
-                        | "functools.total_ordering"
-                        | "final"
-                        | "typing.final"
-                )
-            )
+            used.map_or("", |used| text(used, content))
+        })
+        .collect()
+}
+
+fn is_dataclass(decorator: &str) -> bool {
+    matches!(decorator, "dataclass" | "dataclasses.dataclass")
+}
+
+/// Whether a decorator leaves the methods of the class as they are (0845).
+fn keeps_methods(decorator: &str) -> bool {
+    is_dataclass(decorator)
+        || matches!(
+            decorator,
+            "total_ordering" | "functools.total_ordering" | "final" | "typing.final"
+        )
+}
+
+/// Whether a base of the class is named like an enum: `Enum`, `enum.IntFlag`,
+/// `StrEnum`, also with `[..]`.
+fn names_an_enum(class: Node, content: &str) -> bool {
+    let list = class.child_by_field_name("superclasses");
+    list.map(parts)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|base| base.kind() != "keyword_argument")
+        .any(|base| {
+            let base = text(base.child_by_field_name("value").unwrap_or(base), content);
+            let last = base.rsplit('.').next().unwrap_or_default();
+            // Not every `..Flag`: a `FeatureFlag` is an ordinary class.
+            last.ends_with("Enum") || matches!(last, "Flag" | "IntFlag")
         })
 }
 
@@ -551,9 +651,9 @@ fn assigned_member<'c>(
 
 /// What the body of a class says, or `None` when it binds `__init__` in a way
 /// that is not read.
-fn python_body(class: Node, content: &str) -> Option<(bool, bool)> {
+fn python_body(class: Node, content: &str) -> Option<(bool, MakesNew)> {
     let body = class.child_by_field_name("body")?;
-    let (mut init, mut new) = (false, false);
+    let (mut init, mut def, mut value) = (false, false, false);
     let mut nodes: Vec<(Node, bool)> = parts(body).into_iter().map(|part| (part, true)).collect();
     while let Some((node, direct)) = nodes.pop() {
         match node.kind() {
@@ -562,7 +662,9 @@ fn python_body(class: Node, content: &str) -> Option<(bool, bool)> {
                 match name.map(|name| text(name, content)) {
                     Some("__init__") if direct => init = true,
                     Some("__init__") => return None,
-                    Some("__new__") => new = true,
+                    Some("__new__") if direct => def = true,
+                    // In an `if` the class has it or not.
+                    Some("__new__") => value = true,
                     _ => {}
                 }
             }
@@ -575,13 +677,18 @@ fn python_body(class: Node, content: &str) -> Option<(bool, bool)> {
                 let left = node.child_by_field_name("left");
                 match left.map(|left| text(left, content)) {
                     Some("__init__") => return None,
-                    Some("__new__") => new = true,
+                    Some("__new__") => value = true,
                     _ => {}
                 }
             }
             _ => nodes.extend(parts(node).into_iter().map(|part| (part, false))),
         }
     }
+    let new = match (def, value) {
+        (_, true) => MakesNew::Value,
+        (true, false) => MakesNew::Def,
+        (false, false) => MakesNew::No,
+    };
     Some((init, new))
 }
 
@@ -681,21 +788,25 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
         if metaclass {
             continue;
         }
-        if keeps_methods(node, content) {
-            classes.objects.insert(name);
-            if python_body(node, content) == Some((false, false)) {
-                classes.bare.insert(name);
-            }
-        }
-        // A construction of a decorated class is not followed (0822).
-        if node
-            .parent()
-            .is_some_and(|parent| parent.kind() == "decorated_definition")
-        {
+        let decorators = decorators(node, content);
+        if !decorators.iter().copied().all(keeps_methods) {
             continue;
         }
-        if let Some((init, new)) = python_body(node, content) {
-            classes.plain.insert(name, PythonClass { init, new, bases });
+        classes.objects.insert(name);
+        let body = python_body(node, content);
+        if matches!(body, Some((false, MakesNew::No))) {
+            classes.bare.insert(name);
+        }
+        if let Some((init, new)) = body {
+            let class = PythonClass {
+                init,
+                new,
+                decorated: !decorators.is_empty(),
+                generated: decorators.iter().copied().any(is_dataclass),
+                enumeration: names_an_enum(node, content),
+                bases,
+            };
+            classes.plain.insert(name, class);
         }
     }
     // `given` has owned names, so they are found again in the tree.
@@ -807,6 +918,72 @@ mod tests {
         for (content, linked) in cases {
             let expected: &[&str] = if linked { &["A"] } else { &[] };
             assert_eq!(built("a.py", &content), expected, "{content}");
+        }
+    }
+
+    /// Each `#ctor:` row of a file with what it says.
+    fn rows_of(content: &str) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        add_call_facts(Path::new("a.py"), content, &mut rows).unwrap();
+        let mut found: Vec<(String, String)> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let name = row.bound_name.strip_prefix("#ctor:")?.to_string();
+                Some((name, row.source_path))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_python_class_says_which_constructor_a_call_of_it_runs() {
+        let init = "    def __init__(self):\n        pass\n";
+        let new = "    def __new__(cls):\n        pass\n";
+        let cases: [(String, &[(&str, &str)]); 16] = [
+            (format!("class A:\n{new}"), &[("A", "__new__")]),
+            (format!("class A:\n{new}{init}"), &[("A", "")]),
+            // A class below has no row: imported, it stays itself.
+            (
+                format!("class A:\n{new}class B(A):\n    pass\n"),
+                &[("A", "__new__")],
+            ),
+            (
+                format!("@dataclass(frozen=True)\nclass A:\n{init}"),
+                &[("A", "__init__")],
+            ),
+            (format!("@dataclass\nclass A:\n{new}"), &[("A", "__new__")]),
+            (format!("@register\nclass A:\n{new}"), &[]),
+            ("from m import D\nclass A(D):\n    pass\n".to_string(), &[]),
+            (format!("class A(Enum):\n{new}"), &[]),
+            (format!("class A(enum.IntFlag):\n{init}"), &[("A", "enum")]),
+            (format!("class A(Flag):\n{init}"), &[("A", "enum")]),
+            (format!("class A(FeatureFlag):\n{init}"), &[("A", "")]),
+            (
+                format!("class A(str, MyEnum[int]):\n{init}class B(A):\n{init}"),
+                &[("A", "enum"), ("B", "enum")],
+            ),
+            // Which function a value is, is not read.
+            ("class A:\n    __new__ = make\n".to_string(), &[]),
+            (
+                "class A:\n    if X:\n        def __new__(cls):\n            pass\n".to_string(),
+                &[],
+            ),
+            (
+                format!("class A:\n{init}    if X:\n        def __new__(cls):\n            pass\n"),
+                &[("A", "")],
+            ),
+            (
+                format!("@functools.total_ordering\n@typing.final\nclass A:\n{init}"),
+                &[("A", "__init__")],
+            ),
+        ];
+        for (content, expected) in cases {
+            let expected: Vec<(String, String)> = expected
+                .iter()
+                .map(|&(name, line)| (name.to_string(), line.to_string()))
+                .collect();
+            assert_eq!(rows_of(&content), expected, "{content}");
         }
     }
 

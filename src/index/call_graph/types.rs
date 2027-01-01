@@ -138,7 +138,7 @@ pub(crate) fn this_mark(evidence: &str) -> Option<ThisMark<'_>> {
     named(base).then_some(ThisMark::Base(base))
 }
 
-/// Before `Owner.constructor` or `Owner.__init__` at the end of the evidence of
+/// Before `Owner.constructor`, `Owner.__init__` or `Owner.__new__` at the end of the evidence of
 /// a construction whose class stands in the calling file (0822).
 pub(crate) const INIT_EVIDENCE: &str = " #init:";
 /// Before the imported base class at the end of that evidence, when only it can

@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in Python, a call of a class is now linked to its `__new__` when it has no `__init__`, and to a written `__init__` of a `dataclass` or a class with another decorator that keeps its methods. A call of an enum is no longer linked to its constructor. A changed constructor can name more callers, or fewer. The next `ledgerful index --incremental` reads the Python files again. Details in `docs/breaking.md` (0902).
+
 **Breaking:** in Python, TypeScript and JavaScript, when a class is removed or moved, the functions that still make an object of it are now named, also through its module, as in `models.Order()` or `new m.Order()`. A removed class with a constructor is told once, as `make makes Order`, not as `make calls __init__`. `riskReasons` and the blast radius can name more callers. Details in `docs/breaking.md` (0901).
 
 **Breaking:** in TypeScript and JavaScript, calls through `export * as util from` and to the exported functions of a namespace, such as `errors.make()`, are now linked. A name written to the prototype of a class is no longer linked to a method of a class above it. A changed function can name more callers, or fewer. The next `ledgerful index --incremental` reads the scripts again. Details in `docs/breaking.md` (0900).

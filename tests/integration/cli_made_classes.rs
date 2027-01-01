@@ -190,8 +190,10 @@ fn python_objects_of_classes_without_a_constructor__slow() {
             "app.py:module -> shop/models.py:Order",
             "app.py:raised -> shop/models.py:Bad",
             // `Above` has its constructor from `Built`, which is not followed
-            // from another file, and is a class without one.
+            // from another file, and is a class without one. `New` runs its
+            // `__new__` (0902).
             "app.py:refused -> shop/models.py:Above",
+            "app.py:refused -> shop/models.py:New.__new__",
             "app.py:renamed -> shop/models.py:Order",
         ]
     );

@@ -621,11 +621,11 @@ class body and namespace, `Kit.prototype.run = other`, `(Kit.prototype as any).r
 does: the classes above `Kit` are not asked for it. `Kit.prototype = ..`,
 `Object.assign(Kit.prototype, ..)`, `Object.defineProperties(Kit.prototype, ..)` and a
 `Kit.prototype[key] = ..` with a name that the text does not give do so for every name. Which
-names these are is not known, so a call can still go to the only method of the name in the
-project. This
-holds for `new Kit().run()` in any file and for `this.run()` in the class. A `Kit.run` that the
-index has, as after `Kit.prototype.run = function () {}`, keeps its calls. Only the file that
-declares the class is read for this.
+names these are is not known, so `new Kit().run()` can still go to the only method of the name
+in the project. A name that is taken counts for `new Kit().run()` in any file and for
+`this.run()` in the class. A `Kit.run` that the index has, as after
+`Kit.prototype.run = function () {}`, keeps its calls. Only the file that declares the class is
+read for this.
 
 A constructor is not looked up this way, and neither are an `interface` that extends another one
 and `Kit.create()` of a script.
@@ -827,8 +827,9 @@ class changed. `watch` does not read the callers again, as for `this.name()`.
 
 `new Kit(..)` in TypeScript and JavaScript is a call of `Kit.constructor`, and `Kit(..)` in
 Python a call of `Kit.__init__`, when the code surely names one class of the project that
-declares it. A change of the constructor then names its users. A class without a constructor
-is [linked itself](#objects-of-a-class-without-a-constructor-0899).
+declares it. A Python class that declares `__new__` and no `__init__` is a call of `Kit.__new__`
+(0902); with both it is `__init__`. A change of the constructor then names its users. A class
+without a constructor is [linked itself](#objects-of-a-class-without-a-constructor-0899).
 
 The class is found by the rules that exist:
 
@@ -843,8 +844,13 @@ A class of the calling file that has no constructor of its own uses the one of t
 it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): at most five
 classes, and of an imported base only its own constructor. `super(..)` in a constructor of a script is a call of the
 constructor above, and so are `super().__init__(..)` and `super(Kit, self).__init__(..)` of
-Python. With several bases beside `object`, `ABC`, `Generic[T]` and `Protocol` the first one is asked, as for
+Python, which never lead to a `__new__`. With several bases beside `object`, `ABC`,
+`Generic[T]` and `Protocol` the first one is asked, as for
 [`super().name()`](#selfname-clsname-and-supername-in-python-0823).
+
+An imported class is linked to a constructor only when it declares one itself; else it is
+[linked itself](#objects-of-a-class-without-a-constructor-0899), so that a changed field or
+its removal still names who makes it.
 
 For a class of the calling file, and for the base class of every `super` call, the file may
 bind the name only once, in any scope and in any way, and in Python not inside a function: a second class, a variable, a
@@ -858,14 +864,22 @@ Not linked:
   (`Outer.Inner()`), and a `declare class`;
 - a name that two classes of one file have, or that the file assigns again;
 - `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
-- in Python a class with a written `metaclass=`, a class with `__new__` and no `__init__`, and
-  a name that only `from a import *` gives.
+- in Python a class with a written `metaclass=`, a class without an `__init__`
+  whose `__new__` is a value that is given the name (`__new__ = make`) or stands in an `if`,
+  a `try` or the like, and a name that only `from a import *` gives.
 
-Not linked to a constructor: in Python a class with a decorator, and a class without `__init__`
-that has several bases or a base written with a dot (`lib.Base`). Without a
-constructor of its own it can be [linked itself](#objects-of-a-class-without-a-constructor-0899).
-A base `Base[T]` is `Base`
-(0823).
+Not linked to a constructor: in Python a class with a decorator other than `dataclass`,
+`dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final` or
+`typing.final`; a `dataclass` without a written `__init__`, and a class below it, since the
+`__init__` that Python writes hides those above (a `__new__` of its own or below it still
+counts); an enum, whose call looks a value up; and a class without a constructor that has
+several bases or a base written with a dot (`lib.Base`). Without a constructor of its own it
+can be [linked itself](#objects-of-a-class-without-a-constructor-0899). An enum is a class with
+a base whose name ends with `Enum`, such as `enum.Enum` or `StrEnum`, or is `Flag` or
+`IntFlag`, and a class below one in the same file, unless the base has another decorator than
+those above (`@unique`) or a written metaclass. `super().__init__()` in an enum is linked as in
+any class. A `super().__init__()` with an imported base that has a decorator stays unlinked. A
+base `Base[T]` is `Base` (0823).
 
 A metaclass that a base class has is not seen, and neither is a constructor that returns
 another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,
@@ -875,8 +889,8 @@ is a call of the function. A `super().__init__()` whose base is not known is not
 
 `index` and `index --incremental` build the call graph anew, also when a class gains or loses
 its constructor or its base. `watch` does not read the callers again: it drops the link of a
-constructor that is gone, and a new constructor, or a class that now has a decorator, is seen
-with the next `index`.
+constructor that is gone, and a new constructor, or a class that now has another decorator, is
+seen with the next `index`.
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
@@ -906,9 +920,10 @@ Limits:
   namespace is not looked for, and nor is code outside any function. A class of the calling
   file that had its constructor from a class above was linked there, so an index from before
   the edit does not have it.
-- Not linked: a class with `__new__` and no `__init__`, with a written `metaclass=` or with
-  another decorator, a class with a namesake in its file, and a `declare class`. `super(..)`
-  and `super().__init__()` never lead to a class.
+- Not linked: a class with a written `metaclass=` or with another decorator, a class with a
+  namesake in its file, and a `declare class`. A Python class with `__new__` goes
+  [to it](#constructors-0822) or nowhere, and an enum with a constructor is not linked.
+  `super(..)` and `super().__init__()` never lead to a class.
 - Code that only names the class, as in a type or `isinstance`, makes no object.
 
 When a class is removed or moved to another changed file, the functions that still make an
@@ -917,12 +932,12 @@ object of it are told, as the callers of a removed function are (0901): `Order()
 Order`). Their edges in the blast radius have evidence that starts with `target_removed:`. An
 index from before the edit has them linked to the class or its constructor, and a newer one
 has the name as written, which counts only when it says which class is meant. A class whose
-constructor went with it is told once, by the name of the class; `super(..)`,
-`Base.__init__(self)` and an object of a class below that had its constructor from it still name
-the constructor. So does everybody who makes an object of a moved class that has one, with an
-index from before the edit. A file that still has the name, from an import, a variable or a
-function of the same name, has removed no class for its users. A file can also be told with
-`Imports a name that is gone`.
+constructor went with it is told once, by the name of the class. With an index from before the
+edit, `super(..)`, `Base.__init__(self)` and an object of a class below that had its constructor
+from it name the constructor, and so does everybody who makes an object of a moved class that
+has one; a newer index can miss the first three. A file that still has the name, from an import,
+a variable or a function of the same name, has removed no class for its users. A file can also
+be told with `Imports a name that is gone`.
 
 A call on an expression in Python, such as `Value().size()` or `make().size()`, never goes to a
 plain function `size`, also when that is the only function of the name or an imported one.

@@ -16,8 +16,8 @@ use crate::index::call_graph::{
     made_mark, this_mark,
 };
 use crate::index::module_exports::{
-    GIVEN, GIVEN_ABOVE, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE, GIVEN_MEMBER, GIVEN_NAME,
-    GIVEN_OBJECT, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
+    CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE, GIVEN_MEMBER,
+    GIVEN_NAME, GIVEN_OBJECT, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
 };
 use std::collections::HashSet;
 
@@ -103,6 +103,9 @@ struct Search<'s, 'a> {
     /// Then a class that surely declares none is the answer itself (0899). Not
     /// for `super(..)`, which makes no object of the class above.
     itself: bool,
+    /// Python calls the class, which is not `super()`: also a `__new__` and the
+    /// `__init__` of a decorated class are run (0902).
+    called: bool,
     /// The class comes from a written type, which can name an interface (0847).
     written: bool,
     /// The method is called on an object: not where the name can be a value
@@ -434,12 +437,21 @@ impl<'a> Search<'_, 'a> {
         if let Some(constructs) = self.member {
             return self.member_in(file_id, owner, method, constructs);
         }
-        if self.constructs && self.row(file_id, &format!("{GIVEN_CTOR}{owner}")).is_none() {
-            let sure = self.itself && self.row(file_id, &format!("{GIVEN_MADE}{owner}")).is_some();
-            return sure
-                .then(|| class_of(self.input, file_id, owner))
-                .flatten()
-                .map_or(Answer::Doubt, Answer::One);
+        let mut run = method;
+        if self.constructs {
+            match self.row(file_id, &format!("{GIVEN_CTOR}{owner}")) {
+                Some("") => {}
+                Some(CTOR_OF_ENUM) if !self.called => {}
+                Some(line) if self.called && line != CTOR_OF_ENUM => run = line,
+                _ => {
+                    let sure =
+                        self.itself && self.row(file_id, &format!("{GIVEN_MADE}{owner}")).is_some();
+                    return sure
+                        .then(|| class_of(self.input, file_id, owner))
+                        .flatten()
+                        .map_or(Answer::Doubt, Answer::One);
+                }
+            }
         }
         if self.object {
             // Python needs the row, a script has one only for what to leave out.
@@ -452,9 +464,7 @@ impl<'a> Search<'_, 'a> {
             }
         }
         let input: &ResolveInput<'a> = self.input;
-        let named = input
-            .candidates_by_qualified
-            .get(&format!("{owner}.{method}"));
+        let named = input.candidates_by_qualified.get(&format!("{owner}.{run}"));
         let mut found = named.map(|all| input.callable(all)).unwrap_or_default();
         found.retain(|c| c.file_id == file_id);
         match found.as_slice() {
@@ -579,6 +589,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         held: false,
         constructs: false,
         itself: true,
+        called: false,
         written: made.typed,
         object: true,
         member: None,
@@ -658,6 +669,7 @@ pub(crate) fn resolve_member(input: &ResolveInput<'_>, call: &CallEdge) -> Optio
         held: false,
         constructs: false,
         itself: true,
+        called: false,
         written: false,
         object: false,
         member: None,
@@ -712,6 +724,7 @@ pub(crate) fn resolve_module_call(
         held: false,
         constructs: false,
         itself: true,
+        called: false,
         written: false,
         object: false,
         member: None,
@@ -760,6 +773,7 @@ pub(crate) fn resolve_given(input: &ResolveInput<'_>) -> Option<ResolveResult> {
         held: false,
         constructs: false,
         itself: true,
+        called: false,
         written: false,
         object: false,
         member: None,
@@ -810,6 +824,7 @@ pub(crate) fn resolve_super(
         held: false,
         constructs: false,
         itself: true,
+        called: false,
         written: false,
         object: false,
         member: None,
@@ -847,6 +862,7 @@ pub(super) fn owner_is_open(input: &ResolveInput<'_>) -> bool {
         held: false,
         constructs: false,
         itself: true,
+        called: false,
         written: false,
         object: false,
         member: None,
@@ -884,6 +900,7 @@ pub(crate) fn resolve_constructed(input: &ResolveInput<'_>, owner: &str) -> Opti
                 held: false,
                 constructs: false,
                 itself: true,
+                called: false,
                 written: false,
                 object: true,
                 member: None,
@@ -919,8 +936,8 @@ fn class_of<'a>(
 
 /// The constructor that `new Kit()` of a script or `Kit()` of Python runs, also
 /// `super(..)` and `super().__init__()` (0822): that of the class that the code
-/// names, when it surely is one class of the project that declares it. The class
-/// itself when it surely declares none (0899). Which
+/// names, when it surely is one class of the project that declares it, in Python
+/// also as `__new__` (0902). The class itself when it surely declares none (0899). Which
 /// class that is follows the rules of a method of a class. `None` for every
 /// other call and in doubt.
 pub(crate) fn resolve_constructor(
@@ -973,6 +990,7 @@ pub(crate) fn resolve_constructor(
         held: false,
         constructs: true,
         itself: mark.is_none(),
+        called: python && !(mark.is_some() && evidence.starts_with("method_call:")),
         written: false,
         object: false,
         member: None,
