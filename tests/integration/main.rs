@@ -75,6 +75,7 @@ mod cli_hook_repair;
 mod cli_hotspots;
 mod cli_hotspots_explain;
 mod cli_impact;
+mod cli_imported_objects;
 mod cli_incremental_skip;
 mod cli_index;
 mod cli_index_full_history;

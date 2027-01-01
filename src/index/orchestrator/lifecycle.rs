@@ -1282,9 +1282,10 @@ pub fn store_index_metadata(indexer: &mut ProjectIndexer) -> Result<()> {
 /// name the class through a module (0904), and with the bases of each class of
 /// Python as written (0906), and with the calls of Python on a call or a literal
 /// that have no target by the name alone (0908), and with the methods that Python
-/// calls outside functions and the functions that a decorator can keep (0909).
+/// calls outside functions and the functions that a decorator can keep (0909),
+/// and with the objects that a module holds (0911).
 const SCRIPT_FACTS_KEY: &str = "script_facts";
-const SCRIPT_FACTS: &str = "29";
+const SCRIPT_FACTS: &str = "30";
 
 /// Whether a release without the marker `key` = `value` wrote this index.
 fn lacks_facts(storage: &StorageManager, key: &str, value: &str) -> Result<bool> {

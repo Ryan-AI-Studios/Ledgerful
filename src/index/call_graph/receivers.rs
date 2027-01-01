@@ -879,6 +879,56 @@ impl<'c> Receivers<'c> {
             })
     }
 
+    /// What `X` of `X.name()` in a script can be when it is an object that a
+    /// module holds (0911): an imported name, `logger.info()`, or a name behind
+    /// a module, `all.logger.info()`. `None` for Python, whose `made` says it,
+    /// and where the file gives the method or the name another value.
+    pub(crate) fn object(&self, call: &CallEdge) -> Option<Made> {
+        let evidence = call.evidence.as_str();
+        if call.call_kind != CallKind::MethodCall
+            || !evidence.starts_with("method_call:")
+            || this_mark(evidence).is_some()
+            || init_mark(evidence).is_some()
+            || constructed(evidence).is_some()
+            || file_family(self.path) != Some(Family::Script)
+            || !*self
+                .imports
+                .get_or_init(|| imports_something(self.path, self.content))
+        {
+            return None;
+        }
+        let at = call.at?;
+        let (receiver, method) = call.callee_name.rsplit_once('.')?;
+        let (first, name) = match receiver.split_once('.') {
+            Some((first, name)) => (first, Some(name)),
+            None => (receiver, None),
+        };
+        if name.is_some_and(|name| name.contains('.')) {
+            return None;
+        }
+        let scopes = self
+            .read
+            .get_or_init(|| read(self.path, self.content))
+            .as_ref()?;
+        let objects = &scopes.objects;
+        let last = name.unwrap_or(first);
+        if objects.patched.contains(&(last, method))
+            || objects.prototyped.contains(&(last, method))
+            || name.is_some_and(|name| objects.patched.contains(&(first, name)))
+        {
+            return None;
+        }
+        let mut from = scopes.find(first, at);
+        // A name behind a module needs the module as a whole; without one, a
+        // module as a whole is no object.
+        from.retain(|of| of.member.is_none() == name.is_some());
+        (!from.is_empty()).then(|| Made {
+            within: name.map(str::to_string),
+            on_class: true,
+            ..Made::of(method, from)
+        })
+    }
+
     /// Whether `X` of `X.name` in a script surely means the function, class or
     /// namespace `X` that the file declares (0846, 0900). `has` says whether
     /// the file has a row of that name, so that no other file is read for this.

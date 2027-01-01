@@ -511,6 +511,8 @@ impl IncrementalSyncEngine {
                 reach.hidden.declared =
                     receivers.declares(call, |row| caller_bindings.contains_key(row));
                 reach.made = made.as_ref();
+                let object = receivers.object(call);
+                reach.object = object.as_ref();
                 if sight.hides(&call.callee_name, call.at, all_written) {
                     reach.unseen = Some(&call.callee_name);
                 }
