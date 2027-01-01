@@ -426,7 +426,7 @@ def held():
 #[test]
 #[allow(non_snake_case)]
 fn dead_code_treats_a_call_on_a_call_as_one_on_its_variable__slow() {
-    let kit = "class Kit:\n    def _by_call(self):\n        pass\n\n    def _by_variable(self):\n        pass\n";
+    let kit = "class Kit:\n    def _by_call(self):\n        pass\n\n    def _by_variable(self):\n        pass\n\n    def _never(self):\n        pass\n";
     let app = r#"from outside import make_it
 
 
@@ -454,5 +454,6 @@ if __name__ == "__main__":
         .filter_map(|finding| finding["symbolName"].as_str())
         .collect();
     found.sort_unstable();
-    assert_eq!(found, ["_by_call", "_by_variable"]);
+    // Both are unknown since 0909, as the calls have no known target.
+    assert_eq!(found, ["_never"]);
 }

@@ -1,3 +1,4 @@
+use super::decorators::{KEPT_BY_DECORATOR, Names};
 use crate::index::query_cache;
 use crate::index::signature::{
     SignatureParam, SymbolSignatureParts, build_symbol_signature, write_signature_metadata,
@@ -18,6 +19,7 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(query, tree.root_node(), content.as_bytes());
     let around = Surroundings::of(tree.root_node());
+    let names = Names::read(tree.root_node(), content);
 
     let mut symbols = Vec::new();
 
@@ -80,6 +82,14 @@ pub fn extract_symbols(content: &str) -> Result<Option<Vec<Symbol>>> {
             && let Some(sig) = extract_python_signature(node, &above, &name, content)
         {
             write_signature_metadata(&mut metadata, &sig);
+        }
+        // Not in the signature: another decorator is no other way to call it.
+        if matches!(kind, SymbolKind::Function | SymbolKind::Method)
+            && let Some(parent) = above.last()
+            && parent.kind() == "decorated_definition"
+            && names.keeps(*parent)
+        {
+            metadata.insert(KEPT_BY_DECORATOR.to_string(), "true".to_string());
         }
 
         symbols.push(Symbol {
@@ -512,6 +522,106 @@ mod tests {
             symbols
                 .iter()
                 .any(|s| s.name == "_PrivateClass" && s.kind == SymbolKind::Class && !s.is_public)
+        );
+    }
+
+    #[test]
+    fn a_decorator_that_can_keep_a_function_is_marked() {
+        let content = r#"
+import abc
+import functools as ft
+import typing as t
+import warnings
+from functools import lru_cache as memo, wraps
+from overrides import override
+from typing import final
+
+import registry
+
+
+def cache(function):
+    return function
+
+
+class Kit:
+    @staticmethod
+    def static_one():
+        pass
+
+    @classmethod
+    @ft.cache
+    def class_one(cls):
+        pass
+
+    @abc.abstractmethod
+    def abstract_one(self):
+        pass
+
+    @t.overload
+    def overload_one(self):
+        pass
+
+    @memo(maxsize=1)
+    def memo_one(self):
+        pass
+
+    @wraps(print)
+    def wraps_one(self):
+        pass
+
+    @final
+    def final_one(self):
+        pass
+
+    @warnings.deprecated("gone")
+    def old_one(self):
+        pass
+
+    @property
+    def property_one(self):
+        pass
+
+    @override
+    def third_party_one(self):
+        pass
+
+    @cache
+    def own_name_one(self):
+        pass
+
+    @registry.add("a")
+    def registered_one(self):
+        pass
+
+    @staticmethod
+    @registry.add
+    def both_one():
+        pass
+
+    @deprecated("gone")
+    def unimported_one(self):
+        pass
+
+    def plain_one(self):
+        pass
+"#;
+        let symbols = extract_symbols(content).unwrap().unwrap();
+        let mut kept: Vec<&str> = symbols
+            .iter()
+            .filter(|s| s.metadata.contains_key(KEPT_BY_DECORATOR))
+            .map(|s| s.name.as_str())
+            .collect();
+        kept.sort_unstable();
+        assert_eq!(
+            kept,
+            [
+                "both_one",
+                "own_name_one",
+                "property_one",
+                "registered_one",
+                "third_party_one",
+                "unimported_one",
+            ]
         );
     }
 

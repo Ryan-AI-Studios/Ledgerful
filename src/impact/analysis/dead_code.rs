@@ -323,6 +323,7 @@ impl<'a> ConfidenceScorer<'a> {
 
 mod evidence;
 mod filters;
+mod python;
 mod scoring;
 
 // --- TA16 R4: Engine-owned explanation structs ---
@@ -1973,6 +1974,87 @@ mod tests {
                     "{qualified}, precompute {precompute}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn python_names_and_script_names_stay_apart() {
+        let (storage, _cozo) = in_memory_storage_with_cozo();
+        let conn = storage.get_connection();
+        seed_rs_edge_and_mapping(conn);
+        let add_file = |path: &str| {
+            conn.execute(
+                "INSERT INTO project_files (file_path, language, content_hash, file_size, parse_status, last_indexed_at) VALUES (?1, 'x', ?1, 80, 'OK', '2026-01-01')",
+                [path],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let py = add_file("kit.py");
+        let ts = add_file("box.ts");
+        let add = |file: i64, qualified: &str, name: &str, kind: &str| {
+            conn.execute(
+                "INSERT INTO project_symbols (file_id, qualified_name, symbol_name, symbol_kind, entrypoint_kind, last_indexed_at) VALUES (?1, ?2, ?3, ?4, 'INTERNAL', '2026-01-01')",
+                rusqlite::params![file, qualified, name, kind],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let row = |file: i64, name: &str, source: &str| {
+            conn.execute(
+                "INSERT INTO file_bindings (file_id, bound_name, source_path, binding_kind) VALUES (?1, ?2, ?3, 'call_fact')",
+                rusqlite::params![file, name, source],
+            )
+            .unwrap();
+        };
+        let link = |file: i64, caller: i64, callee: i64| {
+            conn.execute(
+                "INSERT INTO structural_edges (caller_symbol_id, caller_file_id, callee_symbol_id, callee_file_id, call_kind, resolution_status) VALUES (?1, ?2, ?3, ?2, 'DIRECT', 'RESOLVED')",
+                [caller, file, callee],
+            )
+            .unwrap();
+        };
+        for (file, class) in [(py, "Kit"), (ts, "Box")] {
+            for name in ["run", "stop", "__init__"] {
+                add(file, &format!("{class}.{name}"), name, "Method");
+            }
+            // A link, so that the language is judged at all.
+            let caller = add(file, "caller", "caller", "Function");
+            let callee = add(file, "callee", "callee", "Function");
+            link(file, caller, callee);
+        }
+        row(py, "#calls", "run");
+        row(ts, "#calls", "stop");
+        // `Below(Kit)`: a used `halt` above, and `step` that only the method
+        // below calls, as `super().step()` does.
+        let halt = add(py, "Kit.halt", "halt", "Method");
+        let step = add(py, "Kit.step", "step", "Method");
+        add(py, "Below.halt", "halt", "Method");
+        let below_step = add(py, "Below.step", "step", "Method");
+        row(py, "#bases:Below", "class\tKit");
+        let user = add(py, "user", "user", "Function");
+        link(py, user, halt);
+        link(py, below_step, step);
+
+        let config = default_config();
+        let scorer = ConfidenceScorer::new(&storage, &config, Path::new("."), false);
+        for (path, qualified, name, expected) in [
+            ("kit.py", "Kit.run", "run", None),
+            ("kit.py", "Kit.stop", "stop", Some(1.0)),
+            ("kit.py", "Kit.__init__", "__init__", None),
+            ("box.ts", "Box.run", "run", Some(1.0)),
+            ("box.ts", "Box.stop", "stop", None),
+            ("box.ts", "Box.__init__", "__init__", Some(1.0)),
+            ("kit.py", "Below.halt", "halt", None),
+            ("kit.py", "Below.step", "step", Some(1.0)),
+        ] {
+            let mut symbol = make_symbol(name, Some(qualified), None);
+            symbol.kind = SymbolKind::Method;
+            assert_eq!(
+                scorer.reachability_score(&symbol, Path::new(path)).unwrap(),
+                expected,
+                "{qualified}"
+            );
         }
     }
 

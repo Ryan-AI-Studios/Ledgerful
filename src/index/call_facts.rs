@@ -45,8 +45,8 @@ pub(crate) const GLOBS_IN: &str = "#use:*";
 /// row holds all of them, one to a line.
 pub(crate) const ALSO_FROM: &str = "#also:";
 /// The row with the names of the methods that a script calls outside its named
-/// functions, one to a line: no edge says so when such a call is not linked
-/// (0818).
+/// functions, or a Python file outside any `def` (0909), one to a line: no edge
+/// says so when such a call is not linked (0818).
 pub(crate) const LOOSE_CALLS: &str = "#calls";
 /// The kind of a row for a name that an assignment or a re-export takes from a
 /// module. Unlike an import, it says nothing about `name.other()`.
@@ -115,13 +115,22 @@ pub(crate) fn add_call_facts(
     while let Some((node, inside, named)) = nodes.pop() {
         if python {
             read_python(node, inside, content, &mut read);
+            if !named {
+                read.loose.extend(python_called_method(node, content));
+            }
         } else {
             read_script(node, inside, content, &mut read);
             if !named {
                 read.loose.extend(called_method(node, content));
             }
         }
-        let named = named || (!python && is_named_function(node, content));
+        // A Python lambda has no calls of its own in the index, so only a `def`
+        // counts as named.
+        let named = named
+            || match python {
+                true => node.kind() == "function_definition",
+                false => is_named_function(node, content),
+            };
         let inside = inside
             || matches!(
                 node.kind(),
@@ -380,6 +389,19 @@ fn called_method<'c>(node: Node, content: &'c str) -> Option<&'c str> {
         return None;
     }
     let name = callee.child_by_field_name("property")?;
+    Some(text(name, content))
+}
+
+/// The same for a Python `x.name()`.
+fn python_called_method<'c>(node: Node, content: &'c str) -> Option<&'c str> {
+    if node.kind() != "call" {
+        return None;
+    }
+    let callee = node.child_by_field_name("function")?;
+    if callee.kind() != "attribute" {
+        return None;
+    }
+    let name = callee.child_by_field_name("attribute")?;
     Some(text(name, content))
 }
 
@@ -738,6 +760,15 @@ mod tests {
                  class A { m() { own.inner(); } }\n"
             ),
             ["#calls=add\nget\ntrim", "#read"]
+        );
+        assert_eq!(
+            facts(
+                "a.py",
+                "own.get(1).trim()\nrun(lambda: own.add())\nplain()\n\
+                 def f():\n    own.inner()\n\
+                 class A:\n    own.body()\n    def m(self):\n        own.inner()\n"
+            ),
+            ["#calls=add\nbody\nget\ntrim", "#read"]
         );
         assert!(facts("a.rs", "fn f() {}\n").is_empty());
     }

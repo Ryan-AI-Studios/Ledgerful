@@ -377,7 +377,8 @@ followed: `const X = require('./x') || {}`, or a file that passes it on in such 
 `require('./file').name()` still goes to a method of that file.
 
 `dead-code` does not score a method of a script as unreachable when some call `x.name()` of
-its name has no known target, or stands outside the functions that have a name.
+its name has no known target, or stands outside the functions that have a name. Python has
+[its own rules](#unused-code-in-python-0909) beside the same one.
 
 ### A method called on a variable (0845)
 
@@ -681,12 +682,44 @@ one or one declared in a function, and a row that starts at `super()`.
 Every other object keeps the rules above: a name, `self.x`, an index (`rows[0].run()`), a
 conditional such as `(a or b).run()`, and `super().run()` itself.
 
-**Unused code.** `dead-code` does not protect a Python method for a call without a known target,
-so a method that only such a guess linked can now be listed, as one that is called as
-`x = make(); x.run()` with an untyped `make` already is.
+**Unused code.** A method that only such a guess linked is not listed by `dead-code` as long
+as the call stands in the code, as it is a [call without a known
+target](#unused-code-in-python-0909).
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### Unused code in Python (0909)
+
+Python runs much that no link shows. `dead-code` takes the following as **unknown**: not
+used and not unused. Its reachability is left out of the score, so it has no factor
+`unreachableFromEntrypoints`, and so has what it calls, directly or not.
+
+- A method, when some Python file calls `x.name()` of its name without a known target, also
+  outside functions, as for a script. `x` can be anything, so `os.path.join()` also covers a
+  method `join`.
+- A method that Python runs by itself: a special name of the data model or of the standard
+  library, such as `__init__`, `__enter__`, `__eq__`, `__getattr__`, `__aiter__`,
+  `__copy__` or `__post_init__`, and the functions `__getattr__` and `__dir__` of a module. The
+  list is fixed, in `dead_code/python.rs`. A name of your
+  own such as `__mine__` is not in it.
+- A function or method with a decorator, as the decorator is given it and can keep or call
+  it. So is a `property`, which is read and not called. These decorators do not count:
+  `staticmethod` and `classmethod` (builtins), `abc.abstractmethod`, `typing.override`,
+  `overload`, `final` and `no_type_check`, `functools.wraps(..)`, `cache` and `lru_cache`, and
+  `warnings.deprecated(..)`; `override`, `overload`, `final`, `no_type_check` and
+  `deprecated` also from `typing_extensions`. The name must be the builtin or be imported
+  from there: `override` of the package `overrides` is a decorator like any other.
+- A method that overrides one of a class above it, when the one above is used or is unknown by
+  these rules: a call of `Base.run` can run `Below.run`. The classes above are those that the
+  bases surely name, also through a mixin or from another file, for classes declared outside
+  functions and classes whose name is the only one in their file. A base that is not sure is
+  left out. A call from a method below of the same name, as `super().run()`, is no use of the
+  one above for this. It works downwards only: a used `Below.run` says nothing of `Base.run`.
+
+A function or method that nothing names is still listed, and so is one that only an unused
+one calls. Not covered: a name that is built for `getattr`, and a method that is read as an
+attribute without a call.
 
 ### A Python variable with several bindings (0905)
 
@@ -780,7 +813,8 @@ in one order.
 
 A class from outside the project (also `Exception` or `dict` of Python itself) can have the
 method, so the search ends when its turn comes: a class before it counts, one after it does
-not. Its own classes above it are not read. They can decide which of two classes Python asks
+not. Its own classes above it are not read, and are taken to be from outside too: when one of
+them is a class of the project, Python can ask the outside class earlier. They can decide which of two classes Python asks
 next, so the order is followed only as far as the written bases of the project's classes
 settle it: after `class V(Mixin, Other)` with `Mixin` from outside, `Other` is not asked.
 
@@ -792,8 +826,9 @@ No target is given when
 - Python refuses the order (`class X(A, B)` with `B(A)`) or the bases form a circle;
 - a class of the order gives the name a value, also `self.name = ..` in one of its methods, or
   defines `__getattribute__`, or has a metaclass other than `ABCMeta`;
-- a class before the one with the method has a decorator that does not keep its methods, is
-  declared inside a function or a class, or shares its name with another class of its file;
+- a class before the one with the method has a decorator that does not keep its methods or is
+  declared inside a function or a class;
+- a class of the order, wherever it stands, shares its name with another class of its file;
 - the name is private (`__run`) and the method is not in the class itself.
 
 `super().name()`, constructors and the fields of a class above are as before.
@@ -2179,5 +2214,6 @@ and, for an `AMBIGUOUS` plain call from or to C or C++, each function of the
 called name on the other side. A Rust function that `wasm_bindgen`, `napi`,
 `pyfunction`, `pymodule`, `uniffi::export` or `no_mangle` exports is public API,
 because its callers in other languages are not linked. Methods exported through
-an attribute of their `impl` block are not recognised. `dead-code --prune`
+an attribute of their `impl` block are not recognised. [Python](#unused-code-in-python-0909)
+and scripts have their own cases. `dead-code --prune`
 offers only symbols that are proven unreachable.

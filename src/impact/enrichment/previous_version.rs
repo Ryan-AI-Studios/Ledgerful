@@ -8,6 +8,7 @@ use crate::impact::packet::{
 };
 use crate::index::entrypoint::mark_own_entrypoints;
 use crate::index::languages;
+use crate::index::languages::python::KEPT_BY_DECORATOR;
 use crate::index::languages::rust::reexports::Reexport;
 use crate::index::resolve::{Family, file_family};
 use crate::index::resolve::{META_CALL_MODULE, META_CALL_PARAMS, META_CALL_SCOPE, META_MOD_FILE};
@@ -592,8 +593,10 @@ fn without_comments(line: &str) -> String {
 }
 
 /// Facts that follow from the text of an item and of all others of its name, so
-/// that they change when one of the others does, and its place in the file.
-const SHARED_FACTS: [&str; 4] = [
+/// that they change when one of the others does, and its place in the file. What
+/// a decorator does also follows from the imports (0909).
+const SHARED_FACTS: [&str; 5] = [
+    KEPT_BY_DECORATOR,
     META_CALL_SCOPE,
     META_CALL_PARAMS,
     META_CALL_MODULE,
@@ -1152,6 +1155,24 @@ mod tests {
         fs::write(dir.path().join("lib.rs"), base.replace("    ;\n", "")).unwrap();
         let impact = score(&loaded(dir.path(), "lib.rs", "Modified", None));
         assert_eq!(impact.texts(), vec!["Public symbol modified: run"]);
+    }
+
+    /// What a decorator does follows from the imports too, so an edit there is
+    /// none of the function (0909).
+    #[test]
+    fn another_import_of_a_decorator_is_no_edit_of_its_function() {
+        let base = "from overrides import override\n\n\nclass Kit:\n    @override\n    def run(self):\n        pass\n";
+        let dir = repo_with(BASE);
+        fs::write(dir.path().join("kit.py"), base).unwrap();
+        git(dir.path(), &["add", "kit.py"]);
+        git(dir.path(), &["commit", "-m", "kit", "--no-gpg-sign"]);
+        let edited = base.replace("from overrides", "from typing");
+        fs::write(dir.path().join("kit.py"), edited).unwrap();
+        let impact = score(&loaded(dir.path(), "kit.py", "Modified", None));
+        assert_eq!(
+            impact.texts(),
+            vec!["Code outside known symbols changed: kit.py"]
+        );
     }
 
     #[test]
