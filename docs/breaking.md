@@ -18,6 +18,16 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A Python variable that is bound again is followed (0905)
+
+In Python, a method called on a variable with several bindings now has a target when each binding leads to the same method, as `coll = client.create_collection("a")`, later `coll = client.get_collection("a")`, or `kit = None` then `if x: kit = Kit()`. A class with `@runtime_checkable` or `metaclass=ABCMeta` is now read as one without. Before, these had none.
+
+- A changed method or constructor can name more callers. `riskReasons`, the blast radius and the chosen tests can grow.
+- A call that makes an object of a class with `metaclass=ABCMeta` or `@runtime_checkable`, or of a class below one, is linked by the rules of any class, to its constructor or to the class. `Sub()` of a class below one could have the class as its target and can now have the constructor that it inherits.
+- The next `ledgerful index --incremental` reads the script and Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A Python variable with several bindings".
+
 ### A Python class named through its module is followed (0904)
 
 In Python, `kit = lib.Kit()` then `kit.run()`, `lib.Kit().run()`, and a written type such as `lib.Kit` (also in quotes, `| None`, `Optional[..]`, `lib.Kit[T]`, and as a return type) now have `Kit.run` as their target when `lib` is a module that the file imports. Before, these had none.
@@ -45,8 +55,9 @@ A call that makes an object of a Python class now reaches the constructor that P
 
 - `Kit()` of a class with `__new__` and no `__init__` has `__new__` as its target, and so has a class below it in the calling file. With both in one class it stays `__init__`. An imported class that declares neither keeps the class as its target.
 - `Kit()` of a `dataclass`, `total_ordering` or `final` class with a written `__init__` has that `__init__` as its target.
-- A call of an enum, a class with a base whose name ends with `Enum` or is `Flag` or `IntFlag`, no longer has its `__init__` as its target.
+- A call of an enum, a class with a base whose name ends with `Enum` or is `Flag` or `IntFlag`, or a class below one in the same file, no longer has its `__init__` as its target.
 - A removed class with a `__new__` is told once, as `make makes Order`.
+- The honesty note that no call of a removed name was found now says "a removed function or class".
 - `riskReasons` and the blast radius can name more callers, or fewer.
 - The next `ledgerful index --incremental` reads the Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
 
@@ -58,7 +69,7 @@ In Python, TypeScript and JavaScript, when a change removes a class, or moves it
 
 - A reason reads `make makes Order`. Where the class had a constructor, it read `make calls __init__` or `make calls constructor` with an index from before the edit.
 - The target of such an edge in the blast radius is the class, not its constructor. A moved class with a constructor keeps the constructor as target with an index from before the edit.
-- The honesty notes about these edges now say "a removed function or class".
+- The honesty note about these edges now says "a removed function or class".
 - No command has to be run.
 
 ### Names behind `export * as` and a namespace are linked (0900)

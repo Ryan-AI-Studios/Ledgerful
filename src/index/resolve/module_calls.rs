@@ -64,6 +64,9 @@ pub struct Made {
     /// The class is what a call returns (0903). `own`, `from` and `above` are
     /// empty then.
     pub(crate) returned: Option<Box<Returned>>,
+    /// The object has several bindings, and this is what each says (0905). All
+    /// have to mean the same method. Nothing else is read then.
+    pub(crate) all: Vec<Made>,
 }
 
 /// A call of Python, of whose return type a method is asked (0903).
@@ -624,6 +627,13 @@ pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
 
 /// The method that `made`, or else what it tries after it, surely means.
 fn target_of<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveCandidate> {
+    if let Some((first, rest)) = made.all.split_first() {
+        let target = target_of(input, first)?;
+        let same = rest.iter().all(|made| {
+            target_of(input, made).is_some_and(|other| other.symbol_id == target.symbol_id)
+        });
+        return same.then_some(target);
+    }
     let mut made = made;
     loop {
         let found = match made.returned.as_deref() {
