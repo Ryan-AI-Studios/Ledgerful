@@ -693,7 +693,8 @@ Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
 Python runs much that no link shows. `dead-code` takes the following as **unknown**: not
 used and not unused. Its reachability is left out of the score, so it has no factor
-`unreachableFromEntrypoints`, and so has what it calls, directly or not.
+`unreachableFromEntrypoints`, and neither has what it calls, directly or not. With the default
+threshold it is then not listed; with a lower one it can be, for its age and missing tests.
 
 - A method, when some Python file calls `x.name()` of its name without a known target, also
   outside functions, as for a script. `x` can be anything, so `os.path.join()` also covers a

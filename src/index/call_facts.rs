@@ -733,7 +733,10 @@ mod tests {
                 "#read", "a=m.a", "b=m.b", "c=m.c", "e=m.e", "h=m.h", "i=m.i", "j=m.j"
             ]
         );
-        assert_eq!(facts("a.py", "globals().update(x)\n"), ["#open", "#read"]);
+        assert_eq!(
+            facts("a.py", "globals().update(x)\n"),
+            ["#calls=update", "#open", "#read"]
+        );
         assert_eq!(
             facts(
                 "a.py",
