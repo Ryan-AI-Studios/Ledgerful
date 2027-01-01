@@ -563,7 +563,7 @@ fn public_mount_of(row: &RouteMountRow) -> PublicMount {
         PublicMount {
             provenance: "nest",
             mount_prefix: Some(prefix.to_string()),
-            mounted_path: Some(join_mount(prefix, &row.path_pattern)),
+            mounted_path: Some(join_mount(&row.framework, prefix, &row.path_pattern)),
         }
     } else if row.framework == "Axum" {
         PublicMount {
@@ -814,7 +814,7 @@ fn endpoint_row_to_json(row: &EndpointRow) -> serde_json::Value {
         item.insert("mountPrefix".to_string(), serde_json::json!(prefix));
         item.insert(
             "mountedPath".to_string(),
-            serde_json::json!(join_mount(prefix, &row.path_pattern)),
+            serde_json::json!(join_mount(&row.framework, prefix, &row.path_pattern)),
         );
         item.insert("mountProvenance".to_string(), serde_json::json!("nest"));
     } else if row.framework == "Axum" {

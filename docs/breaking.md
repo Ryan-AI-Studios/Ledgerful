@@ -18,6 +18,10 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### An Axum route shows the prefix that another file mounts it under (0896)
+
+For Axum, `mountPrefix` and `mountedPath` now hold the prefix of a mount in another file, such as `.nest("/api", handlers::router())` in `main.rs`. So `endpoints`, `security`, the route keys and the `Public API` risk reasons can differ from before, and `isDynamic` follows the whole path, also a prefix of the same file. Run `ledgerful index --incremental` once after the update; it reads the Rust files again. The route `/` below a prefix now has the `mountedPath` `/users`, not `/users/`, also when the same file mounts it: Axum answers only there. No migration and no `schemaVersion` change. A library caller that builds `RouteChange` by literal must add `framework`. What is followed is under "Which Axum routes are read" in `docs/Features.md`.
+
 ### A call graph of another commit (0893)
 
 - When the commit of the index and the examined commit differ in a code file, or git cannot compare them, `blastRadius`, `readSet`, `agentSummary.mustTouchSample` and the `Structurally coupled:` risk reasons leave out callers in files that do not exist. These lists can be shorter than before.

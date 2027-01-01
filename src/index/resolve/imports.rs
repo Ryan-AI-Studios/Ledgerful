@@ -448,7 +448,7 @@ impl ImportIndex {
     }
 
     /// The module of a Rust file as its own paths read it.
-    pub(super) fn own_module(&self, file_id: i64) -> Option<&str> {
+    pub(crate) fn own_module(&self, file_id: i64) -> Option<&str> {
         let at = self.rust.get(&file_id)?;
         Some(if at.root { "crate" } else { &at.module })
     }

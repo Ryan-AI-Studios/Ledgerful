@@ -80,7 +80,11 @@ impl EnrichmentProvider for ApiProvider {
                     removals.push(format!(
                         "Public API removal: {} {}",
                         route.method,
-                        route_address(route.mount_prefix.as_deref(), &route.path_pattern)
+                        route_address(
+                            &route.framework,
+                            route.mount_prefix.as_deref(),
+                            &route.path_pattern
+                        )
                     ));
                 }
 

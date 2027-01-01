@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** an Axum route now shows the prefix that another file mounts it under, as in `.nest("/api", handlers::router())`. A prefix is shown only when it is sure. `endpoints`, `security`, the route keys and the `Public API` risk reasons can differ from before. Run `ledgerful index --incremental` once. Details in `docs/breaking.md` (0896).
+
 **Breaking:** `change-context`, `impact`, `scan --impact`, `scan --pr` and `review` now say when the call graph was built at another commit whose code differs, and `change-context` has a `freshness[]` row `calls`. Callers in files that do not exist are then left out, so lists can be shorter. Details in `docs/breaking.md` (0893).
 
 **Breaking:** `scan --pr` and `review` now name the routes of the callers of a change, as `change-context --base-ref` does. With an index but without a readable call graph or symbols, `affectedFlows.status` (in `review`: `contracts.status`) is `incomplete`, not `available` with 0; without an index it is `unavailable`. Details in `docs/breaking.md` (0888).

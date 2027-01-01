@@ -326,6 +326,7 @@ pub fn extract_file_routes(path: &Path, content: &str, symbols: &[Symbol]) -> Re
             typescript::extract_file_routes(path, content, symbols)
         }
         Some("py") => python::extract_file_routes(content, symbols),
+        Some("rs") => rust::extract_file_routes(content, symbols),
         _ => Ok(FileRoutes {
             routes: extract_routes(path, content, symbols)?,
             mounts: Vec::new(),

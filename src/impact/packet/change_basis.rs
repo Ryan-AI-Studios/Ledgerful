@@ -164,6 +164,7 @@ pub struct SurfaceChanges {
 pub struct RouteChange {
     pub method: String,
     pub path_pattern: String,
+    pub framework: String,
     /// The prefix that the file itself gives the route.
     pub own_prefix: Option<String>,
     /// As `ApiRoute::router`.
