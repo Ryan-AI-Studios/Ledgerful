@@ -196,6 +196,49 @@ fn python_objects_of_classes_without_a_constructor__slow() {
 
 #[test]
 #[allow(non_snake_case)]
+fn a_call_on_an_object_of_python_is_never_a_plain_function__slow() {
+    let (_tmp, root) = indexed(&[
+        ("lib.py", "def brought():\n    return 1\n"),
+        (
+            "app.py",
+            "from lib import brought\n\
+             \n\
+             class Value:\n\
+             \x20   field = 1\n\
+             \n\
+             \x20   def only(self):\n\
+             \x20       return 1\n\
+             \n\
+             def size():\n\
+             \x20   return 2\n\
+             \n\
+             def own():\n\
+             \x20   return Value().size()\n\
+             \n\
+             def imported(make):\n\
+             \x20   return make().brought()\n\
+             \n\
+             def method(make):\n\
+             \x20   return make().only()\n\
+             \n\
+             def plain():\n\
+             \x20   return [size(), brought()]\n",
+        ),
+    ]);
+    assert_eq!(
+        links(&root),
+        [
+            // The only method of the name, as before.
+            "app.py:method -> app.py:Value.only",
+            "app.py:own -> app.py:Value",
+            "app.py:plain -> app.py:size",
+            "app.py:plain -> lib.py:brought",
+        ]
+    );
+}
+
+#[test]
+#[allow(non_snake_case)]
 fn only_the_own_part_of_a_class_names_who_makes_it__slow() {
     let (_tmp, root) = python();
     write(

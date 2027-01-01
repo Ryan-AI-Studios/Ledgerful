@@ -852,6 +852,9 @@ Limits:
   and `super().__init__()` never lead to a class.
 - Code that only names the class, as in a type or `isinstance`, makes no object.
 
+A call on an expression in Python, such as `Value().size()` or `make().size()`, never goes to a
+plain function `size`, also when that is the only function of the name or an imported one.
+
 `ledgerful index --incremental` reads the scripts and Python files of an older index once more
 and builds the call graph anew.
 
