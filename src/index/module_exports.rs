@@ -22,7 +22,10 @@
 //! from elsewhere that is imported or exported as a type only.
 //!
 //! A row [`GIVEN_CTOR`] with a name says that the class of this name surely
-//! declares its constructor, see [`constructors`] (0822).
+//! declares its constructor, see [`constructors`] (0822). Its line is empty,
+//! but for two cases of Python (0902): `__new__`, or the `__init__` of a
+//! decorated class, which only a call of the class runs, and [`CTOR_OF_ENUM`]
+//! for the `__init__` of an enum, which only `super()` runs.
 //!
 //! A row [`GIVEN_MADE`] with a name says that the class of this name surely is
 //! one class that declares no constructor: who makes an object of it uses the
@@ -80,6 +83,7 @@ pub(crate) const GIVEN_NAME: &str = "#out:";
 pub(crate) const GIVEN_STAR: &str = "#out:*";
 pub(crate) const GIVEN_ITSELF: &str = "#itself";
 pub(crate) const GIVEN_CTOR: &str = "#ctor:";
+pub(crate) const CTOR_OF_ENUM: &str = "enum";
 pub(crate) const GIVEN_MADE: &str = "#made:";
 pub(crate) const GIVEN_OBJECT: &str = "#obj:";
 pub(crate) const GIVEN_MEMBER: &str = "#member:";
@@ -156,7 +160,7 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     );
     let mut objects: Vec<(&str, BTreeSet<&str>)> = Vec::new();
     let mut several = BTreeSet::new();
-    let (built, bare): (Vec<&str>, Vec<&str>) = if python {
+    let (built, bare): (Vec<(&str, &str)>, Vec<&str>) = if python {
         let classes = constructors::python_classes(root, content);
         // Also without a class that gets rows of its own, as `several` is for the
         // whole file: a class with an unknown decorator has bases too.
@@ -175,7 +179,8 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     } else {
         objects.extend(constructors::script_hidden(root, content));
         let (built, bare) = constructors::script_classes(root, content);
-        (built.into_iter().collect(), bare.into_iter().collect())
+        let built = built.into_iter().map(|name| (name, ""));
+        (built.collect(), bare.into_iter().collect())
     };
     rows.extend(objects.into_iter().map(|(name, values)| {
         let values: Vec<&str> = values.into_iter().collect();
@@ -194,7 +199,7 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
     rows.extend(
         built
             .into_iter()
-            .map(|name| row(format!("{GIVEN_CTOR}{name}"), String::new())),
+            .map(|(name, line)| row(format!("{GIVEN_CTOR}{name}"), line.to_string())),
     );
     rows.extend(
         bare.into_iter()

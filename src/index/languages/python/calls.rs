@@ -517,15 +517,15 @@ pub(crate) fn as_names<'c>(node: tree_sitter::Node, content: &'c str) -> Vec<&'c
 }
 
 /// The mark of `name()` when it constructs a class of the file (0822), with the
-/// class itself when the file has no `__init__` for it (0899).
+/// class itself when the file has no constructor for it (0899).
 fn constructed_mark(name: &str, scopes: &Scopes) -> Option<String> {
     let classes = &scopes.classes;
     let init = match classes.has(name) {
-        true => classes.init_of(name),
+        true => classes.constructed_by(name),
         false => None,
     };
     let base = match init {
-        Some(Ok(class)) => return Some(format!("{INIT_EVIDENCE}{class}.__init__")),
+        Some(Ok((class, method))) => return Some(format!("{INIT_EVIDENCE}{class}.{method}")),
         Some(Err(base)) => format!("{INIT_BASE_EVIDENCE}{base}"),
         None => String::new(),
     };
@@ -1317,6 +1317,30 @@ def f():\n    A()\n    B()\n    D()\n    F()\n";
                 "call_expr:A() #init:A.__init__",
                 "call_expr:B() #init:A.__init__",
                 "call_expr:F() #init:A.__init__",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_and_super_ask_for_different_constructors() {
+        let content = "class A:\n    def __new__(cls):\n        pass\n\
+class B(A):\n    def __init__(self):\n        super().__init__()\n\
+class C(A):\n    pass\n\
+class E(Enum):\n    def __init__(self, v):\n        pass\n\
+class G(FeatureFlag):\n    def __init__(self):\n        pass\n\
+def f():\n    A()\n    C()\n    E(1)\n    G()\n";
+        let found: Vec<String> = extract_calls(Path::new("a.py"), content, &[])
+            .unwrap()
+            .into_iter()
+            .map(|e| e.evidence)
+            .filter(|evidence| evidence.contains(" #init"))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "call_expr:A() #init:A.__new__",
+                "call_expr:C() #init:A.__new__",
+                "call_expr:G() #init:G.__init__"
             ]
         );
     }

@@ -18,6 +18,19 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### More Python constructors are linked (0902)
+
+A call that makes an object of a Python class now reaches the constructor that Python runs in more cases. Before, most of these had no target.
+
+- `Kit()` of a class with `__new__` and no `__init__` has `__new__` as its target, and so has a class below it in the calling file. With both in one class it stays `__init__`. An imported class that declares neither keeps the class as its target.
+- `Kit()` of a `dataclass`, `total_ordering` or `final` class with a written `__init__` has that `__init__` as its target.
+- A call of an enum, a class with a base whose name ends with `Enum` or is `Flag` or `IntFlag`, no longer has its `__init__` as its target.
+- A removed class with a `__new__` is told once, as `make makes Order`.
+- `riskReasons` and the blast radius can name more callers, or fewer.
+- The next `ledgerful index --incremental` reads the Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "Constructors".
+
 ### Who makes a removed class is named (0901)
 
 In Python, TypeScript and JavaScript, when a change removes a class, or moves it to another changed file, `change-context`, `impact` and `scan --impact` now list the functions that still make an object of it: `Order()`, `models.Order()`, `new Order()`, `new m.Order()`. Before, only the files that import it by name were told.

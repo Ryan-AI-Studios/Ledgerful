@@ -514,16 +514,16 @@ fn constructors_of(targets: &[Target]) -> HashMap<usize, usize> {
         .iter()
         .enumerate()
         .filter_map(|(at, ctor)| {
-            let name = match ctor.family? {
-                Family::Python => "__init__",
-                Family::Script => "constructor",
+            let names: &[&str] = match ctor.family? {
+                Family::Python => &["__init__", "__new__"],
+                Family::Script => &["constructor"],
                 Family::Rust | Family::Go | Family::C | Family::Java => return None,
             };
             let (owner, _) = ctor.qualified.as_deref()?.rsplit_once('.')?;
             let class = targets
                 .iter()
                 .position(|t| t.class && t.name == owner && t.path == ctor.path)?;
-            (ctor.name == name).then_some((at, class))
+            names.contains(&ctor.name.as_str()).then_some((at, class))
         })
         .collect()
 }
@@ -1497,8 +1497,9 @@ mod tests {
             python("total", Some("Order.total")),
             python("Order", None),
             python("__init__", Some("Kept.__init__")),
+            python("__new__", Some("Order.__new__")),
         ];
-        assert_eq!(constructors_of(&targets), HashMap::from([(0, 2)]));
+        assert_eq!(constructors_of(&targets), HashMap::from([(0, 2), (4, 2)]));
 
         let bound = |evidence: &str| Call {
             evidence: evidence.to_string(),
