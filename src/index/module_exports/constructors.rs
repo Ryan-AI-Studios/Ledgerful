@@ -318,7 +318,7 @@ fn only_from(content: &str, name: &str, modules: &[&str]) -> bool {
 
 /// The names of the bases of a `class_definition` without those that
 /// [`gives_no_method`] names, `Base` for `Base[T]`, and whether it names a
-/// metaclass.
+/// metaclass other than `ABCMeta`, which leaves the methods as they are (0905).
 pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, bool) {
     let mut bases = Vec::new();
     let mut metaclass = false;
@@ -326,9 +326,17 @@ pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, 
     for base in list.map(parts).unwrap_or_default() {
         match base.kind() {
             "keyword_argument" => {
-                metaclass |= base
+                let named = base
                     .child_by_field_name("name")
                     .is_some_and(|name| text(name, content) == "metaclass");
+                let plain = base.child_by_field_name("value").is_some_and(|value| {
+                    match text(value, content) {
+                        "abc.ABCMeta" => true,
+                        "ABCMeta" => only_from(content, "ABCMeta", &["abc"]),
+                        _ => false,
+                    }
+                });
+                metaclass |= named && !plain;
             }
             _ if gives_no_method(
                 text(base.child_by_field_name("value").unwrap_or(base), content),
@@ -383,7 +391,13 @@ fn keeps_methods(decorator: &str) -> bool {
     is_dataclass(decorator)
         || matches!(
             decorator,
-            "total_ordering" | "functools.total_ordering" | "final" | "typing.final"
+            "total_ordering"
+                | "functools.total_ordering"
+                | "final"
+                | "typing.final"
+                | "runtime_checkable"
+                | "typing.runtime_checkable"
+                | "typing_extensions.runtime_checkable"
         )
 }
 
@@ -908,6 +922,29 @@ mod tests {
             (format!("{init}{init}"), false),
             (format!("@register\n{init}"), false),
             (init.replacen("class A:", "class A(metaclass=M):", 1), false),
+            // `ABCMeta` and `runtime_checkable` change no method (0905).
+            (
+                init.replacen("class A:", "class A(metaclass=abc.ABCMeta):", 1),
+                true,
+            ),
+            (
+                format!(
+                    "from abc import ABCMeta\n{}",
+                    init.replacen("class A:", "class A(metaclass=ABCMeta):", 1)
+                ),
+                true,
+            ),
+            // From anywhere else it can be another one.
+            (
+                init.replacen("class A:", "class A(metaclass=ABCMeta):", 1),
+                false,
+            ),
+            (format!("@runtime_checkable\n{init}"), true),
+            (format!("@typing.runtime_checkable\n{init}"), true),
+            (
+                format!("@typing_extensions.runtime_checkable\n{init}"),
+                true,
+            ),
             (
                 "class O:\n    class A:\n        def __init__(self):\n            pass\n"
                     .to_string(),

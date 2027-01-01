@@ -384,14 +384,18 @@ its name has no known target, or stands outside the functions that have a name.
 TypeScript and JavaScript, are a call of `Kit.run`. So is `Kit().run()` in Python (`new
 Kit().run()` of a script is [a method of a class](#a-method-of-a-class-0818)).
 
-**The variable.** The nearest binding of `kit` around the call has to be that construction,
-and the only binding of its scope. A call in a function inside sees the same variable.
+**The variable.** `kit` is the nearest variable of that name around the call. In a script
+that construction is the only binding of its scope. A Python variable
+[can have several](#a-python-variable-with-several-bindings-0905). A call in a function inside
+sees the same variable.
 
 - Script: `const`, `let` or `var kit = new Kit(..)`, also in brackets, with `as T`,
   `satisfies T` or `!`. The file never assigns `kit` again. `Kit` is a plain name.
-- Python: `kit = Kit(..)` or `kit: Kit = Kit(..)` in a function or the module. No branch binds
-  `kit` otherwise, and the file has no `global kit`, `nonlocal kit` or `del kit`. A class body
-  is not read, and `with Kit() as kit` is not followed, since `__enter__` can return anything.
+- Python: `kit = Kit(..)` or `kit: Kit = Kit(..)` in a function or the module. Every other
+  binding of `kit` there, in a branch too, says the same by the
+  [rules of several bindings](#a-python-variable-with-several-bindings-0905), and the file has
+  no `global kit`, `nonlocal kit` or `del kit`. A class body is not read, and
+  `with Kit() as kit` is not followed, since `__enter__` can return anything.
 
 **The class** is what `Kit` means where the object is made, also under another import name:
 a class that the file declares outside functions and classes (Python) or once (script), or
@@ -417,10 +421,12 @@ by them:
   is asked, as `this.name()` does. A class with a `static run` and a method `run` is linked,
   as the two share one entry in the index;
 - in Python a property, a nested class or a name that the body or a method gives a value
-  (`self.run = ..`); a class with a written `metaclass=`, or with a decorator other than
-  `dataclass`, `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`,
-  `final` or `typing.final`, itself or on the base in the file that has the method; a class
-  that closes `self.name()` as a whole, as with `__getattribute__`
+  (`self.run = ..`); a class with a written `metaclass=` other than `abc.ABCMeta` (or
+  `ABCMeta` of `from abc import ABCMeta`), or with a decorator other than `dataclass`,
+  `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final`,
+  `typing.final`, `runtime_checkable`, `typing.runtime_checkable` or
+  `typing_extensions.runtime_checkable`, itself or on the base in the file that has the
+  method; a class that closes `self.name()` as a whole, as with `__getattribute__`
   ([below](#selfname-clsname-and-supername-in-python-0823));
 - a `Kit` that is a parameter or a local, or a Python class whose name the module binds again;
 - `new ns.Kit()`, `await new Kit()`, and in TypeScript and JavaScript factories, unless the
@@ -582,8 +588,7 @@ to the only method of the name.
   method assigns to its own object (`self.create = ..`), although `Kit.create` is then still
   the method;
 - a class that is [not sure for its objects](#a-method-called-on-a-variable-0845): with a
-  written `metaclass=`, with another decorator than those listed there, or with
-  `__getattribute__`;
+  `metaclass=` or a decorator that is not accepted there, or with `__getattribute__`;
 - a class of a package from outside the project, a name that only `from a import *` gives,
   a deeper value (`Kit.db.run()`), `Outer.Inner.create()`, and a name such as `Kit.__create`,
   which Python changes.
@@ -640,6 +645,38 @@ type of the variable, then the return type.
 
 Not linked: `with f() as x`, `f().run()` in one expression, a loop over what a function returns,
 a field (`self.db = make()`), a function without a return type, and TypeScript and JavaScript.
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A Python variable with several bindings (0905)
+
+`coll = client.create_collection("a")`, later `coll = client.get_collection("a")`, then
+`coll.add(..)` is a call of `Collection.add`. So is `kit = None` and then `if x: kit = Kit()`.
+
+**Each binding says a class**, by the rules for one: a construction, a written type, the
+[return type](#a-method-called-on-what-a-function-returns-in-python-0903) of a call, or a
+[class behind its module](#a-class-behind-its-module-in-python-0904). A parameter with a
+written type is such a binding, as in `def f(kit: Kit | None = None)` with
+`if kit is None: kit = Kit()`. The call is linked when all of them lead to the same method.
+
+`kit = None` says nothing and does not count; a variable with nothing else stays without an
+answer. `kit: Kit = None` says a written type and counts.
+
+**In the same run of the code** one of the bindings that say a class stands before the call.
+Which binding ran last is not asked, so two classes with their own `run` stay open, also when
+the code shows which one the variable has.
+
+**Nothing is linked** when any other binding of the name is in the scope: a loop, `with .. as`,
+a tuple, an import, a `def` or `class`, `:=`, `except .. as`, a `case`, `del`, `+=`, a value
+that says nothing (`kit = other`), a parameter without a written type, `global` or
+`nonlocal`. Of `kit = other = Kit()` only `other` has the construction.
+
+**Limits.** A name with more than eight such bindings is not followed. For one call at most 64
+bindings of names with several are asked; a row of such names, each made by a method of the
+one before, or `x = x.next()`, ends without a link. Fields have
+[their own rule](#a-method-called-on-a-field-or-a-typed-name-0847), and TypeScript and
+JavaScript keep one binding.
 
 `ledgerful index --incremental` reads the script and Python files of an older index once more.
 Run `ledgerful index --analyze-graph` to rebuild the call graph.
@@ -947,7 +984,9 @@ Python, which never lead to a `__new__`. With several bases beside `object`, `AB
 `Generic[T]` and `Protocol` the first one is asked, as for
 [`super().name()`](#selfname-clsname-and-supername-in-python-0823).
 
-An imported class is linked to a constructor only when it declares one itself; else it is
+An imported class is linked to a constructor only when it declares one itself and the rules
+below allow it: a class with a decorator or a `metaclass=` that they do not accept is not
+linked at all. Without a constructor of its own it is
 [linked itself](#objects-of-a-class-without-a-constructor-0899), so that a changed field or
 its removal still names who makes it.
 
@@ -963,21 +1002,23 @@ Not linked:
   (`Outer.Inner()`), and a `declare class`;
 - a name that two classes of one file have, or that the file assigns again;
 - `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
-- in Python a class with a written `metaclass=`, a class without an `__init__`
+- in Python a class with a written `metaclass=` other than `ABCMeta` (0905), a class without
+  an `__init__`
   whose `__new__` is a value that is given the name (`__new__ = make`) or stands in an `if`,
   a `try` or the like, and a name that only `from a import *` gives.
 
 Not linked to a constructor: in Python a class with a decorator other than `dataclass`,
-`dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final` or
-`typing.final`; a `dataclass` without a written `__init__`, and a class below it, since the
-`__init__` that Python writes hides those above (a `__new__` of its own or below it still
-counts); an enum, whose call looks a value up; and a class without a constructor that has
+`dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final`,
+`typing.final` or `runtime_checkable` (also of `typing` and `typing_extensions`); a
+`dataclass` without a written `__init__`, and a class below it, since the `__init__` that
+Python writes hides those above (with `init=False` it writes none, and the `__init__` of a
+base is then missed; a `__new__` of its own or below it still counts); an enum, whose call looks a value up; and a class without a constructor that has
 several bases or a base written with a dot (`lib.Base`). Without a constructor of its own it
 can be [linked itself](#objects-of-a-class-without-a-constructor-0899). An enum is a class with
 a base whose name ends with `Enum`, such as `enum.Enum` or `StrEnum`, or is `Flag` or
 `IntFlag`, and a class below one in the same file, unless the base has another decorator than
-those above (`@unique`) or a written metaclass. `super().__init__()` in an enum is linked as in
-any class. A `super().__init__()` with an imported base that has a decorator stays unlinked. A
+those above (`@unique`) or a written metaclass other than `ABCMeta`. `super().__init__()` in a
+class with an enum as its base is linked as in any class. A `super().__init__()` with an imported base that has a decorator stays unlinked. A
 base `Base[T]` is `Base` (0823).
 
 A metaclass that a base class has is not seen, and neither is a constructor that returns
@@ -1019,7 +1060,7 @@ Limits:
   namespace is not looked for, and nor is code outside any function. A class of the calling
   file that had its constructor from a class above was linked there, so an index from before
   the edit does not have it.
-- Not linked: a class with a written `metaclass=` or with another decorator, a class with a
+- Not linked: a class with a `metaclass=` or a decorator that is not accepted, a class with a
   namesake in its file, and a `declare class`. A Python class with `__new__` goes
   [to it](#constructors-0822) or nowhere, and an enum with a constructor is not linked.
   `super(..)` and `super().__init__()` never lead to a class.

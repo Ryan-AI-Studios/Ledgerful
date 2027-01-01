@@ -15,7 +15,7 @@ use crate::index::languages::python::{
 use crate::index::languages::typescript::{ScriptClasses, select_ts_language};
 use crate::index::module_exports::{GIVEN_MEMBER, suppresses};
 use crate::index::resolve::{Called, Family, Hidden, Made, ModuleRef, Returned, file_family};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -28,6 +28,13 @@ pub(crate) use fields::python_type;
 /// So many return types are followed behind one object (0903). It also ends
 /// `x = x.next()`, where the call is asked of the binding itself.
 const MAX_STEPS: usize = 5;
+
+/// A name that is bound in more ways than this is not followed (0905).
+const MAX_BINDINGS: usize = 8;
+
+/// So many bindings of names with several of them are asked for one call. Each
+/// asks two more questions a step, so a row of such names grows fast (0905).
+const MAX_ASKS: usize = 64;
 
 /// What a binding gives its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,8 +128,8 @@ struct Construction<'c> {
 /// What a file says of the objects that it makes (0845).
 #[derive(Default)]
 struct Objects<'c> {
-    /// By scope and variable, the last of each.
-    variables: HashMap<(usize, &'c str), Construction<'c>>,
+    /// By scope and variable, all that say a class, in their order (0905).
+    variables: HashMap<(usize, &'c str), Vec<Construction<'c>>>,
     /// `Class(..).name(..)` of Python, by where the outer call starts and ends:
     /// the class, also as `lib.Class`, and where the object is made.
     calls: HashMap<(usize, usize), (&'c str, usize)>,
@@ -143,6 +150,24 @@ struct Objects<'c> {
     /// the call starts and ends.
     receivers: HashMap<(usize, usize), fields::Receiver<'c>>,
     types: fields::TypeNames<'c>,
+}
+
+impl<'c> Objects<'c> {
+    /// Note that a binding of `name` in `scope` says a class. A second word of
+    /// the same binding replaces the first.
+    fn keep(&mut self, scope: usize, name: &'c str, made: Construction<'c>) {
+        let all = self.variables.entry((scope, name)).or_default();
+        match all.last_mut().filter(|old| old.at == made.at) {
+            Some(old) => *old = made,
+            None => all.push(made),
+        }
+    }
+
+    /// What the binding of `name` at `at` says so far.
+    fn kept(&mut self, scope: usize, name: &'c str, at: usize) -> Option<&mut Construction<'c>> {
+        let all = self.variables.get_mut(&(scope, name))?;
+        all.last_mut().filter(|made| made.at == at)
+    }
 }
 
 /// What one scope says of a name.
@@ -285,6 +310,9 @@ pub(crate) struct Receivers<'c> {
     /// The classes of the file with their methods, for those above one (0845).
     python_classes: OnceCell<Option<SelfClasses<'c>>>,
     script_classes: OnceCell<Option<ScriptClasses<'c>>>,
+    /// What is left of [`MAX_ASKS`] for the call that is asked, `None` when it
+    /// did not do.
+    asks: Cell<Option<usize>>,
 }
 
 impl<'c> Receivers<'c> {
@@ -297,6 +325,7 @@ impl<'c> Receivers<'c> {
             constructs: OnceCell::new(),
             python_classes: OnceCell::new(),
             script_classes: OnceCell::new(),
+            asks: Cell::new(Some(MAX_ASKS)),
         }
     }
 
@@ -365,7 +394,8 @@ impl<'c> Receivers<'c> {
             .as_ref()?;
         let span = (at, at + text.len());
         let receiver = scopes.objects.receivers.get(&span).copied();
-        match receiver {
+        self.asks.set(Some(MAX_ASKS));
+        let made = match receiver {
             Some(fields::Receiver::Field { class, name }) => {
                 self.on_field(scopes, class, name, method)
             }
@@ -373,7 +403,7 @@ impl<'c> Receivers<'c> {
             None => match (self_field, variable) {
                 (Some(field), _) => self.on_self_field(scopes, at, field, method),
                 // A name that surely holds an object is not taken for a class.
-                (None, Some(variable)) if !python || scopes.variable(variable, at).is_some() => {
+                (None, Some(variable)) if !python || scopes.variables(variable, at).is_some() => {
                     self.on_variable(scopes, variable, at, method)
                 }
                 (None, None) if python && bare => {
@@ -384,7 +414,9 @@ impl<'c> Receivers<'c> {
                 (None, _) if python => self.on_class(scopes, callee, at, method),
                 (None, _) => None,
             },
-        }
+        };
+        // Where not all was asked, what is left is no answer.
+        made.filter(|_| self.asks.get().is_some())
     }
 
     /// The call of `method` on the object that the variable `name` holds at `at`.
@@ -398,8 +430,8 @@ impl<'c> Receivers<'c> {
         self.on_held(scopes, name, at, method, 0)
     }
 
-    /// The same behind `steps` return types. A construction says the class
-    /// first, then the written type, then the return type of the call (0903).
+    /// The same behind `steps` return types. Every binding of a name that has
+    /// several has to say a class with the method (0905).
     fn on_held(
         &self,
         scopes: &Scopes<'c>,
@@ -408,10 +440,45 @@ impl<'c> Receivers<'c> {
         method: &str,
         steps: usize,
     ) -> Option<Made> {
-        let held = scopes.variable(name, at)?;
+        let (_, held) = scopes.variables(name, at)?;
         if scopes.objects.patched.contains(&(name, method)) {
             return None;
         }
+        if let [one] = held {
+            return self.on_binding(scopes, *one, method, steps);
+        }
+        let left = self.asks.get();
+        self.asks
+            .set(left.and_then(|left| left.checked_sub(held.len())));
+        self.asks.get()?;
+        let all = held
+            .iter()
+            .map(|one| self.on_binding(scopes, *one, method, steps))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Made {
+            method: method.to_string(),
+            own: None,
+            above: None,
+            from: Vec::new(),
+            within: None,
+            on_class: false,
+            only: false,
+            typed: false,
+            otherwise: None,
+            returned: None,
+            all,
+        })
+    }
+
+    /// What one binding says of the object. A construction says the class first,
+    /// then the written type, then the return type of the call (0903).
+    fn on_binding(
+        &self,
+        scopes: &Scopes<'c>,
+        held: Construction<'c>,
+        method: &str,
+        steps: usize,
+    ) -> Option<Made> {
         // `lib.Kit()` is a call until the module shows the class (0904).
         let through = || {
             held.call
@@ -519,6 +586,7 @@ impl<'c> Receivers<'c> {
                 object,
                 replaced,
             })),
+            all: Vec::new(),
         })
     }
 
@@ -541,7 +609,7 @@ impl<'c> Receivers<'c> {
             return self.on_self_field(scopes, at, field, method);
         }
         if !path.contains('.') {
-            if scopes.variable(path, at).is_some() {
+            if scopes.variables(path, at).is_some() {
                 return self.on_held(scopes, path, at, method, steps);
             }
             // `self.create()` and `cls.create()` of a method.
@@ -588,6 +656,7 @@ impl<'c> Receivers<'c> {
             typed: false,
             otherwise: None,
             returned: None,
+            all: Vec::new(),
         };
         if let Some(declared_at) = declared_at {
             self.above(&mut made, scopes, class, (declared_at, made_at))?;
@@ -811,10 +880,19 @@ impl<'c> Receivers<'c> {
 
 impl<'c> Scopes<'c> {
     /// The class and the place of the construction that the variable `name`
-    /// surely holds at `at`: its nearest binding is that construction and the
-    /// only binding of its scope (0845). A class body of Python is not read, and
-    /// for code that runs there a name of it hides the ones around it.
+    /// surely holds at `at`, where it is bound once (0845).
     fn variable(&self, name: &str, at: usize) -> Option<Construction<'c>> {
+        match self.variables(name, at)? {
+            (bound, &[one]) if bound.places.len() == 1 => Some(one),
+            _ => None,
+        }
+    }
+
+    /// The bindings of the nearest `name` around `at` that say a class, when
+    /// every binding of its scope is one of them or `name = None` (0905). A
+    /// script has one binding only. A class body of Python is not read, and for
+    /// code that runs there a name of it hides the ones around it.
+    fn variables(&self, name: &str, at: usize) -> Option<(&Name, &[Construction<'c>])> {
         let mut open = self.innermost(at);
         let mut in_function = false;
         while let Some(i) = open {
@@ -824,21 +902,38 @@ impl<'c> Scopes<'c> {
                     return None;
                 }
             } else if let Some((&key, bound)) = scope.names.get_key_value(name) {
-                let made = self.objects.variables.get(&(i, key))?;
+                let made = self.objects.variables.get(&(i, key))?.as_slice();
+                let last = made.last()?;
                 // TypeScript checks what is assigned to a typed parameter.
-                let checked = !self.python && made.source == Source::Parameter;
+                let checked = !self.python && last.source == Source::Parameter;
                 let again = !self.python && self.reassigned.contains(name);
                 if !checked && (self.objects.dropped.contains(name) || again) {
                     return None;
                 }
-                let only = bound.places.len() == 1
-                    && bound.places[0].0 == made.at
-                    && bound.modules.is_empty()
-                    && bound.lifted_other.is_none();
-                // In the same run of the code, the object is made first.
-                let before = in_function || made.at < at;
+                let most = if self.python { MAX_BINDINGS } else { 1 };
+                // A script has no `None` beside its one binding.
+                if made.len() > most
+                    || (!self.python && bound.places.len() != 1)
+                    || !bound.modules.is_empty()
+                    || bound.lifted_other.is_some()
+                {
+                    return None;
+                }
+                // Every place of the name says a class or is `None`, and every
+                // class that is said has its place.
+                let said = |place: usize| made.iter().any(|one| one.at == place);
+                let all =
+                    bound.places.iter().all(|&(place, left)| {
+                        said(place) || (self.python && left == Left::Nothing)
+                    }) && made.iter().all(|one| {
+                        let found = bound.places.binary_search_by_key(&one.at, |place| place.0);
+                        found.is_ok()
+                    });
+                // In the same run of the code, an object is made first.
+                let before = in_function || made.iter().any(|one| one.at < at);
                 // The default of an earlier parameter does not see it, in Python no default.
-                return (only && before && at >= made.after).then_some(*made);
+                let seen = made.iter().all(|one| at >= one.after);
+                return (all && before && seen).then_some((bound, made));
             }
             in_function |= scope.runs_later(at);
             open = scope.parent;
@@ -1273,6 +1368,9 @@ impl<'c> Walk<'c> {
                 name.places.sort_unstable();
             }
         }
+        for made in self.objects.variables.values_mut() {
+            made.sort_unstable_by_key(|one| one.at);
+        }
         // A later `name = None` takes the module away.
         for ((scope, name), at) in cleared {
             if let Some(name) = self.scopes[scope].names.get_mut(name)
@@ -1592,9 +1690,7 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
         or_type: None,
         call,
     };
-    walk.objects
-        .variables
-        .insert((scope, text(left, content)), made);
+    walk.objects.keep(scope, text(left, content), made);
 }
 
 /// `Class(..).name(..)`, also with the object in brackets (0845) and with the
@@ -1854,9 +1950,7 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                         or_type: None,
                         call: None,
                     };
-                    walk.objects
-                        .variables
-                        .insert((scope, text(name, content)), made);
+                    walk.objects.keep(scope, text(name, content), made);
                 }
                 fields::script_variable(walk, declarator, scope);
                 let given = given(value, content);
@@ -2374,7 +2468,7 @@ mod tests {
     }
 
     /// The class that `kit` surely holds at `@`, `-` for none or when
-    /// `kit.run` is assigned (0845).
+    /// `kit.run` is assigned (0845). Those of several bindings in their order.
     fn held(file: &str, content: &str) -> String {
         let at = content.find('@').unwrap();
         let content = content.replacen('@', "", 1);
@@ -2383,11 +2477,13 @@ mod tests {
                 if scopes.objects.patched.contains(&("kit", "run")) {
                     return None;
                 }
-                scopes
-                    .variable("kit", at)
-                    // Only a call says it, which the file alone does not tell.
-                    .filter(|made| made.source != Source::Returned)
-                    .map(|made| made.class.to_string())
+                let (_, made) = scopes.variables("kit", at)?;
+                // Only a call says it, which the file alone does not tell.
+                if made.iter().any(|one| one.source == Source::Returned) {
+                    return None;
+                }
+                let classes: Vec<&str> = made.iter().map(|one| one.class).collect();
+                Some(classes.join(","))
             })
             .unwrap_or_else(|| "-".to_string())
     }
@@ -2427,8 +2523,7 @@ mod tests {
             "def kit():\n    pass\n",
             "class kit:\n    pass\n",
             "match x:\n    case kit:\n        pass\n",
-            "kit = other()\n",
-            "kit = None\n",
+            "kit = 1\n",
             "del kit\n",
             "def g():\n    global kit\n",
             "kit.run = other\n",
@@ -2443,7 +2538,6 @@ mod tests {
             "kit = Kit()\ndef f(kit):\n    @kit.run()\n",
             "kit = Kit()\nf = lambda kit: @kit.run()\n",
             "kit = Kit()\n[@kit.run() for kit in xs]\n",
-            "def f():\n    kit = Kit()\n    @kit.run()\n    kit = other()\n",
             "def f():\n    kit = Kit()\n    def g():\n        nonlocal kit\n    @kit.run()\n",
             "with Kit() as kit:\n    @kit.run()\n",
             "class A:\n    kit = Kit()\n    @kit.run()\n",
@@ -2453,6 +2547,58 @@ mod tests {
         ] {
             assert_eq!(held("a.py", content), "-", "{content}");
         }
+    }
+
+    #[test]
+    fn a_variable_of_python_with_several_bindings() {
+        for (content, expected) in [
+            ("kit = Kit()\nkit = Kit()\n@kit.run()\n", "Kit,Kit"),
+            // Which of them ran last is not asked.
+            ("kit = Kit()\nkit = other()\n@kit.run()\n", "Kit,other"),
+            (
+                "def f():\n    kit = Kit()\n    @kit.run()\n    kit = Other()\n",
+                "Kit,Other",
+            ),
+            (
+                "def f():\n    @kit.run()\nkit = Kit()\nkit = Other()\n",
+                "Kit,Other",
+            ),
+            // `None` says nothing.
+            ("kit = Kit()\nkit = None\n@kit.run()\n", "Kit"),
+            ("kit = None\nif x:\n    kit = Kit()\n@kit.run()\n", "Kit"),
+            // Only the inner name of a chain has the construction.
+            ("a = kit = Kit()\nkit = None\n@kit.run()\n", "Kit"),
+            ("kit = a = Kit()\nkit = Kit()\n@kit.run()\n", "-"),
+            // A written type is a binding with a class, also beside `= None`.
+            (
+                "def f(kit: Kit = None):\n    if kit is None:\n        kit = Other()\n    @kit.run()\n",
+                "Kit,Other",
+            ),
+            (
+                "kit: Kit = None\nif x:\n    kit = Other()\n@kit.run()\n",
+                "Kit,Other",
+            ),
+            // One of them stands before the call.
+            (
+                "def f():\n    kit = None\n    @kit.run()\n    kit = Kit()\n",
+                "-",
+            ),
+            ("kit = None\n@kit.run()\n", "-"),
+            ("kit = None\nkit = None\n@kit.run()\n", "-"),
+            ("kit = Kit()\nkit = 1\nkit = None\n@kit.run()\n", "-"),
+            ("def f(kit):\n    kit = Kit()\n    @kit.run()\n", "-"),
+            ("def f(kit: Kit, x=@kit.run()):\n    kit = Kit()\n", "-"),
+        ] {
+            assert_eq!(held("a.py", content), expected, "{content}");
+        }
+        let many = |count: usize| format!("{}@kit.run()\n", "kit = Kit()\n".repeat(count));
+        assert_eq!(held("a.py", &many(8)), ["Kit"; 8].join(","));
+        assert_eq!(held("a.py", &many(9)), "-");
+        // A script keeps one binding.
+        let twice = "var kit = new Kit();\nvar kit = new Kit();\n@kit.run();\n";
+        assert_eq!(held("a.ts", twice), "-");
+        let cleared = "let kit = new Kit();\nkit = null;\n@kit.run();\n";
+        assert_eq!(held("a.ts", cleared), "-");
     }
 
     #[test]

@@ -481,9 +481,7 @@ pub(super) fn python_function(walk: &mut Walk<'_>, node: Node, around: usize, in
                 or_type: None,
                 call: None,
             };
-            walk.objects
-                .variables
-                .insert((inside, text(name, content)), typed);
+            walk.objects.keep(inside, text(name, content), typed);
         }
     }
 }
@@ -588,9 +586,7 @@ pub(super) fn python_assignment(walk: &mut Walk<'_>, node: Node, scope: usize) {
     match called(value, content) {
         // A function by its name: the type says it when the call is of no class.
         Some((function, _)) if lowercase(function) => {
-            if let Some(made) = walk.objects.variables.get_mut(&(scope, name))
-                && made.at == at
-            {
+            if let Some(made) = walk.objects.kept(scope, name, at) {
                 made.or_type = Some((class, written.start_byte()));
             }
         }
@@ -599,9 +595,7 @@ pub(super) fn python_assignment(walk: &mut Walk<'_>, node: Node, scope: usize) {
             // `kit: Kit = client.create()` keeps its call for after the type.
             let call = walk
                 .objects
-                .variables
-                .get(&(scope, name))
-                .filter(|held| held.at == at)
+                .kept(scope, name, at)
                 .and_then(|held| held.call);
             let typed = Construction {
                 class,
@@ -612,7 +606,7 @@ pub(super) fn python_assignment(walk: &mut Walk<'_>, node: Node, scope: usize) {
                 or_type: None,
                 call,
             };
-            walk.objects.variables.insert((scope, name), typed);
+            walk.objects.keep(scope, name, typed);
         }
     }
 }
@@ -692,9 +686,7 @@ pub(super) fn script_parameters(walk: &mut Walk<'_>, node: Node, inside: usize) 
                 or_type: None,
                 call: None,
             };
-            walk.objects
-                .variables
-                .insert((inside, text(name, content)), typed);
+            walk.objects.keep(inside, text(name, content), typed);
         }
     }
 }
@@ -722,9 +714,7 @@ pub(super) fn script_variable(walk: &mut Walk<'_>, declarator: Node, scope: usiz
             or_type: None,
             call: None,
         };
-        walk.objects
-            .variables
-            .insert((scope, text(name, content)), typed);
+        walk.objects.keep(scope, text(name, content), typed);
     }
 }
 
@@ -1395,6 +1385,7 @@ impl<'c> Receivers<'c> {
             typed: false,
             otherwise: None,
             returned: None,
+            all: Vec::new(),
         })
     }
 }
@@ -1560,7 +1551,6 @@ mod tests {
         each("a.py", "Kit?", typed);
         let not = py(&[
             "def f(kit: Kit, x=~kit.run()):\n    pass\n",
-            "def f(kit: Kit):\n    kit = other()\n    ~kit.run()\n",
             "def f(kit: Kit):\n    def g(kit):\n        ~kit.run()\n",
             "def f(*kit: Kit):\n    ~kit.run()\n",
             "def f(kit: type[Kit]):\n    ~kit.run()\n",
@@ -1689,6 +1679,11 @@ mod tests {
         let Some(made) = made else {
             return String::new();
         };
+        // One of each binding (0905).
+        if !made.all.is_empty() {
+            let each: Vec<String> = made.all.iter().map(|one| tried(Some(one))).collect();
+            return each.join(" & ");
+        }
         let one = match made.returned.as_deref() {
             Some(returned) => {
                 let awaited = if returned.awaited { "await " } else { "" };
@@ -1758,13 +1753,47 @@ mod tests {
         for content in [
             "def f(make):\n    x = make()\n    ~x.run()",
             "def f():\n    make = other\n    x = make()\n    ~x.run()",
-            "x = make()\nx = other()\n~x.run()",
             "x = make()\nx.run = other\n~x.run()",
             "x = x.next()\n~x.run()",
             "def f():\n    x = x.next()\n    ~x.run()",
         ] {
             assert_eq!(says(content), "", "{content}");
         }
+    }
+
+    #[test]
+    fn a_variable_of_python_with_several_bindings_says_each_of_them() {
+        for (content, expected) in [
+            ("x = make()\nx = other()\n~x.run()", "make() & other()"),
+            (
+                "from kit import Kit\ndef f(x: Kit):\n    x = make()\n    ~x.run()",
+                "Kit? & make()",
+            ),
+            // One binding beside `None` is as one alone.
+            ("x = None\nx = make()\n~x.run()", "make()"),
+        ] {
+            assert_eq!(says(content), expected, "{content}");
+        }
+        let behind = "import lib\nkit = lib.Kit()\nkit = other()\n~kit.run()";
+        assert_eq!(made_of("a.py", behind).map(|made| made.all.len()), Some(2));
+        // `x.next` is asked of the binding itself.
+        let itself = "from kit import Kit\nx = Kit()\nx = x.next()\n~x.run()";
+        assert_eq!(says(itself), "");
+    }
+
+    /// Each name of the row is asked for each binding of the next one, twice.
+    #[test]
+    fn a_row_of_names_with_several_bindings_has_a_limit() {
+        let row = |last: usize| {
+            let mut content = "from kit import Kit\nx0 = Kit()\nx0 = Kit()\n".to_string();
+            for next in 1..=last {
+                let line = format!("x{next} = x{}.make()\n", next - 1);
+                content.push_str(&line.repeat(2));
+            }
+            format!("{content}~x{last}.run()")
+        };
+        assert_ne!(says(&row(2)), "");
+        assert_eq!(says(&row(3)), "");
     }
 
     #[test]
@@ -1813,7 +1842,6 @@ mod tests {
                 "import lib\nlib.Kit.run = x\nkit = lib.Kit()\n~kit.run()",
                 "import lib\nfrom lib import Kit\nKit.run = x\nkit = lib.Kit()\n~kit.run()",
                 "import lib\nkit = lib.Kit()\nkit.run = x\n~kit.run()",
-                "import lib\nkit = lib.Kit()\nkit = other()\n~kit.run()",
                 "import lib\nkit = await lib.Kit()\n~kit.run()",
                 "import lib\ndef f(lib, kit: lib.Kit):\n    ~kit.run()",
             ],
