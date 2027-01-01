@@ -621,11 +621,11 @@ class body and namespace, `Kit.prototype.run = other`, `(Kit.prototype as any).r
 does: the classes above `Kit` are not asked for it. `Kit.prototype = ..`,
 `Object.assign(Kit.prototype, ..)`, `Object.defineProperties(Kit.prototype, ..)` and a
 `Kit.prototype[key] = ..` with a name that the text does not give do so for every name. Which
-names these are is not known, so a call can still go to the only method of the name in the
-project. This
-holds for `new Kit().run()` in any file and for `this.run()` in the class. A `Kit.run` that the
-index has, as after `Kit.prototype.run = function () {}`, keeps its calls. Only the file that
-declares the class is read for this.
+names these are is not known, so `new Kit().run()` can still go to the only method of the name
+in the project. A name that is taken counts for `new Kit().run()` in any file and for
+`this.run()` in the class. A `Kit.run` that the index has, as after
+`Kit.prototype.run = function () {}`, keeps its calls. Only the file that declares the class is
+read for this.
 
 A constructor is not looked up this way, and neither are an `interface` that extends another one
 and `Kit.create()` of a script.
@@ -930,12 +930,12 @@ object of it are told, as the callers of a removed function are (0901): `Order()
 Order`). Their edges in the blast radius have evidence that starts with `target_removed:`. An
 index from before the edit has them linked to the class or its constructor, and a newer one
 has the name as written, which counts only when it says which class is meant. A class whose
-constructor went with it is told once, by the name of the class; `super(..)`,
-`Base.__init__(self)` and an object of a class below that had its constructor from it still name
-the constructor. So does everybody who makes an object of a moved class that has one, with an
-index from before the edit. A file that still has the name, from an import, a variable or a
-function of the same name, has removed no class for its users. A file can also be told with
-`Imports a name that is gone`.
+constructor went with it is told once, by the name of the class. With an index from before the
+edit, `super(..)`, `Base.__init__(self)` and an object of a class below that had its constructor
+from it name the constructor, and so does everybody who makes an object of a moved class that
+has one; a newer index can miss the first three. A file that still has the name, from an import,
+a variable or a function of the same name, has removed no class for its users. A file can also
+be told with `Imports a name that is gone`.
 
 A call on an expression in Python, such as `Value().size()` or `make().size()`, never goes to a
 plain function `size`, also when that is the only function of the name or an imported one.

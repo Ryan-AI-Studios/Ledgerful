@@ -36,13 +36,13 @@ What is linked and what is not: `docs/Call-Resolution.md`, "Constructors".
 In Python, TypeScript and JavaScript, when a change removes a class, or moves it to another changed file, `change-context`, `impact` and `scan --impact` now list the functions that still make an object of it: `Order()`, `models.Order()`, `new Order()`, `new m.Order()`. Before, only the files that import it by name were told.
 
 - A reason reads `make makes Order`. Where the class had a constructor, it read `make calls __init__` or `make calls constructor` with an index from before the edit.
-- The target of such an edge in the blast radius is the class, not its constructor.
-- The honesty note about these edges now says "a removed function or class".
+- The target of such an edge in the blast radius is the class, not its constructor. A moved class with a constructor keeps the constructor as target with an index from before the edit.
+- The honesty notes about these edges now say "a removed function or class".
 - No command has to be run.
 
 ### Names behind `export * as` and a namespace are linked (0900)
 
-In TypeScript and JavaScript, after `export * as util from "./util"`, `util.clean()` of a file that imports `util` now has the function `clean` as its target. `errors.make()` now has the function that the namespace `errors` exports as its target, in the same file or through an import. Before, they had none. A name that a file writes to the prototype of its class is no longer linked to a method of a class above it.
+In TypeScript and JavaScript, after `export * as util from "./util"`, `util.clean()` of a file that imports `util` now has the function `clean` as its target. `errors.make()` now has the function that the namespace `errors` exports as its target, in the same file or through an import. Before, they had none. A name that a file writes to the prototype of its class, or a field of that name, is no longer linked to a method of a class above it.
 
 - A changed function of such a module or namespace can name more callers.
 - After `Kit.prototype.run = other`, `new Kit().run()` and `this.run()` no longer go to the `run` of the base class.

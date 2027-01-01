@@ -2401,9 +2401,9 @@ Signature deltas and runtime usage deltas compare with the same version.
 - A deleted file gives `Public symbol removed: {name}`, or `Internal symbol
   removed: {name}`, for each such function and method it had, unless another
   changed file gained it.
-- A call that still names a removed function, private ones too, or that names
-  the old file of a moved one, is a hop-1 `blastRadius` edge. It is never `RESOLVED`, its `evidence` starts with
-  `target_removed:`, and `honestyNotes` says so. The removed function and its
+- A call that still names a removed function, private ones too, or makes an object of
+  a removed class (0901), or that names the old file of a moved one, is a hop-1 `blastRadius` edge. It is never `RESOLVED`, its `evidence` starts with
+  `target_removed:`, and `honestyNotes` says so. The removed function or class and its
   file are not added to `mustTouchSymbols` or `mustTouchFiles`. See
   [Call-Resolution](Call-Resolution.md).
 - **0875:** `Entry point changed|removed|added: {name}` and `Handler
