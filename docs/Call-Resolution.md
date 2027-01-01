@@ -915,8 +915,9 @@ Not linked:
   (`Outer.Inner()`), and a `declare class`;
 - a name that two classes of one file have, or that the file assigns again;
 - `new a.b.Kit()`, `new this.constructor()` and `new (f())()`;
-- in Python a class with a written `metaclass=`, a class whose `__new__` is a value that is
-  given the name (`__new__ = make`), and a name that only `from a import *` gives.
+- in Python a class with a written `metaclass=`, a class without an `__init__`
+  whose `__new__` is a value that is given the name (`__new__ = make`) or stands in an `if`,
+  a `try` or the like, and a name that only `from a import *` gives.
 
 Not linked to a constructor: in Python a class with a decorator other than `dataclass`,
 `dataclasses.dataclass`, `total_ordering`, `functools.total_ordering`, `final` or
@@ -926,9 +927,10 @@ counts); an enum, whose call looks a value up; and a class without a constructor
 several bases or a base written with a dot (`lib.Base`). Without a constructor of its own it
 can be [linked itself](#objects-of-a-class-without-a-constructor-0899). An enum is a class with
 a base whose name ends with `Enum`, such as `enum.Enum` or `StrEnum`, or is `Flag` or
-`IntFlag`, and a class below one in the same file; `super().__init__()` in it is linked as in any class. A
-`super().__init__()` with an imported base that has a decorator stays unlinked. A base
-`Base[T]` is `Base` (0823).
+`IntFlag`, and a class below one in the same file, unless the base has another decorator than
+those above (`@unique`) or a written metaclass. `super().__init__()` in an enum is linked as in
+any class. A `super().__init__()` with an imported base that has a decorator stays unlinked. A
+base `Base[T]` is `Base` (0823).
 
 A metaclass that a base class has is not seen, and neither is a constructor that returns
 another object. Outside the scope: JSX tags of class components, `Reflect.construct`, Java,

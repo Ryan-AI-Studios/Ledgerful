@@ -662,7 +662,9 @@ fn python_body(class: Node, content: &str) -> Option<(bool, MakesNew)> {
                 match name.map(|name| text(name, content)) {
                     Some("__init__") if direct => init = true,
                     Some("__init__") => return None,
-                    Some("__new__") => def = true,
+                    Some("__new__") if direct => def = true,
+                    // In an `if` the class has it or not.
+                    Some("__new__") => value = true,
                     _ => {}
                 }
             }
@@ -938,7 +940,7 @@ mod tests {
     fn a_python_class_says_which_constructor_a_call_of_it_runs() {
         let init = "    def __init__(self):\n        pass\n";
         let new = "    def __new__(cls):\n        pass\n";
-        let cases: [(String, &[(&str, &str)]); 13] = [
+        let cases: [(String, &[(&str, &str)]); 16] = [
             (format!("class A:\n{new}"), &[("A", "__new__")]),
             (format!("class A:\n{new}{init}"), &[("A", "")]),
             // A class below has no row: imported, it stays itself.
@@ -963,6 +965,18 @@ mod tests {
             ),
             // Which function a value is, is not read.
             ("class A:\n    __new__ = make\n".to_string(), &[]),
+            (
+                "class A:\n    if X:\n        def __new__(cls):\n            pass\n".to_string(),
+                &[],
+            ),
+            (
+                format!("class A:\n{init}    if X:\n        def __new__(cls):\n            pass\n"),
+                &[("A", "")],
+            ),
+            (
+                format!("@functools.total_ordering\n@typing.final\nclass A:\n{init}"),
+                &[("A", "__init__")],
+            ),
         ];
         for (content, expected) in cases {
             let expected: Vec<(String, String)> = expected
