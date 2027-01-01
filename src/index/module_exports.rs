@@ -51,6 +51,10 @@
 //! imported class and others as bases: Python can ask those before the classes
 //! above it.
 //!
+//! A row [`GIVEN_RETURN`] with `make` or `Kit.create` holds the class that the
+//! return type of this function or method of Python names, with `await` and a
+//! tab before it for an `async def` (0903), see [`returns`].
+//!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
 //! A row [`GIVEN_MEMBER`] with `X.name` says what `X.name = Y` of a script
@@ -69,6 +73,7 @@
 pub(crate) mod constructors;
 mod namespaces;
 pub(crate) mod offered;
+mod returns;
 
 use crate::index::bindings::FileBinding;
 use crate::index::call_facts::{loaded, pattern_names, string_of, taken_property, unwrapped};
@@ -89,6 +94,7 @@ pub(crate) const GIVEN_OBJECT: &str = "#obj:";
 pub(crate) const GIVEN_MEMBER: &str = "#member:";
 pub(crate) const GIVEN_ABOVE: &str = "#above:";
 pub(crate) const GIVEN_SEVERAL: &str = "#several:";
+pub(crate) const GIVEN_RETURN: &str = "#ret:";
 /// What a written type can take from a script beside its values (0847).
 pub(crate) const GIVEN_TYPE: &str = "#type:";
 /// The kind of these rows.
@@ -151,6 +157,13 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
             exported_types(root, content)
                 .into_iter()
                 .map(|(exported, line)| row(format!("{GIVEN_TYPE}{exported}"), line)),
+        );
+    }
+    if python {
+        rows.extend(
+            returns::python_returns(root, content)
+                .into_iter()
+                .map(|(name, line)| row(format!("{GIVEN_RETURN}{name}"), line)),
         );
     }
     rows.extend(

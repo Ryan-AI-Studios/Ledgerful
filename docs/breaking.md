@@ -18,6 +18,17 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### What a Python function returns is followed (0903)
+
+In Python, `coll = client.create_collection("a")` then `coll.add(..)` now has `Collection.add` as its target when `create_collection` is written `-> Collection`. Before, it had none. This holds for functions and methods of the project, also with `await`, `Self` and up to five calls in a row.
+
+- A changed method can name more callers. `riskReasons`, the blast radius and the chosen tests can grow.
+- No call that had a target has another one.
+- A decorator other than `property`, `cached_property`, `contextmanager` and `asynccontextmanager` is taken to keep the written return type.
+- The next `ledgerful index --incremental` reads the Python files again and builds the call graph anew. A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method called on what a function returns".
+
 ### More Python constructors are linked (0902)
 
 A call that makes an object of a Python class now reaches the constructor that Python runs in more cases. Before, most of these had no target.

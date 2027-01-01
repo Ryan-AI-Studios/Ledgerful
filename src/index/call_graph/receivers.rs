@@ -14,7 +14,7 @@ use crate::index::languages::python::{
 };
 use crate::index::languages::typescript::{ScriptClasses, select_ts_language};
 use crate::index::module_exports::{GIVEN_MEMBER, suppresses};
-use crate::index::resolve::{Family, Hidden, Made, ModuleRef, file_family};
+use crate::index::resolve::{Called, Family, Hidden, Made, ModuleRef, Returned, file_family};
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,12 @@ use std::path::Path;
 use tree_sitter::{Language, Node, Parser};
 
 mod fields;
+
+pub(crate) use fields::python_type;
+
+/// So many return types are followed behind one object (0903). It also ends
+/// `x = x.next()`, where the call is asked of the binding itself.
+const MAX_STEPS: usize = 5;
 
 /// What a binding gives its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +84,18 @@ enum Source {
     Typed,
     /// The written type of a parameter.
     Parameter,
+    /// A call that is no construction: only its return type says it (0903).
+    Returned,
+}
+
+/// A call of Python whose value a variable is given (0903).
+#[derive(Debug, Clone, Copy)]
+struct Call<'c> {
+    /// `make`, `lib.make`, `self.db.open` or `Kit().create`.
+    callee: &'c str,
+    /// Where the call starts and ends.
+    span: (usize, usize),
+    awaited: bool,
 }
 
 /// `name = Class(..)` of Python or `name = new Class(..)` of a script (0845),
@@ -95,6 +113,8 @@ struct Construction<'c> {
     /// The written type and where, for `name: Kit = make()` of Python, whose
     /// call can be that of a function.
     or_type: Option<(&'c str, usize)>,
+    /// The call that is the value, whose return type is asked last.
+    call: Option<Call<'c>>,
 }
 
 /// What a file says of the objects that it makes (0845).
@@ -374,27 +394,142 @@ impl<'c> Receivers<'c> {
         at: usize,
         method: &str,
     ) -> Option<Made> {
+        self.on_held(scopes, name, at, method, 0)
+    }
+
+    /// The same behind `steps` return types. A construction says the class
+    /// first, then the written type, then the return type of the call (0903).
+    fn on_held(
+        &self,
+        scopes: &Scopes<'c>,
+        name: &str,
+        at: usize,
+        method: &str,
+        steps: usize,
+    ) -> Option<Made> {
         let held = scopes.variable(name, at)?;
         if scopes.objects.patched.contains(&(name, method)) {
             return None;
         }
-        if held.source != Source::Made {
-            return self.on_type(scopes, held.class, held.made_at, method);
-        }
-        let made = scopes
-            .class_at(held.class, held.made_at)
-            .and_then(|found| self.method_on(scopes, held.class, found, held.made_at, method));
-        let Some((class, written)) = held.or_type else {
-            return made;
-        };
-        let typed = self.on_type(scopes, class, written, method);
-        match made {
-            Some(mut made) => {
-                made.otherwise = typed.map(Box::new);
-                Some(made)
+        let said = match held.source {
+            Source::Made => {
+                let made = scopes.class_at(held.class, held.made_at).and_then(|found| {
+                    self.method_on(scopes, held.class, found, held.made_at, method)
+                });
+                let typed = held
+                    .or_type
+                    .and_then(|(class, written)| self.on_type(scopes, class, written, method));
+                or_else(made, typed)
             }
-            None => typed,
+            Source::Typed | Source::Parameter => {
+                self.on_type(scopes, held.class, held.made_at, method)
+            }
+            Source::Returned => None,
+        };
+        let returned = held
+            .call
+            .and_then(|call| self.on_returned(scopes, call, method, steps));
+        or_else(said, returned)
+    }
+
+    /// The call of `method` on what `call` returns (0903): how the calling file
+    /// names the function. Its return type is read where it is declared.
+    fn on_returned(
+        &self,
+        scopes: &Scopes<'c>,
+        call: Call<'c>,
+        method: &str,
+        steps: usize,
+    ) -> Option<Made> {
+        if steps >= MAX_STEPS {
+            return None;
         }
+        let at = call.span.0;
+        let (path, name) = match call.callee.rsplit_once('.') {
+            Some((path, name)) => (Some(path), name),
+            None => (None, call.callee),
+        };
+        let function = match path {
+            None => scopes.function_at(name, at).map(|from| (from, false)),
+            // `lib.make()` of a module.
+            Some(path) => {
+                let patched = scopes.objects.patched.contains(&(path, name));
+                let from = scopes.find(path, at);
+                (!patched && !from.is_empty()).then_some((from, true))
+            }
+        }
+        .map(|(from, through)| Called {
+            name: name.to_string(),
+            from,
+            through,
+        });
+        let on = |asked: &str| {
+            let path = path?;
+            self.on_receiver(scopes, call, path, asked, steps + 1)
+                .map(Box::new)
+        };
+        let by_method = on(name);
+        if function.is_none() && by_method.is_none() {
+            return None;
+        }
+        // `Self` is the class of the object that the call is made on.
+        let object = by_method.as_ref().and_then(|_| on(method));
+        let mut replaced: Vec<String> = scopes
+            .objects
+            .patched
+            .iter()
+            .filter(|(_, patched)| *patched == method)
+            .map(|(object, _)| object.to_string())
+            .collect();
+        replaced.sort_unstable();
+        Some(Made {
+            method: method.to_string(),
+            own: None,
+            above: None,
+            from: Vec::new(),
+            within: None,
+            on_class: false,
+            only: false,
+            typed: false,
+            otherwise: None,
+            returned: Some(Box::new(Returned {
+                awaited: call.awaited,
+                function,
+                method: by_method,
+                object,
+                replaced,
+            })),
+        })
+    }
+
+    /// The object or class `path` in front of `call`, asked for `method`.
+    fn on_receiver(
+        &self,
+        scopes: &Scopes<'c>,
+        call: Call<'c>,
+        path: &str,
+        method: &str,
+        steps: usize,
+    ) -> Option<Made> {
+        let at = call.span.0;
+        // `Kit().create()`.
+        if let Some(&(class, made_at)) = scopes.objects.calls.get(&call.span) {
+            let found = scopes.class_at(class, made_at)?;
+            return self.method_on(scopes, class, found, made_at, method);
+        }
+        if let Some(field) = path.strip_prefix("self.").filter(|f| !f.contains('.')) {
+            return self.on_self_field(scopes, at, field, method);
+        }
+        if !path.contains('.') {
+            if scopes.variable(path, at).is_some() {
+                return self.on_held(scopes, path, at, method, steps);
+            }
+            // `self.create()` and `cls.create()` of a method.
+            if let Some(made) = self.on_own(scopes, at, path, method) {
+                return Some(made);
+            }
+        }
+        self.on_class(scopes, call.callee, at, method)
     }
 
     /// The call of `method` on the class `class` or an object of it, of which
@@ -426,6 +561,7 @@ impl<'c> Receivers<'c> {
             only: false,
             typed: false,
             otherwise: None,
+            returned: None,
         };
         if let Some(declared_at) = declared_at {
             self.above(&mut made, scopes, class, (declared_at, made_at))?;
@@ -684,6 +820,35 @@ impl<'c> Scopes<'c> {
         None
     }
 
+    /// Where the function `name` that is called at `at` can come from (0903):
+    /// the imports of it, or none for a function of the file or of a star
+    /// import. `None` when a parameter or a local has the name.
+    fn function_at(&self, name: &str, at: usize) -> Option<Vec<ModuleRef>> {
+        if self.objects.dropped.contains(name) {
+            return None;
+        }
+        let first = self.innermost(at);
+        let mut open = first;
+        let mut in_function = false;
+        while let Some(i) = open {
+            let scope = &self.scopes[i];
+            let around = scope.kind == Kind::Class && first != Some(i);
+            if around && !in_function && scope.names.contains_key(name) {
+                return None;
+            }
+            if !around && let Some(bound) = scope.names.get(name) {
+                if !bound.modules.is_empty() {
+                    let from = self.find(name, at);
+                    return (!from.is_empty()).then_some(from);
+                }
+                return (i == 0).then(Vec::new);
+            }
+            in_function |= scope.runs_later(at);
+            open = scope.parent;
+        }
+        Some(Vec::new())
+    }
+
     /// What the class `name` is at `at`: where it is declared when the file
     /// declares it, else the imports that it can be (0845). `None` for anything
     /// else.
@@ -855,6 +1020,48 @@ impl<'c> Scopes<'c> {
             .map(|imported| imported.of.clone())
             .collect()
     }
+}
+
+/// What to try first, and after it.
+fn or_else(first: Option<Made>, then: Option<Made>) -> Option<Made> {
+    let Some(mut first) = first else {
+        return then;
+    };
+    let rest = first.otherwise.take().map(|next| *next);
+    first.otherwise = or_else(rest, then).map(Box::new);
+    Some(first)
+}
+
+/// The call that the value of an assignment of Python is, also with `await`
+/// (0903). Its callee is made of names only, or it is `Kit().create`.
+fn call_of<'c>(mut value: Node, content: &'c str) -> Option<Call<'c>> {
+    let mut awaited = false;
+    while matches!(value.kind(), "parenthesized_expression" | "await") {
+        awaited |= value.kind() == "await";
+        value = *parts(value).first()?;
+    }
+    if value.kind() != "call" {
+        return None;
+    }
+    let function = value.child_by_field_name("function")?;
+    let callee = text(function, content);
+    let names = callee
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    let constructed = function.kind() == "attribute"
+        && function
+            .child_by_field_name("object")
+            .is_some_and(|object| {
+                object.kind() == "call"
+                    && object
+                        .child_by_field_name("function")
+                        .is_some_and(|class| class.kind() == "identifier")
+            });
+    ((names && callee != "super") || constructed).then_some(Call {
+        callee,
+        span: (value.start_byte(), value.end_byte()),
+        awaited,
+    })
 }
 
 fn text<'c>(node: Node, content: &'c str) -> &'c str {
@@ -1319,25 +1526,35 @@ fn assignment_python(walk: &mut Walk<'_>, node: Node, scope: usize, always: bool
         };
         walk.bind(scope, name, to, node.start_byte());
     }
-    // `kit = Kit(..)` and `kit: Kit = Kit(..)` (0845).
-    if left.kind() == "identifier"
-        && node.child_by_field_name("right") == Some(value)
-        && value.kind() == "call"
-        && let Some(class) = value.child_by_field_name("function")
-        && class.kind() == "identifier"
-    {
-        let made = Construction {
-            class: text(class, content),
-            at: node.start_byte(),
-            made_at: value.start_byte(),
-            after: 0,
-            source: Source::Made,
-            or_type: None,
-        };
-        walk.objects
-            .variables
-            .insert((scope, text(left, content)), made);
+    // `kit = Kit(..)` and `kit: Kit = Kit(..)` (0845), and `kit = make()` or
+    // `kit = await client.create()` (0903).
+    if left.kind() != "identifier" || node.child_by_field_name("right") != Some(value) {
+        return;
     }
+    let call = call_of(value, content);
+    let class = (value.kind() == "call")
+        .then(|| value.child_by_field_name("function"))
+        .flatten()
+        .filter(|class| class.kind() == "identifier");
+    if class.is_none() && call.is_none() {
+        return;
+    }
+    let made = Construction {
+        class: class.map_or("", |class| text(class, content)),
+        at: node.start_byte(),
+        made_at: value.start_byte(),
+        after: 0,
+        source: if class.is_some() {
+            Source::Made
+        } else {
+            Source::Returned
+        },
+        or_type: None,
+        call,
+    };
+    walk.objects
+        .variables
+        .insert((scope, text(left, content)), made);
 }
 
 /// `Class(..).name(..)`, also with the object in brackets (0845).
@@ -1594,6 +1811,7 @@ fn declaration_script(walk: &mut Walk<'_>, node: Node, scope: usize) {
                         after: 0,
                         source: Source::Made,
                         or_type: None,
+                        call: None,
                     };
                     walk.objects
                         .variables
@@ -2126,6 +2344,8 @@ mod tests {
                 }
                 scopes
                     .variable("kit", at)
+                    // Only a call says it, which the file alone does not tell.
+                    .filter(|made| made.source != Source::Returned)
                     .map(|made| made.class.to_string())
             })
             .unwrap_or_else(|| "-".to_string())

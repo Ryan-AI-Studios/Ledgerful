@@ -221,7 +221,7 @@ fn unquoted(written: &str) -> &str {
 /// `None | Kit` and `Optional[Kit]`, as a whole or the name in it also as a
 /// string, each also with arguments, `Repo[User]` (0898). Nothing for any other
 /// form.
-fn python_type(written: &str) -> Option<&str> {
+pub(crate) fn python_type(written: &str) -> Option<&str> {
     let written = unquoted(written);
     let optional = written.strip_prefix("typing.").unwrap_or(written);
     if let Some(inner) = optional
@@ -451,6 +451,7 @@ pub(super) fn python_function(walk: &mut Walk<'_>, node: Node, around: usize, in
                 after: body,
                 source: Source::Parameter,
                 or_type: None,
+                call: None,
             };
             walk.objects
                 .variables
@@ -567,6 +568,13 @@ pub(super) fn python_assignment(walk: &mut Walk<'_>, node: Node, scope: usize) {
         }
         Some(_) => {}
         None => {
+            // `kit: Kit = client.create()` keeps its call for after the type.
+            let call = walk
+                .objects
+                .variables
+                .get(&(scope, name))
+                .filter(|held| held.at == at)
+                .and_then(|held| held.call);
             let typed = Construction {
                 class,
                 at,
@@ -574,6 +582,7 @@ pub(super) fn python_assignment(walk: &mut Walk<'_>, node: Node, scope: usize) {
                 after: 0,
                 source: Source::Typed,
                 or_type: None,
+                call,
             };
             walk.objects.variables.insert((scope, name), typed);
         }
@@ -653,6 +662,7 @@ pub(super) fn script_parameters(walk: &mut Walk<'_>, node: Node, inside: usize) 
                 after: parameter.end_byte(),
                 source: Source::Parameter,
                 or_type: None,
+                call: None,
             };
             walk.objects
                 .variables
@@ -682,6 +692,7 @@ pub(super) fn script_variable(walk: &mut Walk<'_>, declarator: Node, scope: usiz
             after: 0,
             source: Source::Typed,
             or_type: None,
+            call: None,
         };
         walk.objects
             .variables
@@ -1128,6 +1139,25 @@ impl<'c> Receivers<'c> {
         self.on_field(scopes, scopes.scopes[class].start, field, method)
     }
 
+    /// The call of `method` on the own object or class `name` of the method
+    /// around `at`, as `self.create()` (0903). Only for a class of the module.
+    pub(super) fn on_own(
+        &self,
+        scopes: &Scopes<'c>,
+        at: usize,
+        name: &str,
+        method: &str,
+    ) -> Option<Made> {
+        let (class, _) = scopes.object_of(scopes.innermost(at)?, name, at)?;
+        let class = &scopes.scopes[class];
+        if class.parent != Some(0) || scopes.objects.patched.contains(&(name, method)) {
+            return None;
+        }
+        let start = class.start;
+        let body = scopes.objects.classes.get(&start)?;
+        self.method_on(scopes, body.name, (Some(start), Vec::new()), at, method)
+    }
+
     /// The class of the field, from the class or else from the first class above
     /// it in the file that binds it.
     fn held(&self, scopes: &Scopes<'c>, class: usize, field: &str) -> Option<Held<'c>> {
@@ -1321,6 +1351,7 @@ impl<'c> Receivers<'c> {
             only: false,
             typed: false,
             otherwise: None,
+            returned: None,
         })
     }
 }
@@ -1329,9 +1360,8 @@ impl<'c> Receivers<'c> {
 mod tests {
     use super::*;
 
-    /// The class that the call marked by `~` is made on, as `Kit`, with `?`
-    /// when it is from a written type; `-` for none.
-    fn class_of(file: &str, content: &str) -> String {
+    /// What the file says of the call marked by `~`.
+    fn made_of(file: &str, content: &str) -> Option<Made> {
         let at = content.find('~').expect("a place");
         let content = content.replacen('~', "", 1);
         let start = &content[at..];
@@ -1359,8 +1389,15 @@ mod tests {
             args: None,
             at: Some(at),
         };
-        let receivers = Receivers::new(file, &content);
-        match receivers.made(&call, |_| true) {
+        Receivers::new(file, &content).made(&call, |_| true)
+    }
+
+    /// The class that the call marked by `~` is made on, as `Kit`, with `?`
+    /// when it is from a written type; `-` for none.
+    fn class_of(file: &str, content: &str) -> String {
+        match made_of(file, content) {
+            // Only a return type can say it (0903).
+            Some(made) if made.returned.is_some() => "-".to_string(),
             Some(made) => {
                 let class = made
                     .own
@@ -1600,6 +1637,89 @@ mod tests {
                 "import pkg.kit\npkg.kit = other\n~pkg.kit.Kit.create()",
             ],
         );
+    }
+
+    /// What is tried for the call marked by `~`, one after the other: a class,
+    /// with `?` for a written type, `make()` for what a function returns and
+    /// `[Kit].make()` for what a method on `Kit` returns, with `await`.
+    fn tried(made: Option<&Made>) -> String {
+        let Some(made) = made else {
+            return String::new();
+        };
+        let one = match made.returned.as_deref() {
+            Some(returned) => {
+                let awaited = if returned.awaited { "await " } else { "" };
+                let of = match (&returned.method, &returned.function) {
+                    (Some(call), _) => format!("[{}].{}", tried(Some(call)), call.method),
+                    (None, Some(function)) => function.name.clone(),
+                    (None, None) => String::new(),
+                };
+                format!("{awaited}{of}()")
+            }
+            None => {
+                let class = made.own.clone().or_else(|| made.within.clone());
+                let class = class
+                    .or_else(|| made.from.first().and_then(|of| of.member.clone()))
+                    .unwrap_or_default();
+                let typed = if made.typed { "?" } else { "" };
+                format!("{class}{typed}")
+            }
+        };
+        match made.otherwise.as_deref() {
+            Some(next) => format!("{one}, {}", tried(Some(next))),
+            None => one,
+        }
+    }
+
+    fn says(content: &str) -> String {
+        tried(made_of("a.py", content).as_ref())
+    }
+
+    #[test]
+    fn a_variable_that_a_call_gives_its_value() {
+        for (content, expected) in [
+            ("x = make()\n~x.run()", "make()"),
+            ("x = await make()\n~x.run()", "await make()"),
+            ("from lib import make\nx = make()\n~x.run()", "make, make()"),
+            // A method of `lib` is the second reading, after that of a module.
+            ("import lib\nx = lib.make()\n~x.run()", "[].make()"),
+            (
+                "def make():\n    pass\nx = make()\n~x.run()",
+                "make, make()",
+            ),
+            (
+                "from kit import Kit\nx = Kit.load()\n~x.run()",
+                "[Kit].load()",
+            ),
+            (
+                "from kit import Kit\nk = Kit()\nx = k.make()\n~x.run()",
+                "[Kit, Kit()].make()",
+            ),
+            (
+                "from kit import Kit\nx: Kit = make()\n~x.run()",
+                "Kit?, make()",
+            ),
+            (
+                "from kit import Kit\ndef f(k: Kit):\n    x = k.make()\n    ~x.run()",
+                "[Kit?].make()",
+            ),
+            (
+                "class A:\n    def f(self):\n        x = self.make()\n        ~x.run()",
+                "[A].make()",
+            ),
+        ] {
+            assert_eq!(says(content), expected, "{content}");
+        }
+        for content in [
+            "def f(make):\n    x = make()\n    ~x.run()",
+            "def f():\n    make = other\n    x = make()\n    ~x.run()",
+            "x = make()\nx = other()\n~x.run()",
+            "x = make()\nx.run = other\n~x.run()",
+            "x = x.next()\n~x.run()",
+            "def f():\n    x = x.next()\n    ~x.run()",
+        ] {
+            assert_eq!(says(content), "", "{content}");
+        }
     }
 
     #[test]

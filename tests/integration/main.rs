@@ -115,6 +115,7 @@ mod cli_release;
 mod cli_removed_callers;
 mod cli_removed_classes;
 mod cli_reset;
+mod cli_returned_objects;
 mod cli_review_symbols;
 mod cli_route_mounts;
 mod cli_routes_of_each_file;
