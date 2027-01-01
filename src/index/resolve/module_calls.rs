@@ -17,7 +17,7 @@ use crate::index::call_graph::{
 };
 use crate::index::module_exports::{
     CTOR_OF_ENUM, GIVEN, GIVEN_ABOVE, GIVEN_CTOR, GIVEN_ITSELF, GIVEN_MADE, GIVEN_MEMBER,
-    GIVEN_NAME, GIVEN_OBJECT, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
+    GIVEN_NAME, GIVEN_OBJECT, GIVEN_RETURN, GIVEN_SEVERAL, GIVEN_STAR, GIVEN_TYPE,
 };
 use std::collections::HashSet;
 
@@ -61,6 +61,35 @@ pub struct Made {
     /// What to try when this gives no method: the written type behind the call
     /// of a function (0847).
     pub(crate) otherwise: Option<Box<Made>>,
+    /// The class is what a call returns (0903). `own`, `from` and `above` are
+    /// empty then.
+    pub(crate) returned: Option<Box<Returned>>,
+}
+
+/// A call of Python, of whose return type a method is asked (0903).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Returned {
+    /// An `async def` gives its type only with `await`.
+    pub(crate) awaited: bool,
+    /// The function by its name, also behind a module.
+    pub(crate) function: Option<Called>,
+    /// Else the call of a method on an object or a class.
+    pub(crate) method: Option<Box<Made>>,
+    /// That object asked for the method of the outer call, for `Self`.
+    pub(crate) object: Option<Box<Made>>,
+    /// The names whose method of the outer call the file gives another value.
+    pub(crate) replaced: Vec<String>,
+}
+
+/// A function as the calling file names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Called {
+    pub(crate) name: String,
+    /// The imports of the name, or of the module in front of it. Empty for a
+    /// function of the file or of a star import.
+    pub(crate) from: Vec<ModuleRef>,
+    /// `from` are modules, as `lib` of `lib.make()`.
+    pub(crate) through: bool,
 }
 
 /// What a module says of a name.
@@ -239,6 +268,32 @@ impl<'a> Search<'_, 'a> {
             (own, taken) if !self.python => own.and(taken),
             (own, _) => own,
         }
+    }
+
+    /// The function that the calling file names as `called` says (0903).
+    fn function(&mut self, called: &Called) -> Answer<'a> {
+        let caller = self.input.caller_file_id;
+        if called.from.is_empty() {
+            return self.name(caller, &called.name, 0);
+        }
+        let mut answer = Answer::Nothing;
+        for of in &called.from {
+            self.asked.clear();
+            let found = if called.through {
+                self.module(caller, of, 0)
+                    .map(|file| (file, called.name.as_str()))
+            } else {
+                // A module as a whole is no function.
+                of.member
+                    .as_deref()
+                    .and_then(|member| Some((self.file_of(caller, &of.module)?, member)))
+            };
+            if let Some((file, name)) = found {
+                self.asked.clear();
+                answer = answer.and(self.name(file, name, 0));
+            }
+        }
+        answer
     }
 
     /// The function `name` behind the star imports of `file_id`.
@@ -564,16 +619,105 @@ impl<'a> Search<'_, 'a> {
 /// that the call names (0850): that of the class itself, or of one above it
 /// (0898). `None` unless that is one sure method.
 pub(crate) fn resolve_made(input: &ResolveInput<'_>) -> Option<ResolveResult> {
-    let mut made = input.reach?.made?;
+    target_of(input, input.reach?.made?).map(resolved)
+}
+
+/// The method that `made`, or else what it tries after it, surely means.
+fn target_of<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveCandidate> {
+    let mut made = made;
     loop {
-        if let Some(found) = resolve_one(input, made) {
-            return Some(found);
+        let found = match made.returned.as_deref() {
+            Some(returned) => resolve_returned(input, &made.method, returned),
+            None => resolve_one(input, made),
+        };
+        if found.is_some() {
+            return found;
         }
         made = made.otherwise.as_deref()?;
     }
 }
 
-fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
+/// The method `method` of the class that the return type of a call names
+/// (0903). The type means what it means in the file of the function.
+fn resolve_returned<'a>(
+    input: &ResolveInput<'a>,
+    method: &str,
+    returned: &Returned,
+) -> Option<&'a ResolveCandidate> {
+    if input.family(input.caller_file_id)? != Family::Python {
+        return None;
+    }
+    // A search keeps what it has asked and climbed, so each step has its own.
+    let search = || {
+        Some(Search {
+            input,
+            imports: input.imports?,
+            python: true,
+            asked: HashSet::new(),
+            settled: false,
+            lacks: false,
+            held: false,
+            constructs: false,
+            itself: true,
+            called: false,
+            written: false,
+            object: false,
+            member: None,
+            climbs: 0,
+        })
+    };
+    // A call through a module comes before a method, as for a direct call.
+    let mut function = match returned.function.as_ref() {
+        Some(called) => search()?.function(called),
+        None => Answer::Nothing,
+    };
+    if matches!(function, Answer::Nothing)
+        && let Some(call) = returned.method.as_deref()
+        && let Some(found) = target_of(input, call)
+    {
+        function = Answer::One(found);
+    }
+    let Answer::One(function) = function else {
+        return None;
+    };
+    let key = if function.qualified_name.is_empty() {
+        &function.symbol_name
+    } else {
+        &function.qualified_name
+    };
+    let mut search = search()?;
+    let line = search.row(function.file_id, &format!("{GIVEN_RETURN}{key}"))?;
+    let (awaited, class) = match line.strip_prefix("await\t") {
+        Some(class) => (true, class),
+        None => (false, line),
+    };
+    if awaited != returned.awaited {
+        return None;
+    }
+    // Asked of the class that the call is made on, not of the one that
+    // declares the function.
+    if class == "Self" {
+        return target_of(input, returned.object.as_deref()?);
+    }
+    search.written = true;
+    search.object = true;
+    search.climbs = MAX_ABOVE;
+    let Answer::One(target) = search.method_given(function.file_id, class, method, 0) else {
+        return None;
+    };
+    let owner = target
+        .qualified_name
+        .rsplit_once('.')
+        .map(|(owner, _)| owner);
+    let replaced = returned
+        .replaced
+        .iter()
+        .any(|name| name == class || Some(name.as_str()) == owner);
+    (!replaced).then_some(target)
+}
+
+/// The method of a class that the calling file says.
+fn resolve_one<'a>(input: &ResolveInput<'a>, made: &Made) -> Option<&'a ResolveCandidate> {
     let python = match input.family(input.caller_file_id)? {
         Family::Python => true,
         Family::Script => false,
@@ -623,7 +767,7 @@ fn resolve_one(input: &ResolveInput<'_>, made: &Made) -> Option<ResolveResult> {
         }
     }
     match answer {
-        Answer::One(target) => Some(resolved(target)),
+        Answer::One(target) => Some(target),
         _ => None,
     }
 }

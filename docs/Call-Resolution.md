@@ -422,10 +422,11 @@ by them:
   `final` or `typing.final`, itself or on the base in the file that has the method; a class
   that closes `self.name()` as a whole, as with `__getattribute__`
   ([below](#selfname-clsname-and-supername-in-python-0823));
-- a `Kit` that is a parameter or a local, in Python a `Kit` that is a function, or a Python
-  class whose name the module binds again;
-- `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and factories, unless the variable
-  [has a written type](#a-method-called-on-a-field-or-a-typed-name-0847);
+- a `Kit` that is a parameter or a local, or a Python class whose name the module binds again;
+- `kit = lib.Kit()`, `new ns.Kit()`, `await new Kit()`, and in TypeScript and JavaScript
+  factories, unless the variable
+  [has a written type](#a-method-called-on-a-field-or-a-typed-name-0847). In Python a
+  function gives its class by [its return type](#a-method-called-on-what-a-function-returns-in-python-0903);
 - a method that is handed over, `list.map(kit.run)` or `Thread(target=kit.run)`: it is not a
   use, as `new Kit().run` is none.
 
@@ -528,7 +529,9 @@ or left them `AMBIGUOUS`. Without a sure class and method a call keeps what it h
 forms that is the answer by the name, which can be a link to the only method of the name, and
 a call with its object is never linked in that way.
 
-Not linked: `self.a.b.c()`, the result of a function that has a return type, a field of another
+Not linked: `self.a.b.c()`, a field that is given what a function returns (`self.db = make()`;
+a Python variable is [linked](#a-method-called-on-what-a-function-returns-in-python-0903)),
+in TypeScript and JavaScript the result of a function, a field of another
 object (`app.db.fetch()`), a method that is handed over, `getattr`, a field that is bound only
 from outside the class, and a method that the file assigns on a field (`self.db.fetch = ..`). Not seen:
 `setattr`, `Object.assign`, and a field that is set through another name of `this` or `self`.
@@ -589,6 +592,54 @@ names that the class does not have, and those are not linked.
 
 `index` and `index --incremental` build the call graph anew; `watch` does not read the callers
 again. Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A method called on what a function returns, in Python (0903)
+
+`coll = client.create_collection("a")` then `coll.add(..)` is a call of `Collection.add` when
+`create_collection` is written `-> Collection`.
+
+**The call.** The variable is bound as [for a construction](#a-method-called-on-a-variable-0845),
+to `f(..)` or `await f(..)`, and `f` is surely one function or method of the project:
+
+- a function of the file or an imported one: `make()`, `lib.make()`;
+- a method on an object whose class is known: `client.create()` after `client = Client()` or
+  with a parameter `client: Client`, `Client().create()`, `self.db.open()`, and `self.create()`
+  or `cls.create()` in a method;
+- a method on a class: `Kit.load()`.
+
+The object can itself come from such a call, up to five steps in a row.
+
+**The type** is the written return type of `f`, in the forms of
+[a written type](#a-method-called-on-a-field-or-a-typed-name-0847): a plain name, in quotes or
+not, `| None`, `Optional[..]` and `Kit[T]`. It means what it means in the file of `f`: a class
+that this file declares or imports, also under `if TYPE_CHECKING:`. `Self` (also `typing.Self`)
+is the class of the object or class that the method was called on, so `Below.load()` of an
+inherited `load` gives `Below`.
+
+An `async def` gives its type only with `await`, and a plain `def` only without.
+
+**The order.** A construction `Kit()` says the class first, then the written type of the
+variable, then the return type. A call that had a target before keeps it.
+
+**In doubt nothing is linked:**
+
+- the file of `f` declares it twice, also with `@overload`, or gives the name another value
+  (`make = wrap(make)`), or `f` is nested in a function or in a nested class;
+- `f` is a generator, or has a decorator `property`, `cached_property`, `contextmanager` or
+  `asynccontextmanager`, also with a module in front. **Limit:** every other decorator is taken
+  to keep what is written;
+- the return type is a type parameter or a `TypeVar`, a name that the class body of the method
+  declares, a qualified name such as `models.Kit`, or any other form;
+- `f` is a parameter or a local at the call, or the variable is bound in a way that the rules
+  of [a variable](#a-method-called-on-a-variable-0845) take as unsure;
+- the calling file assigns the method on the variable (`coll.add = ..`) or on the name of
+  the class.
+
+Not linked: `with f() as x`, `f().run()` in one expression, a loop over what a function returns,
+a field (`self.db = make()`), a function without a return type, and TypeScript and JavaScript.
+
+`ledgerful index --incremental` reads the script and Python files of an older index once more.
+Run `ledgerful index --analyze-graph` to rebuild the call graph.
 
 ### A method from a class above an imported one (0898)
 
@@ -1918,9 +1969,10 @@ The following remain out of reach of a name+path heuristic:
 - Dynamic / reflective dispatch
 - Trait / interface dispatch that needs type inference on the receiver
 - The class of a receiver beyond [its construction](#a-method-called-on-a-variable-0845),
-  [a class that Python code names](#a-method-called-on-a-class-in-python-0850)
-  and [the written type of a field or name](#a-method-called-on-a-field-or-a-typed-name-0847):
-  no inferred types, no return types and no factories
+  [a class that Python code names](#a-method-called-on-a-class-in-python-0850),
+  [the written type of a field or name](#a-method-called-on-a-field-or-a-typed-name-0847)
+  and [the return type of a Python function](#a-method-called-on-what-a-function-returns-in-python-0903):
+  no inferred types
 - Multi-package root mapping for names of several parts (Cargo workspace
   members), nested `go.mod`, `tsconfig` paths / legacy `baseUrl` — 0092 Part 2,
   declined without a fixture
