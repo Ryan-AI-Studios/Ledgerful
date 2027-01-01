@@ -201,10 +201,15 @@ fn a_python_call_through_a_module_is_linked__slow() {
             "uses pkg/lib.py:work",
         ]
     );
-    // The class has no `__init__`, so the calls go to the class itself (0899).
+    // The class has no `__init__`, so the calls go to the class itself (0899),
+    // and the method on the object is that of the class behind the module (0904).
     assert_eq!(
         links(&root, "neg.py"),
-        ["n6 -> pkg/lib.py:K", "n8 -> pkg/lib.py:K"]
+        [
+            "n6 -> pkg/lib.py:K",
+            "n8 -> pkg/lib.py:K",
+            "n8 -> pkg/lib.py:meth"
+        ]
     );
     assert_eq!(links(&root, "app/main.py"), Vec::<String>::new());
 
