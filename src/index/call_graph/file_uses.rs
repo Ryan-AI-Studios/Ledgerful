@@ -165,7 +165,7 @@ fn resolve_use(call: &CallEdge, input: ResolveInput<'_>) -> ResolveResult {
             .or_else(|| resolve_loaded(&input, &call.evidence))
             .or_else(|| {
                 let owner = constructed(&call.evidence)?;
-                resolve_module_call(&input).or_else(|| resolve_constructed(&input, owner))
+                resolve_module_call(&input, true).or_else(|| resolve_constructed(&input, owner))
             })
             .unwrap_or_else(|| unlinked_call(name));
     }

@@ -24,6 +24,7 @@ mod cli_attribute_functions;
 mod cli_audit;
 #[cfg(feature = "web")]
 mod cli_axum_mounts;
+mod cli_base_methods;
 mod cli_baseline;
 mod cli_before_init;
 mod cli_binary;

@@ -423,6 +423,7 @@ impl<'c> Receivers<'c> {
             from,
             within: None,
             on_class: false,
+            only: false,
             typed: false,
             otherwise: None,
         };
@@ -483,6 +484,8 @@ impl<'c> Receivers<'c> {
             Some(ThisMark::Base(base)) => {
                 found = true;
                 made.from = if scopes.python {
+                    let classes = self.python_classes.get().and_then(Option::as_ref);
+                    made.only = classes.is_some_and(|classes| classes.is_beside_others(base));
                     scopes.find_top(base)
                 } else {
                     scopes.find(base, made_at)

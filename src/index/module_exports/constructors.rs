@@ -167,8 +167,55 @@ impl<'c> PythonClasses<'c> {
     }
 }
 
-/// The names of the bases of a `class_definition` without `object`, `Base` for
-/// `Base[T]`, and whether it names a metaclass.
+/// Whether the base `name` of a class of Python gives it no method that code
+/// calls: `object`, and `ABC`, `Generic` and `Protocol` when the file imports
+/// them from Python itself (0898). A project can have its own `Protocol`.
+fn gives_no_method(name: &str, content: &str) -> bool {
+    match name {
+        "object"
+        | "abc.ABC"
+        | "typing.Generic"
+        | "typing.Protocol"
+        | "typing_extensions.Generic"
+        | "typing_extensions.Protocol" => true,
+        "ABC" => only_from(content, name, &["abc"]),
+        "Generic" | "Protocol" => only_from(content, name, &["typing", "typing_extensions"]),
+        _ => false,
+    }
+}
+
+/// Whether the file has `from .. import name`, and only of one of `modules`. An
+/// import under this name as `Other as name` is another one.
+fn only_from(content: &str, name: &str, modules: &[&str]) -> bool {
+    let mut found = false;
+    for (at, _) in content.match_indices("from ") {
+        let Some((module, rest)) = content[at + 5..].split_once(" import ") else {
+            break;
+        };
+        if module.contains('\n') {
+            continue;
+        }
+        let names = match rest.trim_start().strip_prefix('(') {
+            Some(list) => list.split(')').next(),
+            None => rest.lines().next(),
+        };
+        for taken in names.unwrap_or_default().split([',', '\n']) {
+            let taken = taken.split('#').next().unwrap_or_default().trim();
+            let (given, bound) = taken.split_once(" as ").unwrap_or((taken, taken));
+            if bound.trim() == name {
+                if given.trim() != name || !modules.contains(&module.trim()) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
+}
+
+/// The names of the bases of a `class_definition` without those that
+/// [`gives_no_method`] names, `Base` for `Base[T]`, and whether it names a
+/// metaclass.
 pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, bool) {
     let mut bases = Vec::new();
     let mut metaclass = false;
@@ -180,7 +227,10 @@ pub(crate) fn python_bases<'c>(class: Node, content: &'c str) -> (Vec<&'c str>, 
                     .child_by_field_name("name")
                     .is_some_and(|name| text(name, content) == "metaclass");
             }
-            "identifier" if text(base, content) == "object" => {}
+            _ if gives_no_method(
+                text(base.child_by_field_name("value").unwrap_or(base), content),
+                content,
+            ) => {}
             "identifier" => bases.push(text(base, content)),
             // `Base[T]` is `Base` to the order of the classes (0823).
             "subscript" => bases.push(
@@ -242,6 +292,78 @@ struct Members<'c> {
     body: BTreeSet<&'c str>,
     /// What is written on the prototype.
     prototype: BTreeSet<&'c str>,
+}
+
+/// A class of a script with a base.
+pub(super) struct Based<'c> {
+    pub(super) name: &'c str,
+    pub(super) base: &'c str,
+    /// The names that the class declares for itself or its objects.
+    pub(super) holds: BTreeSet<&'c str>,
+}
+
+/// The classes that a script declares outside any block and that extend a plain
+/// name (0898).
+pub(super) fn script_bases<'c>(root: Node, content: &'c str) -> Vec<Based<'c>> {
+    let mut found = Vec::new();
+    if !content.contains("extends") {
+        return found;
+    }
+    for statement in parts(root) {
+        let class = match statement.kind() {
+            "export_statement" => statement.child_by_field_name("declaration"),
+            _ => Some(statement),
+        };
+        let Some(class) = class.filter(|class| {
+            matches!(
+                class.kind(),
+                "class_declaration" | "abstract_class_declaration"
+            )
+        }) else {
+            continue;
+        };
+        let base = parts(class)
+            .into_iter()
+            .filter(|part| part.kind() == "class_heritage")
+            .flat_map(parts)
+            .filter(|clause| clause.kind() == "extends_clause")
+            .find_map(|clause| clause.child_by_field_name("value"))
+            .filter(|base| base.kind() == "identifier");
+        let (Some(name), Some(base), Some(body)) = (
+            class.child_by_field_name("name"),
+            base,
+            class.child_by_field_name("body"),
+        ) else {
+            continue;
+        };
+        let mut holds = BTreeSet::new();
+        for member in parts(body) {
+            if let Some(name) = member.child_by_field_name("name") {
+                holds.insert(text(name, content).trim_matches(['"', '\'']));
+            }
+            // `constructor(private save: F)` makes a field.
+            for parameter in member
+                .child_by_field_name("parameters")
+                .into_iter()
+                .flat_map(parts)
+            {
+                let makes_field = parts(parameter)
+                    .iter()
+                    .any(|part| part.kind() == "accessibility_modifier")
+                    || text(parameter, content).starts_with("readonly");
+                if makes_field && let Some(pattern) = parameter.child_by_field_name("pattern") {
+                    holds.insert(text(pattern, content));
+                }
+            }
+        }
+        holds.retain(|name| !name.contains(['\t', '\n']));
+        found.push(Based {
+            name: text(name, content),
+            base: text(base, content),
+            holds,
+        });
+    }
+    found
 }
 
 /// By class or function of a script, the names that a call on an object of it
@@ -569,6 +691,7 @@ fn python_classes_of<'c>(root: Node, content: &'c str, given: &Given) -> PythonC
 
 #[cfg(test)]
 mod tests {
+    use super::{parts, python_bases};
     use crate::index::call_facts::add_call_facts;
     use std::path::Path;
 
@@ -650,6 +773,53 @@ mod tests {
         for (content, linked) in cases {
             let expected: &[&str] = if linked { &["A"] } else { &[] };
             assert_eq!(built("a.py", &content), expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn the_bases_of_python_itself_are_told_from_those_of_the_project() {
+        let counts = |imports: &str, base: &str| {
+            let content = format!("{imports}\nclass Kit(Root, {base}):\n    pass\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&content, None).unwrap();
+            let class = parts(tree.root_node())
+                .into_iter()
+                .find(|node| node.kind() == "class_definition")
+                .unwrap();
+            python_bases(class, &content).0.len() == 2
+        };
+        for (imports, base) in [
+            ("from abc import ABC", "ABC"),
+            ("from abc import ABC, abstractmethod", "ABC"),
+            ("import abc", "abc.ABC"),
+            (
+                "from typing import (\n    Any,\n    Generic,  # a note\n)",
+                "Generic[T]",
+            ),
+            (
+                "try:\n    from typing import Protocol\nexcept ImportError:\n    from typing_extensions import Protocol",
+                "Protocol",
+            ),
+        ] {
+            assert!(!counts(imports, base), "{imports}");
+        }
+        for (imports, base) in [
+            (
+                "from typing import Any\nfrom net import Protocol",
+                "Protocol",
+            ),
+            (
+                "from abc import abstractmethod\nfrom mine import X as ABC",
+                "ABC",
+            ),
+            ("from typing import Any as Generic", "Generic[T]"),
+            ("from mine import *", "ABC"),
+            ("import typing", "Protocol"),
+        ] {
+            assert!(counts(imports, base), "{imports}");
         }
     }
 }

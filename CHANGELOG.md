@@ -6,6 +6,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+**Breaking:** in Python, TypeScript and JavaScript, a method that an imported class gets from a class above it is now linked to its callers, and `Repo[User]` or `Repo<User>` as a written type names the class `Repo`. A changed base method can name more callers. The next `ledgerful index --incremental` reads these files again. Details in `docs/breaking.md` (0898).
+
 **Breaking:** an Axum route now shows the prefix that another file mounts it under, as in `.nest("/api", handlers::router())`. A prefix is shown only when it is sure. `endpoints`, `security`, the route keys and the `Public API` risk reasons can differ from before. Run `ledgerful index --incremental` once. Details in `docs/breaking.md` (0896).
 
 **Breaking:** `change-context`, `impact`, `scan --impact`, `scan --pr` and `review` now say when the call graph was built at another commit whose code differs, and `change-context` has a `freshness[]` row `calls`. Callers in files that do not exist are then left out, so lists can be shorter. Details in `docs/breaking.md` (0893).

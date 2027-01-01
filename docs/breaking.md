@@ -18,6 +18,18 @@ This document tracks dependency and project-level compatibility concerns for the
 
 ## Project-Level Changes
 
+### A method that an imported class inherits is linked (0898)
+
+`kit.run()` in Python, TypeScript and JavaScript is now linked also when the class of `kit` is imported and gets `run` from a class above it, in the same file as the class or in a further one. The same holds for `self.run()`, `this.run()` and `super().run()` in a class with an imported base. Before, these calls had no sure target, so a change of a base method could miss its callers.
+
+- A changed method can name more callers, so `riskLevel` of `scan --impact` and `change-context` can be higher, and `dead-code` can name fewer methods.
+- A few calls get another target or lose one. `new Kit().run()` went to the only other `run` of the file, of any class, and now goes to the one that `Kit` inherits. In Python a base that is imported in two ways (`try` and `except`) gives no target when the two lead to different methods.
+- A written type with arguments, `Repo[User]` or `Repo<User>`, now names its class.
+- `ABC`, `Generic[T]` and `Protocol`, imported from `abc`, `typing` or `typing_extensions`, no longer count as a further base. So the classes above the other base are asked too, and `Kit()` of a `class Kit(Base, ABC)` without a constructor is linked to `Base.__init__`.
+- `ledgerful index --incremental` reads the script and Python files of an older index once more (`SCRIPT_FACTS`). A call graph built by an older release reads as `incomplete` until it is built again. No migration and no `schemaVersion` change.
+
+What is linked and what is not: `docs/Call-Resolution.md`, "A method from a class above an imported one".
+
 ### An Axum route shows the prefix that another file mounts it under (0896)
 
 For Axum, `mountPrefix` and `mountedPath` now hold the prefix of a mount in another file, such as `.nest("/api", handlers::router())` in `main.rs`. So `endpoints`, `security`, the route keys and the `Public API` risk reasons can differ from before, and `isDynamic` follows the whole path, also a prefix of the same file. Run `ledgerful index --incremental` once after the update; it reads the Rust files again. The route `/` below a prefix now has the `mountedPath` `/users`, not `/users/`, also when the same file mounts it: Axum answers only there. No migration and no `schemaVersion` change. A library caller that builds `RouteChange` by literal must add `framework`. What is followed is under "Which Axum routes are read" in `docs/Features.md`.

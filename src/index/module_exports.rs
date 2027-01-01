@@ -30,6 +30,18 @@
 //! such a name: a `get` or `set`, a `static` function without one for the
 //! objects, or a method of the body that the prototype gets again.
 //!
+//! A row [`GIVEN_ABOVE`] with a class name says what is surely above the class
+//! (0898), one line after the other in the order in which a method is looked
+//! up. A script has the names that the class declares, as `holds` and the names,
+//! and the class after `extends` in the forms `class`, `def`, `from` and `mod`.
+//! Python has the classes of the file as `class <name>`, up to `base <name>` for
+//! one that the file imports under this name, or `other` where the order or the
+//! class is not sure.
+//!
+//! A row [`GIVEN_SEVERAL`] with a name says that a class of Python has this
+//! imported class and others as bases: Python can ask those before the classes
+//! above it.
+//!
 //! [`GIVEN_STAR`] holds the modules of which the file passes on every name.
 //!
 //! A row [`GIVEN_MEMBER`] with `X.name` says what `X.name = Y` of a script
@@ -62,6 +74,8 @@ pub(crate) const GIVEN_ITSELF: &str = "#itself";
 pub(crate) const GIVEN_CTOR: &str = "#ctor:";
 pub(crate) const GIVEN_OBJECT: &str = "#obj:";
 pub(crate) const GIVEN_MEMBER: &str = "#member:";
+pub(crate) const GIVEN_ABOVE: &str = "#above:";
+pub(crate) const GIVEN_SEVERAL: &str = "#several:";
 /// What a written type can take from a script beside its values (0847).
 pub(crate) const GIVEN_TYPE: &str = "#type:";
 /// The kind of these rows.
@@ -98,11 +112,13 @@ fn parts(node: Node<'_>) -> Vec<Node<'_>> {
 pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> {
     let mut given = Given::new();
     let mut members = Vec::new();
+    // By class, the lines of its row.
+    let mut above: Vec<(&str, String)> = Vec::new();
     let itself = if python {
         read_python(root, content, &mut given);
         None
     } else {
-        read_script(root, content, &mut given, &mut members)
+        read_script(root, content, &mut given, &mut members, &mut above)
     };
     let row = |bound_name: String, source_path: String| FileBinding {
         bound_name,
@@ -130,10 +146,19 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
             .map(|(member, line)| row(format!("{GIVEN_MEMBER}{member}"), line)),
     );
     let mut objects: Vec<(&str, BTreeSet<&str>)> = Vec::new();
+    let mut several = BTreeSet::new();
     let built: Vec<&str> = if python {
         let classes = constructors::python_classes(root, content);
-        if classes.objects().next().is_some() {
-            let mut values = self_classes(root, content, &classes).object_values();
+        // Also without a class that gets rows of its own, as `several` is for the
+        // whole file: a class with an unknown decorator has bases too.
+        if content.contains("class ") {
+            let read = self_classes(root, content, &classes);
+            above.extend(classes.objects().filter_map(|name| {
+                let lines = read.lines_above(name);
+                (!lines.is_empty()).then(|| (name, lines.join("\n")))
+            }));
+            several = read.beside_others();
+            let mut values = read.object_values();
             let plain = classes.objects();
             objects.extend(plain.filter_map(|name| Some((name, values.remove(name)?))));
         }
@@ -148,6 +173,16 @@ pub(crate) fn rows(python: bool, root: Node, content: &str) -> Vec<FileBinding> 
         let values: Vec<&str> = values.into_iter().collect();
         row(format!("{GIVEN_OBJECT}{name}"), values.join("\n"))
     }));
+    rows.extend(
+        above
+            .into_iter()
+            .map(|(name, lines)| row(format!("{GIVEN_ABOVE}{name}"), lines)),
+    );
+    rows.extend(
+        several
+            .into_iter()
+            .map(|name| row(format!("{GIVEN_SEVERAL}{name}"), String::new())),
+    );
     rows.extend(
         built
             .into_iter()
@@ -908,14 +943,37 @@ fn script_of<'c>(root: Node, content: &'c str) -> Script<'c> {
 
 /// Returns the line of [`GIVEN_ITSELF`], and adds to `members` what goes into
 /// the rows of [`GIVEN_MEMBER`].
-fn read_script(
+fn read_script<'c>(
     root: Node,
-    content: &str,
+    content: &'c str,
     given: &mut Given,
     members: &mut Vec<(String, String)>,
+    above: &mut Vec<(&'c str, String)>,
 ) -> Option<String> {
     let mut read = script_of(root, content);
     read.assign();
+
+    let once = |name: &'c str| {
+        read.locals
+            .get(&(0, name))
+            .is_some_and(|ways| ways.len() == 1)
+    };
+    for class in constructors::script_bases(root, content) {
+        if !once(class.name) || !once(class.base) {
+            continue;
+        }
+        let base = read.lines(Origin::Local(class.base, 0));
+        let base: Vec<&str> = base.iter().map(String::as_str).collect();
+        if let [line] = base[..] {
+            let mut lines = String::new();
+            if !class.holds.is_empty() {
+                let holds: Vec<&str> = class.holds.into_iter().collect();
+                lines = format!("holds\t{}\n", holds.join("\t"));
+            }
+            lines.push_str(line);
+            above.push((class.name, lines));
+        }
+    }
 
     for member in member_values(root, content) {
         // Declared once in the file itself, also by an import.

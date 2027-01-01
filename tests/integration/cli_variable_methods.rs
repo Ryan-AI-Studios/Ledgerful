@@ -530,7 +530,9 @@ export function aliased() { const one = new Aliased(); one.run(); }
 export function old() { const two = new Old(); two.run(); }
 "#;
 
-const STATIC_LINKS: [&str; 6] = [
+const STATIC_LINKS: [&str; 7] = [
+    // Of the class above (0898).
+    "local.ts:constructed -> local.ts:Top.run",
     "local.ts:inBlock -> local.ts:Base.run",
     "local.ts:inFunction -> local.ts:Base.run",
     "local.ts:shadowed -> local.ts:Top.run",

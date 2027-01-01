@@ -355,7 +355,8 @@ In TypeScript and JavaScript these calls name the class or function `X` of the m
 - `X.name()` in a file with an `X.name` goes to that one, also when another file has the
   same pair. There a parameter or local variable `X` is not told apart from `X`.
 
-A method that only a base class of `X` has is not found this way; inside a class see
+A method that only a base class of `X` has is found for `new X(..).name()`
+[from a class above it](#a-method-from-a-class-above-an-imported-one-0898), not for `X.name()`; inside a class see
 [`this.name()`](#thisname-and-supername-0816). An `import` that leads to a file without the
 method, or to a package, leaves `X.name()` unlinked; after a `require` the next rule holds.
 
@@ -398,7 +399,8 @@ It does not need a constructor or `__init__`, and it can be a dataclass.
 A class of the calling file without the method asks the class that it extends, by the rules of
 [`this.name()`](#thisname-and-supername-0816) and
 [`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported class without the
-method is not linked. Neither is `new Kit().name()` of a script with a method of a base class.
+method can have it [from a class above it](#a-method-from-a-class-above-an-imported-one-0898),
+and so can the class of `new Kit().name()` in a script.
 
 **Never a guess.** In every other case the call stays as it was, `UNRESOLVED` unless another
 rule links it. These rules never send it to the only method `run` of the project. Not linked
@@ -491,7 +493,9 @@ gives no method.
 **Forms of a type.** A plain class name. In Python also as a string, `Kit | None`,
 `None | Kit` and `Optional[Kit]`
 (also `typing.Optional[Kit]`), with the name in quotes or not. In TypeScript also `Kit | null`
-and `Kit | undefined`. Every other form gives nothing, such as `list[Kit]`, `Repo<User>`, `Partial<Kit>`, `Kit | Other`,
+and `Kit | undefined`. A class with arguments is that class: `Repo[User]` in Python and
+`Repo<User>` in TypeScript (0898). `list[Kit]` and `Partial<Kit>` are therefore a `list` and a
+`Partial`, not a `Kit`. Every other form gives nothing, such as `Kit | Other`,
 `typeof Kit` or a qualified name. A type parameter of the name hides the class, and so does a
 TypeScript `type` or `interface` of the name that is declared inside a block.
 
@@ -544,8 +548,8 @@ after `from pkg import kit`, `k.Kit.create()` after `import pkg.kit as k`, and
 `pkg.kit.Kit.create()` after `import pkg.kit`.
 
 A class of the calling file without the method asks the class that it extends, as for a
-[variable](#a-method-called-on-a-variable-0845). An imported class without the method is not
-linked. A name that holds an object in the sense of that section is that object, not a class.
+[variable](#a-method-called-on-a-variable-0845). An imported class without the method can have
+it [from a class above it](#a-method-from-a-class-above-an-imported-one-0898). A name that holds an object in the sense of that section is that object, not a class.
 
 **What changes.** A call that was `UNRESOLVED` or `AMBIGUOUS` gets the method of the class. A
 call that was already linked keeps its target. A miss stays as it was: the call is never sent
@@ -580,6 +584,31 @@ names that the class does not have, and those are not linked.
 
 `index` and `index --incremental` build the call graph anew; `watch` does not read the callers
 again. Run `ledgerful index --analyze-graph` to rebuild the call graph.
+
+### A method from a class above an imported one (0898)
+
+`kit.run()`, `Kit().run()`, `new Kit().run()`, `self.run()`, `this.run()`, `super().run()` and,
+in Python, `Kit.run(x)` can mean a class `Kit` that another file declares and that has no `run`
+itself. Then the class that `Kit` extends is asked, in its own file or through the import there,
+and so on, up to a limit of about 15 classes. The method goes to the nearest class that has it.
+
+- Script: `class Kit extends Base`, also `Base<T>`, with a plain name that the file binds once.
+  The class has to be declared outside any block or function.
+- Python: the bases in Python's order, as for
+  [`self.name()`](#selfname-clsname-and-supername-in-python-0823). An imported base that stands
+  beside other bases, in any class of that file, is asked alone, without the classes above it,
+  because Python can ask one of the others first.
+
+The search ends without a link at
+
+- a class that gives the name a value, a field, a property or an accessor, also
+  `constructor(private run: F)`;
+- a base from outside the project, one behind `from a import *`, one written with a dot
+  (`lib.Base`) or as a call (`mix(A)`), and a class name that its file binds twice;
+- a private name (`__run`, `#run`).
+
+A constructor is not looked up this way, and neither are an `interface` that extends another one
+and `Kit.create()` of a script.
 
 ### A name written on a function or class (0846)
 
@@ -628,9 +657,9 @@ five classes. `super.name()` starts there. This works for a plain name after `ex
 
 - the file declares as a class, or
 - an import or a `require` gives, followed as [a method of a class](#a-method-of-a-class-0818).
-  The method has to be in the class that is imported: a class further up, in a third file or in
-  the same one as the imported class, is not followed. Here a static method is not told apart
-  from another one.
+  When that class does not have the method, it can come
+  [from a class above it](#a-method-from-a-class-above-an-imported-one-0898). A static
+  method of the class after `extends` is not told apart from another one.
 
 `extends React.Component`, a call such as `extends mix(A)` and a parameter or variable after
 `extends` are not followed, and neither is a name that the file binds more than once, in any
@@ -690,14 +719,16 @@ assignment or of `del`, a condition alone (`if self.name:`), `not self.name` and
 walks are no use.
 
 When the class has no such method, the classes above are asked as for
-[`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, and of a
-base that `from .. import` gives only its own method. `Base[T]` is `Base`. A base of the file
+[`this.name()`](#thisname-and-supername-0816): at most five, those of the file first, then a
+base that `from .. import` gives and the classes
+[above it](#a-method-from-a-class-above-an-imported-one-0898). `Base[T]` is `Base`. A base of the file
 has to be declared above the class, outside functions and classes or beside the class.
 As for a constructor, a base whose name the file binds to anything else, in any scope, is not
 followed.
 
 With several bases Python's order is followed only when every class above is in the file and
-none is met twice. Otherwise only the first base of the first such class is asked, and for
+none is met twice. `ABC`, `Generic[T]` and `Protocol` do not count as bases when the file
+imports them from `abc`, `typing` or `typing_extensions` (0898). Otherwise only the first base of the first such class is asked, and for
 `super()` in a class with several bases that is always so, because the next class depends on
 the object.
 
@@ -727,7 +758,8 @@ Not linked:
   [call on a class](#a-method-called-on-a-class-in-python-0850);
 - `self.other.name()`, unless the class of the field `other` is known (0847, above);
 - a method of a base written with a dot (`lib.Base`, `unittest.TestCase`), of a base that
-  `from a import *` gives, and of a class above an imported base. `self.assertEqual()` of a
+  `from a import *` gives, and of a class above an imported base that stands beside other
+  bases. `self.assertEqual()` of a
   test class therefore has no target;
 - `super(Other, self)` with another class than the one around the code;
 - the `self` of a method that a method of a class written inside it uses.
@@ -763,7 +795,7 @@ it extends, within the limits of [`this.name()`](#thisname-and-supername-0816): 
 classes, and of an imported base only its own constructor. An imported class without its own
 constructor is not linked. `super(..)` in a constructor of a script is a call of the
 constructor above, and so are `super().__init__(..)` and `super(Kit, self).__init__(..)` of
-Python. With several bases beside `object` the first one is asked, as for
+Python. With several bases beside `object`, `ABC`, `Generic[T]` and `Protocol` the first one is asked, as for
 [`super().name()`](#selfname-clsname-and-supername-in-python-0823).
 
 For a class of the calling file, and for the base class of every `super` call, the file may
