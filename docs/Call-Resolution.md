@@ -755,9 +755,9 @@ used and not unused. Its reachability is left out of the score, so it has no fac
 `unreachableFromEntrypoints`, and neither has what it calls, directly or not. With the default
 threshold it is then not listed; with a lower one it can be, for its age and missing tests.
 
-- A method, when some Python file calls `x.name()` of its name without a known target, also
-  outside functions, as for a script. `x` can be anything, so `os.path.join()` also covers a
-  method `join`.
+- A method, when some Python file calls `x.name()` of its name without a known target, as
+  for a script. Outside functions no target is stored, so there each such call counts. `x`
+  can be anything, so `os.path.join()` also covers a method `join`.
 - A method that Python runs by itself: a special name of the data model or of the standard
   library, such as `__init__`, `__enter__`, `__eq__`, `__getattr__`, `__aiter__`,
   `__copy__` or `__post_init__`, and the functions `__getattr__` and `__dir__` of a module. The
